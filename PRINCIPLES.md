@@ -88,7 +88,7 @@ In this order; a later rule never justifies breaking an earlier one.
 
 ## Tests
 
-- The test pyramid holds: most tests are unit tests, fewer are integration tests, and the tip is functional. An end-to-end test exists for a user story a user lives through across services, at most one per story; variants and error cases are tested one level below.
+- The test pyramid holds: most tests are unit tests, fewer are integration tests, and the tip is functional and small. How many end-to-end tests a user story gets follows its risk, not a fixed number: one for the path a user lives through across services, a further one only where a failure costs much (money, data, security, a path the product stands on) and no lower level can show it. Every end-to-end test names what it proves that no lower test can; one that cannot is moved down or deleted. Variants and error cases are tested one level below.
 - A ticket that changes what a user can do names its user stories ("As …, I want …, so that …"). The stories say which end-to-end tests exist.
 - FIRST: a test is fast, independent, repeatable, self-validating and written with the change.
 - Isolation: a test creates the data it needs and removes all of it afterwards, also when it fails. It reads no data of another test and leaves none, and gives the same result on every run and in any order.

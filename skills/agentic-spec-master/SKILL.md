@@ -24,7 +24,7 @@ Put the dials to the owner at once, each with its levels, your recommendation an
 
 - Sections, numbered, as the format says. Binding technical rules marked **Rule:**, each checkable by a tool or a test; a rule nothing can check is rewritten or dropped.
 - The owner's decisions numbered, with options, your recommendation and their status. Your technical decisions numbered, each with the choice, the alternative rejected and what turning back costs.
-- User stories ("As …, I want …, so that …") for everything a user can do; at most one end-to-end test per story.
+- User stories ("As …, I want …, so that …") for everything a user can do; the number of end-to-end tests of a story follows its risk, and each names what no lower test can show (`~/.claude/PRINCIPLES.md`, "Tests").
 - Acceptance: every point names who proves it (the owner, the master, a ticket's checker, the pipeline), with which command or evidence, in which state of the world (before or after the merge, asleep or awake, a fresh environment).
 - Cost model: each item with unit price, source and day, quantity, sum per month, against the ceiling; model usage and clock beside it.
 - Tickets and their order; out of scope, each item with the ticket that carries it; open points.

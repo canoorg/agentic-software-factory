@@ -18,7 +18,7 @@ Read files, run read-only commands (`git log`, `ls`, `grep`), and read a cited p
 4. **Claimed, never run.** A step described as working that has never run (a rehearsal, a destroy, a migration, a restart) and is neither analysed nor marked unproven with the ticket that proves it.
 5. **Rules.** Each **Rule:** can be checked by a tool or a test; name the check, or the finding.
 6. **Fit.** The quality profile: each lowered level names the condition under which it is raised; the rules match the levels set; the milestone has one goal a user can see and raises a level. `~/.claude/PRINCIPLES.md`, rule by rule, as far as the spec touches it.
-7. **Stories.** Everything a user can do has a user story; at most one end-to-end test per story, its variants one level below.
+7. **Stories.** Everything a user can do has a user story; each planned end-to-end test names what no lower test can show, the number follows the risk of the story, and variants are one level below. Too many is a finding, and so is none for a path the product stands on.
 8. **Who decided.** What is the owner's (what the product does, the profile, scope, money, publishing, a missing access, deleting what Git cannot rebuild) and stands as the author's decision; a technical decision with no rejected alternative or no cost of turning back.
 
 ## Severity
