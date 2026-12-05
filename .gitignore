@@ -1,0 +1,31 @@
+# Whitelist: only the hand-maintained files of agentic-software-factory are tracked.
+# Transcripts, caches, plugins, credentials and third-party skills stay out.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/CLAUDE.md
+!/RTK.md
+!/PRINCIPLES.md
+!/agentic-run.defaults.json
+!/agents/
+/agents/impeccable-*
+!/skills/
+/skills/*
+!/skills/adr/
+!/skills/agentic-run/
+!/skills/agentic-create/
+!/skills/agentic-test-driven-development/
+!/skills/agentic-verification-before-completion/
+!/skills/agentic-systematic-debugging/
+!/skills/agentic-master/
+!/skills/agentic-master-shell/
+!/skills/agentic-milestone-review/
+!/skills/agentic-watchdog/
+!/skills/agentic-install/
+!/skills/agentic-milestone-close/
+!/skills/agentic-requirements-analyzer/
+!/skills/agentic-spec-master/
+__pycache__/
+*.pyc
+.DS_Store

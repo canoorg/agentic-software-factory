@@ -1,0 +1,120 @@
+{
+  "tools": [
+    "git",
+    "jq"
+  ],
+  "services": [],
+  "main_branch": "main",
+  "providers": {
+    "claude": {
+      "cli": "claude",
+      "session": "claude -p <task> --agent <agent> --model <model> [--effort <level>]"
+    }
+  },
+  "models": {
+    "haiku": {
+      "provider": "claude",
+      "cost": 1,
+      "for": "mechanical work with a clear check: acceptance of a small ticket, a lookup, a short read-only diagnosis"
+    },
+    "sonnet": {
+      "provider": "claude",
+      "cost": 2,
+      "for": "routine implementation and acceptance checks with clear criteria"
+    },
+    "opus": {
+      "provider": "claude",
+      "cost": 3,
+      "for": "review, large tickets, and changes that touch security, concurrency, money or a contract between services"
+    },
+    "fable": {
+      "provider": "claude",
+      "cost": 4,
+      "for": "the hardest reasoning, and the step up after opus failed on the work itself"
+    }
+  },
+  "checklists": {
+    "backend": {
+      "plugins": [
+        "jdtls-lsp@claude-plugins-official",
+        "context7@claude-plugins-official"
+      ],
+      "skills": [
+        "agentic-test-driven-development",
+        "agentic-systematic-debugging",
+        "agentic-verification-before-completion"
+      ]
+    },
+    "frontend": {
+      "plugins": [
+        "frontend-design@claude-plugins-official",
+        "taste-skill@taste-skill",
+        "playwright@claude-plugins-official",
+        "typescript-lsp@claude-plugins-official",
+        "context7@claude-plugins-official"
+      ],
+      "skills": [
+        "impeccable",
+        "apple-design",
+        "emil-design-eng",
+        "animate",
+        "animation-performance",
+        "review-animations",
+        "mobile-native",
+        "break-ui",
+        "agentic-test-driven-development",
+        "agentic-systematic-debugging",
+        "agentic-verification-before-completion"
+      ]
+    },
+    "infra": {
+      "plugins": [
+        "context7@claude-plugins-official"
+      ],
+      "skills": [
+        "agentic-test-driven-development",
+        "agentic-systematic-debugging",
+        "agentic-verification-before-completion"
+      ]
+    },
+    "e2e": {
+      "plugins": [
+        "playwright@claude-plugins-official",
+        "context7@claude-plugins-official"
+      ],
+      "skills": [
+        "agentic-test-driven-development",
+        "agentic-systematic-debugging",
+        "agentic-verification-before-completion"
+      ]
+    },
+    "core": {
+      "skills": [
+        "agentic-test-driven-development",
+        "agentic-systematic-debugging",
+        "agentic-verification-before-completion"
+      ]
+    }
+  },
+  "parallel": {
+    "software": "auto",
+    "platform": 1,
+    "gib_per_lane": 2,
+    "max": 4
+  },
+  "forbidden": [
+    "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)git\\b(?:\\s+-[cC]\\s+\\S+|\\s+--\\S+)*\\s+push\\b",
+    "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)gcloud\\b",
+    "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)terraform\\b(?:\\s+-chdir=\\S+)*\\s+(?:apply|destroy)\\b",
+    "\\bkubectl\\b[^|;&\\n]*--context[= ]+(?!k3d-)",
+    "\\bkubectl\\b[^|;&\\n]*\\bconfig\\b[^|;&\\n]*\\buse-context\\s+(?!k3d-)",
+    "--kubeconfig(?:=|\\s+)(?!\\s)(?![\"']?(?:~|\\$HOME|\\$\\{HOME\\}|/Users/[^/\\s\"']+|/home/[^/\\s\"']+)/\\.config/k3d/kubeconfig-[\\w.-]+\\.yaml[\"']?(?:\\s|$|[;&|)`]))",
+    "(?:^|[\\s;&|(`])KUBECONFIG=(?![\"']?(?:~|\\$HOME|\\$\\{HOME\\}|/Users/[^/\\s\"']+|/home/[^/\\s\"']+)/\\.config/k3d/kubeconfig-[\\w.-]+\\.yaml[\"']?(?:\\s|$|[;&|)`]))",
+    "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)terraform\\b(?:\\s+-chdir=\\S+)*\\s+(?:import|state)\\b",
+    "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+|\\bnpx\\s+(?:-\\S+\\s+)*|\\bnpm\\s+(?:exec|x)\\s+(?:-\\S+\\s+)*(?:--\\s+)?)(?:firebase(?:-tools)?|gsutil)(?:@\\S*)?(?=\\s|$|[;&|)`'\\\"])",
+    "\\.config/gcloud\\b",
+    "application_default_credentials\\.json",
+    "\\bGOOGLE_APPLICATION_CREDENTIALS="
+  ],
+  "preflight": true
+}

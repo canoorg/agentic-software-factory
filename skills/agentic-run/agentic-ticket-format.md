@@ -1,0 +1,202 @@
+# Formats for agentic-run
+
+The same in every project. Each project holds: tickets, owner inbox and the contract file. Generic parts of the contract live globally in `~/.claude/agentic-run.defaults.json`.
+
+## Project shell
+
+`ar` stands here for `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py`. Every project for the ticket workflow is an umbrella repo with this shell. It holds only docs and control; code lives in repos of its own. Create and check: skill `agentic-master-shell`.
+
+```
+<project>/
+├── AGENTS.md                        purpose, places, project rules. Under 20 lines, no @ import.
+├── CLAUDE.md                        symlink to AGENTS.md, for Claude Code.
+├── README.md                        public page. The only README in the repo.
+├── .gitignore                       .agentic-run/, .claude/* except agentic-run.json, code repos as subfolders
+├── .claude/
+│   └── agentic-run.json              contract: paths and repos. Generic parts live globally.
+├── .agentic-run/                     run folder per ticket, not versioned
+├── <code-repo-1>/ … <code-repo-n>/  Git repos of their own, gitignored, only mounted for the work
+└── docs/
+    ├── specs/<name>.md              spec; frozen from its release on
+    ├── spec-results/<name>.md       per spec: what is built, deviations, measurements, open points
+    ├── adr/ADR-NNN-<slug>.md        real decisions, consecutive, never reused
+    ├── architecture/platform.md     ASCII diagram of the platform
+    ├── architecture/software.md     ASCII diagram of the software
+    ├── epics/<epic>/<ID>.md         tickets, source of truth
+    ├── workflow/decisions.md        owner inbox
+    ├── workflow/changelog.md        critical decisions of Claude, by kind
+    ├── workflow/requirements.md     records of `agentic-requirements-analyzer`, each until its carrier exists
+    ├── workflow/leftovers.md        by the script: leftovers from result.json, until the master assigns them
+    ├── workflow/proofs.md           by the script: deferred e2e proofs, until `ar proofs` runs them green
+    ├── workflow/<report>.md         optional, short-lived: evaluations, until their points are worked in
+    └── design/                      optional: logos, assets that the spec or tickets point to
+```
+
+What is in each file:
+
+- **`AGENTS.md`** (read by Claude Code through the symlink `CLAUDE.md`, by Codex and Antigravity directly): Two lines of purpose and a note that the repo holds only docs and the code repos sit beside it. Section "Where things are": spec and spec-results, ADRs with the next number, tickets with inbox and contract, diagrams. Section "Rules": at most three project rules (no secrets in the repo; a ticket changes only its repos, otherwise report blocked; one project-specific rule). No description of the components, no status, no phase rules: those are in README, tickets and briefs.
+- **`README.md`**: Purpose, architecture in five lines, table of the repos with purpose and place, pointers to diagrams, ADRs, spec, tickets. Deliberately repeats parts of the spec for readers without context.
+- **`.claude/agentic-run.json`**: only `tickets`, `decisions`, optionally `main_branch`, and `repos` with `path`, `check` (omitted for checklist `core`, for example the umbrella repo itself), `checklist`. Pattern below.
+- **`.gitignore`**: `.agentic-run/`, `.claude/*`, `!.claude/agentic-run.json`, one entry per code repo subfolder, IDE folders. System clutter such as `.DS_Store` globally in `~/.gitignore_global`.
+- **`docs/specs/<name>.md`**: Spec in numbered sections (§1 goal a user can see and the quality profile, §2 decisions: the owner's and the technical ones, each numbered, §3 user stories, §4 architecture with diagram, §5 domain core, §6 services and repos, §7 environments, §8 CI/CD and tests, §9 cost model, §10 security, §11 ADR state, §12 tickets and order, §13 out of scope with the ticket that carries each item, §14 acceptance, §15 open points; order and number depend on the project). Every acceptance point names who proves it, with which command or evidence, in which state of the world. Binding technical rules marked in the text as **Rule:**. Written with the skill `agentic-spec-master`. Header line from the release on: `> Status: **released for implementation, frozen** · <date> · results: [spec-results](../spec-results/<name>.md)`. After that no more changes; line numbers stay stable, briefs may point to lines.
+- **`docs/spec-results/<name>.md`**: Header (spec, release date, last update, milestones covered, sources, format). Then: table "Status per section" (section, status, tickets, evidence, remark); table "Deviations from the spec" (spec says, what was built, why, ticket, source); "Results and measurements"; "Open points and leftovers" with the ticket or milestone where it closes; "Notes on the frozen spec file" for dead links and renames. The master writes it at the end of every milestone and immediately on every deviation.
+- **`docs/adr/`**: one file per decision according to the skill `adr` (criteria, template, numbering). Status line `**Status:** Accepted · <date>`. No index, no footers; the next number is in `AGENTS.md`.
+- **`docs/architecture/`**: two files, each with ASCII sketches in code blocks of up to 100 columns, drawn so that a reader sees at once what is going on: one reading direction, box-drawing characters with every box closed and aligned, zones as nested boxes with their name in the border, arrows labelled with what flows, a title and a short legend, few words per box. Planned parts dashed. Details stand as short text below the sketch, not in it. No image files.
+- **`docs/epics/<epic>/<ID>.md`**: one folder per epic, folder name English and lower case; ticket IDs with a prefix per epic (`BE-`, `FE-`, `PLT-`, `CI-`, `INF-`, `MAN-` for steps only the owner can do). No `_epic.md`, no footers, no backlog: `ar next` shows the state. Content of a ticket: section "Ticket" below.
+- **`docs/workflow/decisions.md`**: owner inbox, format below. Empty except for open questions.
+- **`docs/workflow/changelog.md`**: critical decisions by kind, format below. Only the functional ones wait for the owner.
+- **`docs/workflow/leftovers.md`** and **`docs/workflow/proofs.md`**: written by the script; the master empties them (assignment, proof round). If they are missing, nothing is open.
+- **`.agentic-run/<ID>/`**: section "Run folder" below.
+
+Rules of the shell: docs, code and commits in English. Spec and tickets are frozen from the release on; deviations are in spec-results, in the ticket only `## Changes` and `## Result` are added. No status file, no generator: the script reads the status from the tickets. The master decides the model in the brief. The inbox holds only open owner questions; decided means deleted and entered where it applies. Only the owner releases a spec. Agents decide themselves and log it; the owner confirms at the end of the milestone.
+
+## Ticket
+
+One Markdown file per ticket, file name `<ID>.md`. The header is flat: one line per field, no nesting. Files without a header with `id` are ignored.
+
+```markdown
+---
+id: BE-3
+title: Vertical slice
+milestone: M2
+effort: L
+deps: [BE-2, PLT-7]
+repo: shop-api
+other_repos: [shop-docs]
+mode: auto
+---
+# BE-3 — Vertical slice
+
+**Why:** One or two sentences, with pointers to the spec section and the ADR.
+
+**Acceptance:**
+- One checkable criterion per line.
+- Every criterion can be proven by running something.
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Prefix and number, unique in the project |
+| `deps` | IDs that must be done. Empty: `[]` |
+| `repo` | Main repo, a key from `repos` of the contract file. The session runs there. Tickets without a repo: `-` |
+| `other_repos` | Further repos the ticket changes. Empty: `[]`. A repo that is only read does not belong here |
+| `effort` | `S`, `M` or `L`. Decides the models when the brief names no model. Three or more repos or a check against the cluster: at least `M` |
+| `check` | Mandatory for checklist `backend` and `infra`: a command without a cluster that proves the ticket. Level 1: in the service (unit and integration with Testcontainers, `./mvnw verify`). Level 2: Compose e2e with the images of all components (`make e2e-test`), then `resources: [compose]`. Runs in round 1 and during checking |
+| `proof` | optional, level 3: a Make target against the Kubernetes cluster (manifests, zero trust, pooler). It is deferred and run in the proof round at the end of the milestone (`ar proofs`); in the pipeline the same level runs on the throwaway k3d |
+| `resources` | optional: further locks the run holds, for example `[k3d]` for a software ticket that needs the cluster itself |
+| `jobs` | optional: jobs of the pipeline of the pushed commit of the main repo that must have ended `success` for the pipeline gate, for example `[bootstrap, smoke]`. A pipeline that is green with one of them skipped or missing is not |
+| `mode` | `auto`: may run unattended. `owner`: needs the human and is never started |
+| `milestone`, `title` | Order and display |
+
+`mode: owner` goes to every ticket that does something irreversible, costs money, is visible outside or needs an access only the human has.
+
+The master chooses per role in the first lines of the brief, model and optional effort level: `Model: opus high` (worker), `Acceptance: sonnet`, `Review: fable xhigh`. How it chooses: `~/.claude/PRINCIPLES.md`, section "Model and effort for delegated work". What it chooses from: the global defaults, key `models` (per model its `provider`, `cost` rank from 1 = cheapest, and `for`, what it is suited for) and key `providers` (per provider its `cli` and how a `session` is started); a project contract that sets either key is exit 4. `start` ends with exit 4 before any session when a model of the run (named in the brief, by `--model` or by the table below) is not listed, its provider is not listed, its provider's CLI is not installed, or the provider is not `claude`: the script starts only Claude Code sessions, because the guard of the other CLIs is unproven. Without a defaults file nothing is checked, as for `forbidden`.
+
+Models by effort, for every role the brief does not name:
+
+| Effort | Worker | Acceptance checker | Reviewer |
+|---|---|---|---|
+| S | sonnet | haiku | sonnet |
+| M | sonnet | sonnet | opus |
+| L | opus | sonnet | opus |
+
+## Contract file `.claude/agentic-run.json`
+
+```json
+{
+  "tickets": "docs/epics",
+  "decisions": "docs/workflow/decisions.md",
+  "repos": {
+    "shop-api": { "path": "shop-api", "check": "./mvnw -q verify", "checklist": "backend" }
+  }
+}
+```
+
+- Mandatory are `tickets`, `decisions` (owner inbox) and `repos`. Paths are relative to the project folder. `tickets` is searched recursively. Without `main_branch`, `main` applies.
+- Per repo: `path` to the Git repo, `check` as a command that must be green before checking starts (omitted for `core`), `checklist` as `backend`, `frontend`, `e2e` (Playwright project with the one Compose file), `infra` or `core`; the checklist decides the lane: `infra` is platform, everything else software. Lane rule: a repo with `"cluster": false` (for example an infrastructure repo that needs no cluster) takes no `k3d` lock and no slot of its lane, so one of its tickets runs beside the one ticket of the platform lane that holds `k3d`; its repo lock keeps it to one ticket of that repo at a time. A ticket stays in one lane; `start` refuses tickets whose repos mix platform and software. Optionally `resource_commands` in the contract: `{"k3d": {"start": "make cluster-up", "stop": "make cluster-down"}}`. `start` runs whenever a run or the proof round takes the lock of the resource and must be safe to repeat; if it fails, the command ends with exit 4 before any session. `stop` runs only with `ar down <project>`, which the master calls at the end of the work and after a crash: between runs the resource stays up. `ar down` refuses with exit 4 while a run holds the resource, and ends with exit 1 when a stop command fails. Further per repo `checklist` as `backend`, `frontend`, `infra` or `core`. `core` means: only `checklists/core.md`, which holds for every ticket. Optionally `plugins`, `skills` (override the defaults of the checklist) and `mcp` (path to an MCP configuration for this repo only). A project with only one repo enters `"path": "."`.
+- Global defaults `~/.claude/agentic-run.defaults.json`, merged in by the script (a file that exists but is not a JSON object is exit 4, never an empty default): `parallel` (`{"software": "auto"|N, "platform": 1, "gib_per_lane": 2, "max": 4}`; `auto` derives N from free Docker memory and load), `lanes` (checklist → lane, default backend/frontend/core → software, infra → platform), `proof_setup` (command before the proof round, for example a rollout of `main`), `resume` (true: continue the old worker session instead of a fresh session), `tools` (commands that must be present; union), `services` (must be running: `check` with exit code 0, optionally `start` and `wait` in seconds; the project overrides those of the same name), `main_branch`, `permissions` (permission mode, default `bypassPermissions`), `forbidden` (regular expressions; the guard below refuses matching shell commands) and `checklists` (`{"backend": {"plugins": [...], "skills": [...], "plugin_skills": ["superpowers:test-driven-development"]}}`, applies to every repo of this checklist without a setting of its own; `plugin_skills` switches on only the named skills of a plugin). The connectors of claude.ai are always off in ticket sessions.
+- `"pipeline": false` per repo marks a repo that has no pipeline (yet): the pipeline gate passes it and says so (`Pipeline gate <repo>: no pipeline (contract)`). Without the mark a missing pipeline is never green. `required_jobs` per repo (optional, a list in order) names jobs every ticket of that repo needs green in the pipeline of its pushed commit, each started after the one before it ended. An infrastructure repo, for example, names its apply job and the plan after it, `["apply", "plan-after-apply"]`, where the plan job ends `failed` when the plan reports a change (`terraform plan -detailed-exitcode`); the gate is red for an apply followed by a plan with changes.
+- `push_url` per repo (optional, default absent: nobody pushes): the owner's pre-authorisation to push the ticket branch of this repo, a URL or a path, for example `"push_url": "git@gitlab.com:group/repo.git"`. It must be committed on the main branch of the project; a value that is only in the file is refused. The only way to push is the wrapper `python3 ~/.claude/skills/agentic-run/scripts/agentic-push-ticket.py <worktree path>` (no other argument); the task of the worker names the full command on its line `Push:`. The wrapper refuses with exit 2 unless the session is the worker of the ticket (the runner sets `AGENTIC_RUN_ROLE=worker`, `AGENTIC_RUN_ID` and `AGENTIC_RUN_PROJECT` in the worker session; acceptance and review get the role `checker`), the path is the worktree of one of the ticket's repos, the worktree is on the ticket branch `ticket/<ID>` and that is not the main branch, and the repo has `push_url`. It pushes that commit to `push_url` as `refs/heads/ticket/<ID>`, never forced and never with a `+` refspec; when that remote branch has diverged (the script rebased the branch after a red merge gate) it pushes to `ticket/<ID>-r<N>` with the next free N and prints the ref. The push runs from an empty repo of its own without `GIT_*` variables and hooks, so `remote.origin.url`, `pushurl`, push refspecs and URL rewrites of the worktree play no part. No sandbox: a session can set the three variables itself.
+- The guard (`forbidden`): a hook in every ticket session refuses a shell command when a pattern matches the whole command (`^` matches at every line start) or one of its segments; segments are split at `|`, `;`, `&`, newlines, `$(` and a backtick, and line continuations (a backslash before a newline) are joined first. Every segment is held against the patterns as written and in a normalised form: leading variable assignments, wrappers (`env`, `sudo`, `xargs`, `nohup`, `time`, `exec`, `command`, `rtk`) and shell keywords dropped, the program reduced to its basename. The default patterns need a command start. There is no allow-list: what is forbidden is forbidden for every session (the push wrapper above is no `git push` for the guard, it is its own gate), and a contract or defaults file with a key `allowed` is exit 4. So is a `forbidden` that is not a list of valid regular expressions; a hook input, list or pattern the guard cannot read refuses the command. The script holds the commands it runs itself against the same list before it runs them (proof commands from `proofs.md`, the `proof` of the ticket, the `check` of a repo, `proof_setup`, resource and service commands); a hit is exit 4 with the pattern. The guard is no sandbox: `bash -c`, a script, a Makefile or an alias still hide a command. It stops honest mistakes and injected instructions that use the plain command. The default list also refuses, for a cloud project: `--kubeconfig <path>` and `KUBECONFIG=<path>` with a path other than the kubeconfig of k3d (`~/.config/k3d/kubeconfig-<cluster>.yaml`), `terraform import` and `terraform state`, `firebase` and `gsutil` as commands (also behind `npx` and `npm exec`), and every command that names the credential paths of `gcloud` (`~/.config/gcloud`, `application_default_credentials.json`, `GOOGLE_APPLICATION_CREDENTIALS=`).
+- Session environment: every session the script starts (worker, acceptance, review, preflight) gets `CLOUDSDK_CONFIG` set to an empty folder of its own (`.agentic-run/<ID>/cloudsdk-<role>`, emptied at each start) and no `GOOGLE_APPLICATION_CREDENTIALS`, so it finds no Google credential by accident. Session mark: `AGENTIC_RUN_SESSION` is `worker`, `acceptance` or `review` (the preflight runs as `acceptance`); a target that must not run in a session of the workflow, such as a target that creates cloud resources, refuses when it is set, and refuses with `worker` in every case. These three stop accidents and are no boundary: the owner's login is on the same machine.
+- Area rules: `checklists/core.md` holds for every ticket; the task of worker and reviewer names the checklists of the ticket's repos and, from round 2 and for every check, those of the files its diff against the main branch changes: a pipeline file (`.gitlab-ci*.yml`, `.gitlab/`, `templates/*.yml` at the root) adds `pipeline`, a Terraform file (`.tf`, `.tfvars`, `.tftest.hcl`, the lock file) `infra`, a YAML file with `apiVersion:` and `kind:` `manifests`, a file under `db/` or `migrations/` or a `.sql` file `db`.
+- `long_proofs` (optional, list of command strings, default empty, read from the project contract only): a row of `proofs.md` whose command is listed here, character for character, runs only with `ar proofs --long`. Without the flag it is reported as `SKIPPED` and stays in the list.
+- `rules` (path to project rules) is optional; without the file the sessions read the `AGENTS.md` of the project.
+
+## Ticket status
+
+No file of its own. `done` is in the ticket as `## Result` (written by the script, only when the pipeline gate is green). Running states are in `.agentic-run/<ID>/status.json` (`status`, `date`, `model`, `rounds`, `commit`, `note`, `runs`, `usd`, `minutes`, `e2e`; every `e2e` entry holds `proof`, `result`, `date` and the `minutes` the proof took). A ticket without both is open. `ar next` shows the state, `ar next --free` only what can start now. `ar report <project> [--milestone M1-M4]` prints one line per ticket (status, worker models in the order they ran, rounds as the number of worker sessions, minutes, USD, e2e results with their minutes), then the sums, the fix tickets (title starts with `Fix:`) and the number of changelog entries with how many of them are functional. Its data comes only from `status.json`, `sessions.jsonl` and the tickets.
+
+Several runs at once: every run holds locks (`.agentic-run/locks/`) for its repos (`repo-<name>`), the resources of its lane (`platform` → `k3d`) and `resources` from the header; the bookkeeping in the project runs under `bookkeeping`. Every run works in worktrees `.agentic-run/wt/<ID>/<repo>`, the main checkout of every repo stays on the main branch. Merge: rebase onto the main branch, check command of the repo, squash merge. If the rebase was a no-op (same commit before and after), the check command is skipped, because the checkers saw exactly this tree, and the output has a line `Merge gate <repo>: rebase was a no-op, check command skipped`. A conflict or a red check ends the run as `failed`; the restart continues on the rebased branch.
+
+| Status | Meaning |
+|---|---|
+| `open` | not started yet. With the note "Session aborted": a session failed, for example through the usage limit. Branch and state stay, the next start continues there |
+| `in-progress` | the run is started |
+| `checked` | check passed, not merged yet |
+| `waiting-for-pipeline` | merged into the main branch, waiting at the pipeline gate: no `## Result` yet, tickets that depend on it are not free, and no other ticket of its repos starts (`start` ends with exit 4 and names it) |
+| `done` | merged, and the pipeline gate is green |
+| `blocked` | the worker has stopped, `blocker.md` is in the run folder |
+| `failed` | ten rounds without a clean check |
+| `waiting-for-owner` | the master has decided that the human must decide |
+
+Pipeline gate: a ticket is done only when the pipeline of its pushed commit is green. After the squash merge `start` sets `waiting-for-pipeline` and prints `TICKET <ID>: MERGED (waiting-for-pipeline)`; when every repo of the ticket has `"pipeline": false` it is done at once. The master pushes, then runs `ar gate <project> <ID>`. Per repo it takes the tip of `origin/<main branch>`, which must contain the merged commit, and reads the newest pipeline of that commit on the main branch through the GitLab API of `push_url`, in short calls every 15 seconds until it has ended (at most 180 minutes). The token comes from the Keychain entry `GITLAB_TOKEN` (its name stands only in `scripts/gitlab_token.py`), read anew for every call so a rotation in between does no harm, and goes through standard input into the header of `curl` (`-H @-`): it stands in no argument, no file and no output. Every repo `success`, the jobs of `jobs` and `required_jobs` `success`: `done`, `## Result`, deferred proof to `proofs.md`, exit 0. One repo red (failed, canceled, skipped, manual, or a named job not `success`): status `failed` with the repo and the pipeline in the note and in the output, no Result, exit 3; a red pipeline is a fix ticket. Still running at the end: the status stays, exit 3. A ticket that does not wait is exit 4.
+
+## Owner inbox (`decisions`)
+
+Written by the master, only open questions to the owner. Decided entries are deleted, the decision lands where it applies (spec-results, a new ADR, `## Changes` of the ticket). The master's own decisions are one line under `## Changes` in the ticket and, when they have one of the five kinds, in the changelog.
+
+Header of the file, two lines:
+
+```markdown
+# Owner inbox
+
+Questions only the owner can decide, each with the master's recommendation and the source. Decided entries are deleted; the decision lands where it applies.
+```
+
+```markdown
+## 2026-11-06 · BE-13 · Short title
+- Question: What the owner must decide, in one sentence.
+- Recommendation: What the master proposes, and why in one sentence.
+- Source: Ticket, run folder or spec-results.
+```
+
+## Changelog (`changelog.md`, next to the owner inbox)
+
+Critical decisions Claude took, and only those. A decision is critical when it has one of five kinds: `rule` (weakens a rule of a spec or an ADR), `security` (lowers a security property or widens a right), `outside` (changes something outside Git), `gap` (leaves a known gap), `functional` (touches what the product does for its user). The script writes the entries of the workers from `result.json` (an entry of `decisions` that starts with its kind, `security: …`), the master his own. Every entry is one line: what, why, what was rejected, what it costs to undo. An entry is final when it stands here; only a `functional` one waits for the owner, who confirms or changes it at the end of the milestone. A confirmed functional entry moves to where it applies (spec-results, a new ADR) and loses the mark; a changed one becomes a ticket. Routine decisions are not here: they are `- Decision:` lines in the Result of their ticket.
+
+```markdown
+# Changelog
+
+## PLT-19 · 2026-11-10 · worker
+- **security** What was decided. Why. Rejected: the other path. Undo: what it costs.
+- **functional, waits for the owner** …
+
+## PLT-25 · 2026-11-11 · master
+- **gap** …
+```
+
+## Ticket sections that are added
+
+- `## Changes`: one line per header change that really takes effect: `- <date> · <what> · <why>`. Why and acceptance of the ticket never change. If the master replaces a criterion, its number and the new wording are here; the checkers follow it.
+- Marks at the end of an acceptance criterion, when the ticket has a deferred proof: `[check]` is proven by the `check` before the merge, `[proof]` by the deferred `proof` in the proof round. A criterion that neither of the two can prove does not belong in the ticket.
+- `## Result`: written by the script on `done`: date, status, model, rounds, commits, minutes, USD, per criterion `[x] n — evidence`, result of the proof round, note, `- Decision:` per routine decision of the worker, `- Open <severity>:` per review finding left open.
+
+## Fix ticket
+
+For every red proof of the proof round the master creates a ticket: ID with the prefix of the original ticket and the next free number, `deps` on the original ticket, `effort: S` or `M`, `check` set to the red command and `proof` empty (if the red command is a cluster proof, it cannot turn green from a worktree: then `check` set to the check command of the repo and the red command as `proof`), Why names the original ticket and the red output in one sentence, acceptance: "`<command>` is green against `main`". No ticket is reopened for this.
+
+## Run folder `.agentic-run/<ID>/`
+
+Not versioned. Content: `brief.md` by the master (first lines `Model: …`, `Acceptance: …`, `Review: …`), `state.md`, `result.json` (with `leftovers` and `decisions`) and `blocker.md` by the worker, `acceptance.json` and `review.json` by the checkers (`review.json` holds the open findings and, in every verdict, `read`, `assumption` and `unproven`, see the agent `agentic-reviewer`) plus `-r<N>.json` per round and `.round<N>.json` (before every worker round the script takes the two verdicts out of the way and writes them under that name, for the worker to read). The script reads a verdict file exactly once, when its checker session ends; the gate judges those bytes and never opens the file again. A verdict of an earlier round is reused only if its copy still has the recorded hash, so a changed file means the checker runs again, and a restarted run checks anew, `sessions.jsonl` with role, model, start, end, turns, USD and tokens of every session (acceptance and review run side by side, each end is its own), `sessions-raw.jsonl` with the unchanged result JSON of every session CLI call (to check token counts later; the cost is still summed from `sessions.jsonl`), `status.json` by the script, `cloudsdk-<role>/` as the empty `CLOUDSDK_CONFIG` of each session. Beside them `.agentic-run/locks/` and `.agentic-run/wt/` for locks and worktrees of all runs, and `.agentic-run/proofs/` for the proof round: `<ID>.log` with the full output of the ticket's proof in the last round (overwritten per round) and `setup.stamp`, written after a successful `proof_setup` with the setup command and the main commit of every repo of the contract. While the stamp matches, the next round skips the setup; a `start` that takes a resource lock and `ar down` remove it. After a round the script commits the changed or deleted `proofs.md` together with the tickets it rewrote.
+
+## Watchdog
+
+The master only works when something wakes it; a usage limit that pauses the master itself has no one to wake it after the reset. A scheduled session of the desktop app, fired once after the reset of the usage limit, runs one command and wakes the master only when the script says so; the decision is the script's, never a model's. How the master sets it up, re-arms and ends it: the skill `agentic-watchdog`.
+
+- `ar watchdog <project> --session <id> --task "<text>" [--milestone M5]` writes the standing task `.agentic-run/master.json` (`session`, `task` with whitespace collapsed, `milestone` or null, `set` as date-time). `ar watchdog <project> --off` removes it. The session id matches `^[A-Za-z0-9_-]+$` on set and on read; anything else, or a file that is not a JSON object, is exit 4. The task text is for the master only and never printed.
+- `ar watchdog <project>` prints exactly one line and exits 0: `IDLE <reason>` or exactly `WAKE <session id> <reason>`. A ticket session can write `master.json` and ticket headers and the WAKE line is relayed into the master, so the reason holds only fixed words, integers and ticket IDs that match `^[A-Z]+-[0-9]+$`; any other ticket is named `1 ticket` (`1 ticket failed`). No other text from a ticket or from `master.json` reaches the line. It says WAKE only when all of these hold, checked in this order; the first that fails is the IDLE reason:
+  1. a standing task exists (`no standing task`);
+  2. no lock under `.agentic-run/locks/` is held, so no run, proof round or `down` is alive; a lock file of a dead process holds nothing (`run alive: <holder>`);
+  3. nothing changed for 15 minutes: newest mtime of `master.json` and every `status.json` and `sessions.jsonl` of the run folders (`activity <N> min ago`);
+  4. within the milestone(s) of the standing task, if set: a ticket `failed`, `blocked`, `checked`, `waiting-for-pipeline`, `in-progress` (no run is alive, see 2) or `open` with the note "Session aborted" (reason `<ID> <status>`, `<ID> in-progress without a run`, `<ID> aborted`), else at least one ticket that `ar next --free` shows (`<N> tickets free`). Tickets that are `waiting-for-owner` or `mode: owner` alone give `only the owner's turn`; nothing at all gives `nothing to do`.

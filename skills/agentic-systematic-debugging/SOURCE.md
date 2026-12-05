@@ -1,0 +1,1 @@
+Derived from the skill `systematic-debugging` of the plugin `superpowers` 7.0.2 (MIT licence, see LICENSE). Maintained here as the owner's own skill since 2026-11-14: adapted to sessions that run without a human and to both lanes. There is no sync with the plugin; changes are made here.

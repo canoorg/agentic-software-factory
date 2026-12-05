@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""rotate_token.py: rotate the GitLab token of the sessions through GitLab's self-rotate call and store the new one.
+
+Run by the launchd job `agentic-software-factory.rotate-gitlab-token` (../launchd/). The new token ends LIFETIME_DAYS from today;
+GitLab revokes the old one at once. A failure is reported to the owner by a macOS notification and the file
+~/.claude/state/gitlab-token-rotation-failed.txt, which the next successful run removes. Exit 0 rotated,
+1 not rotated (the Keychain entry is unchanged), 2 rotated but not stored (the token is lost).
+"""
+import datetime
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
+
+LIFETIME_DAYS = 30
+ROTATE_URL = "https://gitlab.com/api/v4/personal_access_tokens/self/rotate"
+TOKEN_SHAPE = re.compile(r"^[A-Za-z0-9_.-]{20,}$")
+FAILURE_FILE = os.path.join(os.path.expanduser("~"), ".claude", "state", "gitlab-token-rotation-failed.txt")
+NOT_ROTATED = "GitLab token rotation failed, the Keychain entry %s is unchanged: " % KEYCHAIN_SERVICE
+LOST = ("GitLab token rotation failed after GitLab rotated: the token is lost, the owner must make a new one "
+        "into the Keychain entry %s: " % KEYCHAIN_SERVICE)
+
+
+def report(message, code):
+    stamp = datetime.datetime.now().isoformat(timespec="seconds")
+    print("%s %s" % (stamp, message), file=sys.stderr)
+    os.makedirs(os.path.dirname(FAILURE_FILE), exist_ok=True)
+    with open(FAILURE_FILE, "a", encoding="utf-8") as f:
+        f.write("%s %s\n" % (stamp, message))
+    subprocess.run(["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title "
+                    "\"agentic-software-factory\" sound name \"Basso\"", "-e", "end run", message], timeout=30)
+    sys.exit(code)
+
+
+def rotate(token, expires):
+    r = subprocess.run(["curl", "-sS", "--fail", "--max-time", "30", "-X", "POST", "-H", "@-",
+                        "--data", "expires_at=" + expires, ROTATE_URL],
+                       input="PRIVATE-TOKEN: %s\n" % token, capture_output=True, text=True)
+    if r.returncode != 0:
+        report(NOT_ROTATED + (r.stderr.strip()[:300] or "curl exit %d" % r.returncode), 1)
+    try:
+        new = json.loads(r.stdout).get("token", "")
+    except (ValueError, AttributeError):
+        new = ""
+    if not TOKEN_SHAPE.match(new):
+        report(LOST + "GitLab answered without a usable token", 2)
+    return new
+
+
+def store(new):
+    command = "add-generic-password -U -a \"%s\" -s %s -w %s\n" % (getpass.getuser(), KEYCHAIN_SERVICE, new)
+    try:
+        written = subprocess.run(["security", "-i"], input=command, capture_output=True, text=True, timeout=30)
+        stored = written.returncode == 0 and read_token() == new
+    except subprocess.TimeoutExpired:
+        stored = False
+    if not stored:
+        report(LOST + "the Keychain refused the write", 2)
+
+
+def main():
+    try:
+        token = read_token()
+    except subprocess.TimeoutExpired:
+        token = ""
+    if not token:
+        report(NOT_ROTATED + "the entry cannot be read", 1)
+    expires = (datetime.date.today() + datetime.timedelta(days=LIFETIME_DAYS)).isoformat()
+    store(rotate(token, expires))
+    if os.path.exists(FAILURE_FILE):
+        os.remove(FAILURE_FILE)
+    print("%s GitLab token rotated, the new one ends %s" % (datetime.datetime.now().isoformat(timespec="seconds"), expires))
+
+
+if __name__ == "__main__":
+    main()

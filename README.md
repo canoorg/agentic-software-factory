@@ -1,0 +1,106 @@
+# agentic-software-factory
+
+A ticket workflow for Claude Code and the global rules it works by, kept as the folder `~/.claude`. A master session picks tickets; a script (`skills/agentic-run/scripts/agentic-run.py`) runs one worker session per ticket in a git worktree, has an acceptance checker and a reviewer judge the result in sessions of their own, repeats until both are clean, merges, and waits for the pipeline of the pushed commit. `PRINCIPLES.md` holds the rules for decisions and code and is loaded into every session through `CLAUDE.md`.
+
+Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licensed work; each keeps its `LICENSE` and `SOURCE.md`.
+
+## What it needs
+
+Required:
+
+- **Claude Code** (the CLI `claude`); the script starts Claude Code sessions only. Tested with 2.1.325.
+- **Git** and **Python 3** (standard library only, no `pip`). Tested with Git 2.51.0 and Python 3.15.2.
+- **macOS.** The GitLab token lives in the Keychain (`security`), its rotation is a `launchd` job, and the watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app. Other systems are not tested.
+
+The author's choices, needed only by projects that use them:
+
+- **GitLab** as the source of truth: the pipeline gate reads GitLab's API with a token from the Keychain. A repo marked `"pipeline": false` in its contract needs neither GitLab nor the token.
+- **`agentic-run.defaults.json`:** `tools` holds only what every project needs (`git`, `jq`) and `services` is empty; a project names its own stack under `tools` and `services` of its contract (`.claude/agentic-run.json`). The `forbidden` guard patterns fit a Kubernetes, Terraform and Google Cloud project; a different stack edits that list in its own copy.
+- **`rtk`**, a token-saving CLI proxy: `CLAUDE.md` imports `RTK.md`. Without `rtk` the text is loaded and changes nothing; delete the line `@RTK.md` if you do not want it.
+
+## Install
+
+You need only Claude Code, Git and Python 3 to start:
+
+```
+git clone <url of this repo> ~/agentic-software-factory
+cd ~/agentic-software-factory && claude
+```
+
+Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skill checks the tools, places the repo at `~/.claude` (also when Claude Code already made that folder; it asks before it replaces a file that differs), names what is machine-local and ends with three proofs, which it quotes: both test suites end with `OK`, and the lint of an example project prints `Lint: 0 problem(s)` and `exit 0`. None of them needs Docker, GitLab or a token. Afterwards the first clone is no longer needed.
+
+## Skills and agents
+
+| Name | What it does |
+|---|---|
+| `agentic-requirements-analyzer` | The interview before any ticket or spec: splits a one-sentence request into single requirements, has the owner confirm kind and urgency, names the next skill |
+| `agentic-spec-master` | Writes the spec of a milestone with the owner and cuts its tickets after his release |
+| `agentic-spec-reviewer` (agent) | Second reader of a spec draft, read-only |
+| `agentic-master-shell` | Creates or checks the shell of a project: `AGENTS.md`, contract, docs folders, owner inbox |
+| `agentic-create` | Writes one ticket so that a worker can finish it and a checker can prove it |
+| `agentic-master` | Turns a session into the master: checks tools and services, loads role and state |
+| `agentic-run` | The master's procedure and the script; `agentic-ticket-format.md` holds the formats, `checklists/` the area rules |
+| `agentic-worker`, `agentic-acceptance`, `agentic-reviewer` (agents) | Implement, check the acceptance of, and review one ticket; started only by the script |
+| `agentic-diagnose` (agent) | Finds why the environment is red, read-only |
+| `agentic-watchdog` | Wakes the master after a usage limit paused it |
+| `agentic-milestone-review` | Reviews a finished milestone with the owner: decisions, fix tickets, findings, costs |
+| `agentic-milestone-close` | The end sitting of a milestone: acceptance file, owner's steps, hand-over, clean-up |
+| `agentic-test-driven-development`, `agentic-systematic-debugging`, `agentic-verification-before-completion` | Working rules the checklists switch on in ticket sessions |
+| `adr` | Writes or reviews Architecture Decision Records |
+| `agentic-install` | Installs this repo at `~/.claude` and proves it |
+
+Order in a project: `agentic-requirements-analyzer` → `agentic-spec-master` (with `agentic-spec-reviewer`) → `agentic-create` → `agentic-master` with `agentic-run` → `agentic-milestone-review` → `agentic-milestone-close`. `agentic-master-shell` runs once per project, before its first ticket.
+
+## Not included
+
+`checklists` in `agentic-run.defaults.json` names plugins and skills that ticket sessions of an area switch on. They are not in this repo; a missing one only means the session runs without it.
+
+- Plugins of the marketplace `claude-plugins-official`: `jdtls-lsp`, `context7`, `frontend-design`, `playwright`, `typescript-lsp`. Install with Claude Code's `/plugin` command.
+- The plugin `taste-skill@taste-skill` and the skills `impeccable`, `apple-design`, `emil-design-eng`, `animate`, `animation-performance`, `review-animations`, `mobile-native`, `break-ui`: their source and licence are not recorded in this repo. Install them from a source you trust or remove them from `checklists`.
+- The script keeps the plugins `ponytail`, `rtk-plugin` and `security-guidance` switched on in ticket sessions if they are installed; none is required.
+
+## Machine-local, never in the repo
+
+The `.gitignore` is a whitelist: a file is tracked only when it names it. Everything else Claude Code keeps in `~/.claude` stays local: `settings.json` and `settings.local.json`, transcripts and memory (`projects/`), `sessions/`, `history.jsonl`, `plugins/`, `cache/`, `scheduled-tasks/`, the logs of the scripts (`state/`), and third-party skills and agents. The GitLab token lives only in the Keychain.
+
+## Configuration
+
+| | Global | Project |
+|---|---|---|
+| File | `~/.claude/agentic-run.defaults.json` | `<project>/.claude/agentic-run.json` |
+| Holds | `tools`, `services`, `main_branch`, `parallel`, `forbidden`, `preflight`, `checklists`, `providers`, `models` | `tickets`, `decisions`, `repos` (`path`, `check`, `checklist`, `push_url`), optionally `main_branch`, `resource_commands`, `proof_setup` |
+
+The project contract wins; a default applies where the project leaves the key out, except `tools` (union), `services` (merged by name, project wins) and `checklists` (filled per repo). Formats: [`skills/agentic-run/agentic-ticket-format.md`](skills/agentic-run/agentic-ticket-format.md).
+
+`skills/agentic-run/scripts/migrate_english.py` converts a project written in the workflow's earlier German identifiers; the script names it when it finds one. A new project never needs it.
+
+## Tests
+
+```
+python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
+python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
+```
+
+The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.
+
+## GitLab token
+
+The token lives in the Keychain entry named in `gitlab_token.py` and nowhere else; every script hands it to `curl` on standard input. Store it yourself: `security add-generic-password -a "$USER" -s GITLAB_TOKEN -w` (it prompts for the value).
+
+`rotate_token.py` rotates it through GitLab's self-rotate call (scope `self_rotate`, end date 30 days ahead) and writes the new token to the same entry. Exit 1: not rotated, entry unchanged. Exit 2: rotated but not stored; make a new token. Failures show a notification and go to `~/.claude/state/`. The optional schedule runs it on Sundays and at login:
+
+```
+cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.rotate-gitlab-token.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist
+```
+
+Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-token`.
+
+## Other tools
+
+`PRINCIPLES.md` has no import line, so Codex CLI and Antigravity can read it too. Neither link has been tried with the tool:
+
+```
+ln -s ~/.claude/PRINCIPLES.md ~/.codex/AGENTS.md
+mkdir -p ~/.gemini && printf '%s\n' '@[Principles](~/.claude/PRINCIPLES.md)' > ~/.gemini/AGENTS.md
+```
