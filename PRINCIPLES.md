@@ -111,6 +111,9 @@ In this order; a later rule never justifies breaking an earlier one.
 - The e2e project has three layers, and dependencies point downward only: stories in the language of the domain, steps, adapters (API module, database module, browser).
 - An end-to-end test imitates the end user: it acts only through what a user reaches (the browser, the public API) and judges what a user sees. So the e2e project is a repo of its own, not a folder of a service or of the frontend.
 - Every end-to-end run starts its own stack from the built images, runs the tests against it and takes it down again, also when a test fails. No run uses a stack another run left.
+- That stack is plain containers of every project of the software lane (the services, the gateway, the frontend and what they need: database, broker, identity provider), not a cluster; a local cluster belongs to the platform lane. The e2e project itself runs beside the stack, not in it.
+- One command starts the run, locally and in the pipeline alike. It takes every project from the branch that carries the run's name where one exists, and from the default branch where none does.
+- A green end-to-end run of the branch is the gate before a merge to the default branch, for every project of the software lane, also when the e2e project itself did not change.
 - An end-to-end test is written in Gherkin, run by Cucumber and drives the browser with Playwright: one feature file per user story, in the words of the story (Given, When, Then), one scenario per end-to-end test. The feature files are the story layer; a step holds no selector and no URL, those live in the adapters. Only end-to-end tests are written this way; unit and integration tests stay plain code.
 
 ## Frontend
