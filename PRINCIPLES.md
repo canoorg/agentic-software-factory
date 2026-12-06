@@ -92,6 +92,12 @@ In this order; a later rule never justifies breaking an earlier one.
 - **A shortcut is not marked in the code.** A known limit ("works only for …", "replace when …") is a known gap: in the ticket workflow it is reported as a leftover and becomes a ticket when there is a condition under which it must be replaced, otherwise one line in the record saying why it stays. Outside a ticket it goes into the commit message, and into a ticket under the same condition.
 - For manifests, pipelines and infrastructure SOLID and DRY are no yardstick: a repeated block that can be read in place beats an indirection. What counts there: least privilege, pinned versions, a deterministic order, a proof that fails when the rule is taken out.
 
+## Names
+
+- A repo says what it is by its ending: a backend project ends in `-be`, a frontend project in `-fe`, an end-to-end test project in `-at`, the API module of a service in `-api`.
+- A type of an interface ends in `Api` (Interfaces between services).
+- What a tool can check about a name is checked by the tool (the workflow's check for repo names, the architecture test for types and packages), not argued in a review.
+
 ## Interfaces between services
 
 - The outgoing interface of a service is its API module and nothing else: the contract, its types and its client. A consumer (another service, the frontend, the e2e project) works against the API module only; an architecture test forbids every other way in.
@@ -111,7 +117,7 @@ In this order; a later rule never justifies breaking an earlier one.
 - The e2e project has three layers, and dependencies point downward only: stories in the language of the domain, steps, adapters (API module, database module, browser).
 - An end-to-end test imitates the end user: it acts only through what a user reaches (the browser, the public API) and judges what a user sees. So the e2e project is a repo of its own, not a folder of a service or of the frontend.
 - Every end-to-end run starts its own stack from the built images, runs the tests against it and takes it down again, also when a test fails. No run uses a stack another run left.
-- That stack is plain containers of every project of the software lane (the services, the gateway, the frontend and what they need: database, broker, identity provider), not a cluster; a local cluster belongs to the platform lane. The e2e project itself runs beside the stack, not in it.
+- That stack is plain containers of every project of the software lane (the services, the gateway, the frontend and what they need: database, broker, identity provider), not a cluster; a local cluster belongs to the platform lane. The file that defines the stack lives in the e2e project; the e2e project itself runs beside the stack, not in it.
 - One command starts the run, locally and in the pipeline alike. It takes every project from the branch that carries the run's name where one exists, and from the default branch where none does.
 - A green end-to-end run of the branch is the gate before a merge to the default branch, for every project of the software lane, also when the e2e project itself did not change.
 - An end-to-end test is written in Gherkin, run by Cucumber and drives the browser with Playwright: one feature file per user story, in the words of the story (Given, When, Then), one scenario per end-to-end test. The feature files are the story layer; a step holds no selector and no URL, those live in the adapters. Only end-to-end tests are written this way; unit and integration tests stay plain code.
