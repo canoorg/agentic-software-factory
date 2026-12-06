@@ -109,7 +109,8 @@ In this order; a later rule never justifies breaking an earlier one.
 - A test writes to a database directly only on the developer machine and in the throwaway environment of the pipeline. Against the cloud a test uses the public API only.
 - The database access of tests is generated, not written: after every change of a schema the pipeline reads the database and publishes an npm module with a type per table and typed insert, select and delete (for Postgres and TypeScript: Kysely with kysely-codegen), as a snapshot on a feature branch. No test holds SQL as a string.
 - The e2e project has three layers, and dependencies point downward only: stories in the language of the domain, steps, adapters (API module, database module, browser).
-- The e2e project is a repo of its own, not a folder of a service or of the frontend.
+- An end-to-end test imitates the end user: it acts only through what a user reaches (the browser, the public API) and judges what a user sees. So the e2e project is a repo of its own, not a folder of a service or of the frontend.
+- Every end-to-end run starts its own stack from the built images, runs the tests against it and takes it down again, also when a test fails. No run uses a stack another run left.
 - An end-to-end test is written in Gherkin, run by Cucumber and drives the browser with Playwright: one feature file per user story, in the words of the story (Given, When, Then), one scenario per end-to-end test. The feature files are the story layer; a step holds no selector and no URL, those live in the adapters. Only end-to-end tests are written this way; unit and integration tests stay plain code.
 
 ## Frontend
