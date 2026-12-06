@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -73,6 +74,8 @@ AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
 KEEP_PLUGINS = ("ponytail@", "rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")  # the only way a session pushes
+EFFORTS = ("S", "M", "L")
+IMPORTANCE = ("must", "should", "could")
 MODELS = {"S": ("sonnet", "haiku", "sonnet"),  # effort -> worker, acceptance, review
           "M": ("sonnet", "sonnet", "opus"),
           "L": ("opus", "sonnet", "opus")}
@@ -182,7 +185,7 @@ def load_contract(project):
     services.update({x.get("name"): x for x in c.get("services", [])})
     c["services"] = list(services.values())
     for key in ("main_branch", "permissions", "forbidden", "parallel", "lanes", "proof_setup", "resume", "resource_commands",
-                "preflight"):
+                "preflight", "budget_usd", "overrun_factor"):
         if key not in c and key in d:
             c[key] = d[key]
     c.setdefault("parallel", {"software": "auto", "platform": 1, "gib_per_lane": 2, "max": 4})
@@ -255,6 +258,9 @@ def lint_ticket(t):
     with open(t["path"], encoding="utf-8") as f:
         text = f.read()
     problems, crit, inside = [], [], False
+    for key, allowed in (("importance", IMPORTANCE), ("effort", EFFORTS)):
+        if key in t and t[key] not in allowed:
+            problems.append("%s '%s' is not one of %s" % (key, t[key], ", ".join(allowed)))
     for line in text.split("\n"):
         if line.startswith("**Acceptance:**"):
             inside = True
@@ -635,6 +641,18 @@ def refuse_unlisted(c, models):
                 % (model, name), 4)
 
 
+def over_budget(c, effort, usd):
+    """True when the cost is more than overrun_factor times the budget of the effort; never without both."""
+    budget, factor = c.get("budget_usd", {}).get(effort), c.get("overrun_factor")
+    return budget is not None and factor is not None and usd > factor * budget
+
+
+def importance_rank(t):
+    """must before should before could; a ticket without the field counts as should, an unknown value comes last."""
+    value = t.get("importance", "should")
+    return IMPORTANCE.index(value) if value in IMPORTANCE else len(IMPORTANCE)
+
+
 def sort_key(t):
     m = re.match(r"([A-Za-z]+)-(\d+)", t["id"])
     return (t.get("milestone", ""), m.group(1) if m else t["id"], int(m.group(2)) if m else 0)
@@ -664,7 +682,7 @@ def startable(project, c, ts, state, scope, free):
     With free, only the auto tickets that can start now."""
     ready = [t for t in scope if status_of(state, t["id"]) == "open"
              and all(status_of(state, d) == DONE for d in t["deps"])]
-    auto = [t for t in ready if t.get("mode", "auto") == "auto"]
+    auto = sorted((t for t in ready if t.get("mode", "auto") == "auto"), key=importance_rank)
     cap = capacity(project, c) if free else None
     gated = {r: x["id"] for x in ts.values() if status_of(state, x["id"]) == WAITING for r in repo_names(x)}
     shown = []
@@ -1505,6 +1523,10 @@ def cmd_start(a):
 
     sev = [f.get("severity") for f in findings]
     print("TICKET %s: %s (%s)" % (t["id"], outcome.upper(), status))
+    spent = (load_json(os.path.join(run, "status.json")) or {}).get("usd", 0)
+    if over_budget(c, t.get("effort"), spent):
+        print("OVERRUN %s: $%.2f spent, more than %s times the budget $%.2f of effort %s; decide anew" % (
+            t["id"], spent, c["overrun_factor"], c["budget_usd"][t["effort"]], t["effort"]))
     print("Model %s, rounds %d of %d, turns %d, %d min, $%.2f" % (
         worker, round_no, MAX_ROUNDS, tot.get("turns", 0), (time.time() - started) // 60, tot.get("usd", 0)))
     print("Tokens: input %d, cache new %d, cache read %d, output %d" % tuple(
@@ -1843,7 +1865,7 @@ def cmd_report(a):
     wanted = milestones(a.milestone) if a.milestone else None
     scope = [t for t in sorted(ts.values(), key=sort_key) if not wanted or t.get("milestone") in wanted]
     print(REPORT % ("ticket", "status", "worker", "rounds", "min", "usd", "e2e result(minutes)"))
-    counts, minutes, usd, proof_minutes = {}, 0, 0.0, 0.0
+    counts, minutes, usd, proof_minutes, by_effort = {}, 0, 0.0, 0.0, {}
     for t in scope:
         run, row = os.path.join(project, ".agentic-run", t["id"]), state.get(t["id"])
         st = load_json(os.path.join(run, "status.json")) or {}
@@ -1865,6 +1887,8 @@ def cmd_report(a):
         status = status_of(state, t["id"])
         counts[status] = counts.get(status, 0) + 1
         minutes, usd = minutes + mins, usd + cost
+        if cost and t.get("effort") in EFFORTS:
+            by_effort.setdefault(t["effort"], []).append(cost)
         proof_minutes += sum(e.get("minutes") or 0 for e in e2e)
         print(REPORT % (t["id"], status, ">".join(dict.fromkeys(filter(None, workers))) or (row[3] if row else "–"),
                         len(workers) or (row[4] if row else "–"), mins, "%.2f" % cost,
@@ -1872,6 +1896,11 @@ def cmd_report(a):
     print("Tickets: %d (%s)" % (len(scope), ", ".join("%s=%d" % kv for kv in sorted(counts.items()))))
     print("Minutes: %d in runs, %.1f in proofs" % (minutes, proof_minutes))
     print("Cost: $%.2f" % usd)
+    for effort in [e for e in EFFORTS if e in by_effort]:
+        costs, budget = by_effort[effort], c.get("budget_usd", {}).get(effort)
+        line = "Effort %s: %d tickets with cost, median $%.2f, " % (effort, len(costs), statistics.median(costs))
+        print(line + ("no budget" if budget is None or "overrun_factor" not in c else "budget $%.2f, %d over %s times the budget"
+                      % (budget, sum(over_budget(c, effort, x) for x in costs), c["overrun_factor"])))
     fixes = [t for t in scope if t.get("title", "").startswith("Fix:")]
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:

@@ -25,6 +25,16 @@ Everything Claude produces that stays is English, whatever language the conversa
 
 1. Security  2. Correctness  3. Reversibility  4. Simplicity  5. Speed and cost
 
+## Cost, benefit and importance
+
+On trial since 2026-12-06; kept or changed at the next milestone review.
+
+- **Cost** is everything a solution uses: building it (usage and run time, measured per ticket), running it (cloud money, pipeline minutes per run), the load afterwards (new parts, new dependencies, more to maintain), what it costs to undo, and the owner's time.
+- **Benefit** is what is better afterwards: a user sees or can do something; a risk is gone (how likely times how costly); time or money saved later (minutes per pipeline times runs a month); the product shows a skill it is meant to show.
+- **Importance** is the owner's: must (the milestone's goal, security, correctness), should, could. Urgency is a question of its own.
+- Cost and benefit weigh at rank 5 of the order above, never before it. They choose only among solutions that already meet security, correctness and reversibility, and decide how far a level of the quality profile is taken. The core is never weighed.
+- Estimates are coarse: small, medium, large. Each is compared with the measured value at the milestone review, so the next one is better. No false precision.
+
 ## The core, the levels and iteration
 
 No software and no platform is ever perfect; the product gets better iteration by iteration.

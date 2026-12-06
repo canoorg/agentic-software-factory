@@ -10,7 +10,7 @@ You prepare the owner's review of one milestone and then work through it with th
 
 ## 1. Collect
 
-1. `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py report . --milestone <M>`: tickets, models, rounds, minutes, cost, e2e results, fix tickets, count of changelog entries and how many are functional. Take every number from this output; do not add anything up by hand.
+1. `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py report . --milestone <M>`: tickets, models, rounds, minutes, cost, e2e results, cost per effort against its budget, fix tickets, count of changelog entries and how many are functional. Take every number from this output; do not add anything up by hand.
 2. Read `changelog.md` next to the owner inbox (the contract key `decisions` names the inbox). Format and kinds are in `~/.claude/skills/agentic-run/agentic-ticket-format.md`.
 3. Read the fix tickets of the milestone (title starts with `Fix:`): the Why and the note of the Result.
 4. Collect the lines `- Open minor:` and `- Open major:` from the Results of the milestone's tickets, and the open points of the milestone's file in `docs/spec-results/`, if there is one.
@@ -28,6 +28,7 @@ Write `docs/workflow/milestone-review-<M>.md`, in English. It is short-lived: it
 5. **Fix tickets**: a table with ticket, origin ticket, cause, kind (platform defect, product defect, proof defect) and cost.
 6. **Open findings and gaps**: every open review finding and every `gap` entry, each with the ticket that covers it or one line saying why it stays. One without either becomes a ticket now (skill `agentic-create`).
 7. **Patterns**: what cost time or money more than once, with the number that shows it. No pattern without a number.
+8. **Estimates**: per effort the lines `Effort …` of the report (tickets with a cost, median, overruns), and a proposed budget per effort, the median of this milestone rounded, beside the one in force (`budget_usd`, `~/.claude/skills/agentic-run/agentic-ticket-format.md`). A budget you take goes into the project's contract; it is a technical decision.
 
 ## 3. Go through it with the owner
 

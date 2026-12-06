@@ -35,7 +35,7 @@ Every step the milestone needs that has never run (a rehearsal, a destroy, a mig
 
 ## 6. The technical decisions, before the release
 
-Put the list of your technical decisions to the owner as one table: number, decision, choice, alternative rejected, what turning back costs. He marks what he wants to talk about; talk through those, then work in his answers. One he overturns is his decision now and moves to his numbered list. Nothing of this list is final before his answer.
+Put the list of your technical decisions to the owner as one table: number, decision, choice, alternative rejected, what turning back costs, cost (small, medium or large, plus the running cost per month where there is one), benefit in a few words, your recommendation (`~/.claude/PRINCIPLES.md`, "Cost, benefit and importance"). He marks what he wants to talk about; talk through those, then work in his answers. One he overturns is his decision now and moves to his numbered list. Nothing of this list is final before his answer.
 
 ## 7. Second reader
 
@@ -47,4 +47,4 @@ Ask the owner for the release with the open points and the unproven steps in fro
 
 ## 9. After the release
 
-The spec is frozen. Deviations go to `docs/spec-results/<name>.md` and the changelog, never into the spec. The analyzer records the spec carries are deleted. The tickets are cut in the spec's order with `agentic-create`, and `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py lint .` reports no problem.
+The spec is frozen. Deviations go to `docs/spec-results/<name>.md` and the changelog, never into the spec. The analyzer records the spec carries are deleted. The tickets are cut in the spec's order with `agentic-create`, each with the importance of the requirement it carries, and `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py lint .` reports no problem.

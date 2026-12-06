@@ -102,6 +102,12 @@
     "gib_per_lane": 2,
     "max": 4
   },
+  "budget_usd": {
+    "S": 2.5,
+    "M": 5,
+    "L": 12
+  },
+  "overrun_factor": 2,
   "forbidden": [
     "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)git\\b(?:\\s+-[cC]\\s+\\S+|\\s+--\\S+)*\\s+push\\b",
     "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)gcloud\\b",

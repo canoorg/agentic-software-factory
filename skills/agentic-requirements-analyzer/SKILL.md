@@ -1,6 +1,6 @@
 ---
 name: agentic-requirements-analyzer
-description: The interview at the front door of a session that plans work: the owner says in one sentence what he wants; the skill reads the project first, splits the request into single requirements, has the owner confirm the kind and the urgency of each, asks only what is his, derives the rest, writes one short record per requirement and names the next skill. Use when the owner asks for a feature, a fix, a refactoring, an architecture or security change or an analysis, before any ticket or spec is written.
+description: The interview at the front door of a session that plans work: the owner says in one sentence what he wants; the skill reads the project first, splits the request into single requirements, has the owner confirm the kind, the importance and the urgency of each, asks only what is his, derives the rest, writes one short record per requirement and names the next skill. Use when the owner asks for a feature, a fix, a refactoring, an architecture or security change or an analysis, before any ticket or spec is written.
 ---
 
 # agentic-requirements-analyzer
@@ -13,7 +13,7 @@ You turn what the owner wants into requirements a ticket or a spec can carry. He
 2. Read: the changelog beside the owner inbox (the contract key `decisions` names the inbox), the open tickets (`python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py next .`), the spec results of the specs the request touches, and the code it touches. More than a few files go to a read-only subagent that returns the facts, not the files.
 3. Split a mixed request into single requirements, one outcome each. Name what is already carried by a ticket, a spec or a changelog entry, and drop it from the interview.
 
-## 2. Kind and urgency (one round)
+## 2. Kind, importance and urgency (one round)
 
 For each requirement propose its kind with one line of reason; he confirms or changes it:
 
@@ -25,6 +25,8 @@ For each requirement propose its kind with one line of reason; he confirms or ch
 | architecture | an ADR (skill `adr`), then tickets |
 | security | containment first when a secret or a system is exposed, then tickets |
 | analysis | a read-only subagent and a short-lived report |
+
+Ask the importance of each, the owner's word (`~/.claude/PRINCIPLES.md`, "Cost, benefit and importance"): **must** (the milestone's goal, security, correctness) · **should** · **could**. Derive its benefit in one line: what a user sees or can do, which risk is gone, what is saved later, which skill the product shows.
 
 Ask the urgency of each, never assume it: **now** (interrupts running work) · **this milestone** · **later**. Show every collision with running work: a ticket in progress in the same repo, a lock, a milestone the change would move. You do not reorder running work; he does. An exposed secret or system: say so at once and recommend containment as **now**.
 
@@ -62,7 +64,8 @@ Write one record per requirement to `docs/workflow/requirements.md` (place: `~/.
 
 ```markdown
 ## <date> · R<n> · Short title
-- Kind: feature, because … · Urgency: this milestone · Path: agentic-create
+- Kind: feature, because … · Importance: must · Urgency: this milestone · Path: agentic-create
+- Benefit: one line, derived.
 - Goal: what is different afterwards, for whom.
 - Done when: the observable result; shown by whom, with which command or evidence.
 - Not: non-goals; what must not change.
@@ -78,4 +81,4 @@ Name the next skill per record and why, in one line:
 - analysis: a read-only subagent with the question, the time box and the form of the result;
 - a secret or a system exposed: containment first (what is exposed, where it is now, rotation or closing on the owner's word), then the fix.
 
-Report in at most eight lines: the requirements with kind, urgency and path, the collisions, what waits for him.
+Report in at most eight lines: the requirements with kind, importance, urgency and path, the collisions, what waits for him.

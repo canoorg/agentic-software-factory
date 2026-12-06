@@ -16,7 +16,7 @@ You implement exactly one ticket. The task names the ticket, the run folder, the
 You are a fresh session and do not know the previous round. 1. Read `state.md`, then the newest `review.round<N>.json` and `acceptance.round<N>.json` in the run folder (the verdicts of the last check, set aside by the script), then `git diff <base>..HEAD --stat` per repo. Your task is the findings with severity `blocker` or `major` and the criteria that did not pass.
 2. Fix them, commit, update `state.md` and `result.json`, stop.
 
-- Fix the open findings with severity `minor` in the same round: a round runs anyway.
+- Fix the open findings with severity `minor` in the same round: a round runs anyway. One whose `problem` says it stays, leave.
 - If you think a finding is wrong, do not ignore it. Give your reasons in `state.md` under the heading Objection. The reviewer reads that in the next round and withdraws or stands by it. If he stands by it, the finding holds.
 - You never write or change a verdict file (`review.json`, `acceptance.json`, their `.round<N>` copies). The script removes every verdict it did not see a checker write and then runs the checkers again.
 

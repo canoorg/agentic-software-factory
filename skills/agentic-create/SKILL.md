@@ -14,6 +14,7 @@ The formats (header fields, fix ticket, sections that are added) are in `~/.clau
 1. One ticket, one lane, one outcome. If the work needs a setting outside Git, money, an access, a force push or something made public, split it: the code as `mode: auto`, the step outside as `mode: owner` with `deps` on the first.
 2. Name every repo the ticket changes (`repo`, `other_repos`). A repo that is only read is not named.
 3. Find the next free number of the prefix by listing the folder, not from memory.
+4. `importance` is the owner's word from the requirement record (`must`, `should`, `could`); without one, leave it out (it counts as `should`). `effort` is your size estimate, `S`, `M` or `L`; it sets the budget of the ticket.
 
 ## The why
 

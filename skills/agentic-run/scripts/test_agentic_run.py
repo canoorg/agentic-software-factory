@@ -223,6 +223,18 @@ class LoadContract(Case):
         write(self.defaults, json.dumps({"forbidden": ["default-a"]}))
         self.assertEqual(self.contract()["forbidden"], ["default-a"])
 
+    def test_budgets_come_from_the_defaults_and_a_project_overrides_them(self):
+        write(self.defaults, json.dumps({"budget_usd": {"S": 1, "M": 2, "L": 3}, "overrun_factor": 2}))
+        c = self.contract()
+        self.assertEqual((c["budget_usd"], c["overrun_factor"]), ({"S": 1, "M": 2, "L": 3}, 2))
+        c = self.contract(budget_usd={"S": 9}, overrun_factor=3)
+        self.assertEqual((c["budget_usd"], c["overrun_factor"]), ({"S": 9}, 3))
+
+    def test_the_installed_defaults_hold_a_budget_per_effort_and_the_overrun_factor(self):
+        d = json.loads(read(os.path.join(HERE, "..", "..", "..", "agentic-run.defaults.json")))
+        self.assertEqual(sorted(d["budget_usd"]), ["L", "M", "S"])
+        self.assertGreater(d["overrun_factor"], 1)
+
 
 class Tickets(Case):
     def test_unknown_dependency(self):
@@ -354,6 +366,13 @@ class Next(Case):
     def test_free_with_full_lane(self):
         with mock.patch.object(ar, "capacity", return_value=dict(CAP, platform=0)):
             self.assertEqual([l.split("\t")[0] for l in self.next(free=True)[1:-2]], ["A-2"])
+
+    def test_importance_orders_next_and_keeps_the_order_inside_a_level(self):
+        self.ticket("A-2", deps="[A-1]", effort="L", importance="could")
+        self.ticket("A-10", importance="must")
+        self.assertEqual([l.split("\t")[0] for l in self.next()[1:4]], ["A-10", "B-1", "A-2"])
+        self.ticket("A-10", importance="urgent")
+        self.assertEqual([l.split("\t")[0] for l in self.next()[1:4]], ["B-1", "A-2", "A-10"])
 
     def test_cmd_next(self):
         a = argparse.Namespace(project=self.p, milestone="M1-M2", count=5, free=False)
@@ -955,6 +974,16 @@ class Proofs(Case):
         self.assertEqual(lint("**Acceptance:**\n- Ok.", title="Fix: x", deps="[A-1]"), [])
         self.assertIn("does not name the original ticket (A-2)", lint("**Acceptance:**\n- Ok.", title="Fix: x", deps="[A-2]")[0])
 
+    def test_lint_refuses_an_unknown_importance_or_effort_and_passes_a_ticket_without_them(self):
+        def lint(**header):
+            body = "\n".join("%s: %s" % kv for kv in dict(dict(id="L-2", title="T", deps="[]", repo="app"), **header).items())
+            return ar.lint_ticket(ar.parse_ticket(write(os.path.join(self.p, "lint2.md"),
+                                                        "---\n%s\n---\n# L-2\n\n**Acceptance:**\n- Ok.\n" % body)))
+        self.assertEqual(lint(), [])
+        self.assertEqual(lint(importance="must", effort="L"), [])
+        self.assertEqual(lint(importance="urgent", effort="XL"),
+                         ["importance 'urgent' is not one of must, should, could", "effort 'XL' is not one of S, M, L"])
+
     def test_cleanup_leaves_only_the_default_branch_of_done_tickets(self):
         remote = os.path.join(self.root, "remote.git")
         ar.sh(["git", "init", "-q", "--bare", remote])
@@ -1489,6 +1518,17 @@ class Start(Case):
         self.assertIn("criterion 1: only after the merge", read(os.path.join(self.run_dir, "blocker.md")))
         self.assertNotIn("=== agentic-worker", read(os.path.join(self.run_dir, "prompts.txt")))  # no worker ran
         self.assertIn("ticket", json.loads(read(os.path.join(self.run_dir, "preflight.json"))))
+
+    def test_a_cost_over_twice_the_budget_of_the_effort_is_a_line_for_the_master(self):
+        c = json.loads(read(os.path.join(self.p, ".claude", "agentic-run.json")))
+        write(os.path.join(self.p, ".claude", "agentic-run.json"),
+              json.dumps(dict(c, budget_usd={"S": 1.0, "M": 5.0, "L": 12.0}, overrun_factor=2)))
+        commit_all(self.p, "budget")
+        self.status("A-1", status="open", usd=1.25)  # an earlier run of the same ticket counts
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines()[1],
+                         "OVERRUN A-1: $3.75 spent, more than 2 times the budget $1.00 of effort S; decide anew")
 
     def test_two_rounds_then_merged(self):
         out, err, code = self.start("ok")
@@ -2185,6 +2225,7 @@ class Report(Case):
             "Tickets: 4 (blocked=1, done=2, open=1)",
             "Minutes: 72 in runs, 2.5 in proofs",
             "Cost: $5.68",
+            "Effort S: 4 tickets with cost, median $0.96, no budget",
             "Fix tickets: 2",
             "  A-2        done               Fix: A-1 proof red",
             "  A-4        open               Fix: later"]
@@ -2196,6 +2237,18 @@ class Report(Case):
         self.assertEqual(out[-1], "Changelog: 4 entries, 1 functional waiting for the owner, in docs/workflow/changelog.md")
         self.assertIn("Tickets: 5 (blocked=1, done=2, open=2)", out)
         self.assertIn("Fix tickets: 3", out)
+
+    def test_report_compares_cost_with_the_budget_per_effort(self):
+        self.contract(budget_usd={"S": 1.0, "M": 5.0}, overrun_factor=2)
+        for tid, effort, usd in (("A-1", "S", 1.0), ("A-2", "S", 2.0), ("A-3", "S", 2.5), ("A-4", "M", 4.0),
+                                 ("A-5", "L", 30.0), ("A-6", "S", 0)):
+            self.ticket(tid, effort=effort)
+            self.status(tid, status="failed", usd=usd)
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0].splitlines()
+        self.assertEqual([l for l in out if l.startswith("Effort ")], [
+            "Effort S: 3 tickets with cost, median $2.00, budget $1.00, 1 over 2 times the budget",
+            "Effort M: 1 tickets with cost, median $4.00, budget $5.00, 0 over 2 times the budget",
+            "Effort L: 1 tickets with cost, median $30.00, no budget"])
 
 
 class SessionLog(Case):
