@@ -46,6 +46,7 @@ Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skil
 | `agentic-milestone-review` | Reviews a finished milestone with the owner: decisions, fix tickets, findings, costs |
 | `agentic-milestone-close` | The end sitting of a milestone: acceptance file, owner's steps, hand-over, clean-up |
 | `agentic-test-driven-development`, `agentic-systematic-debugging`, `agentic-verification-before-completion` | Working rules the checklists switch on in ticket sessions |
+| `agentic-audit` | Read-only audit of a whole repo against `PRINCIPLES.md`: ranked findings, no changes, no tickets |
 | `adr` | Writes or reviews Architecture Decision Records |
 | `agentic-install` | Installs this repo at `~/.claude` and proves it |
 
@@ -57,7 +58,7 @@ Order in a project: `agentic-requirements-analyzer` → `agentic-spec-master` (w
 
 - Plugins of the marketplace `claude-plugins-official`: `jdtls-lsp`, `context7`, `frontend-design`, `playwright`, `typescript-lsp`. Install with Claude Code's `/plugin` command.
 - The plugin `taste-skill@taste-skill` and the skills `impeccable`, `apple-design`, `emil-design-eng`, `animate`, `animation-performance`, `review-animations`, `mobile-native`, `break-ui`: their source and licence are not recorded in this repo. Install them from a source you trust or remove them from `checklists`.
-- The script keeps the plugins `ponytail`, `rtk-plugin` and `security-guidance` switched on in ticket sessions if they are installed; none is required.
+- The script keeps the plugins `rtk-plugin` and `security-guidance` switched on in ticket sessions if they are installed; none is required.
 
 ## Machine-local, never in the repo
 

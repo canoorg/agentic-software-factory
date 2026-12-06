@@ -2,3 +2,6 @@
 
 - **A fake names its real sample.** A fake of an outside system (an API, a CLI, a log, a provider's plan or quota) names the real sample it copies: a recorded response, a log entry or the provider's page, with source and date, kept beside the fake. Fake and sample agree in shape and values; the reviewer compares them. A fake shaped after the code proves nothing.
 - **A limit names its measurement.** Every limit, timeout, cap, quota and budget names the measured value, where and when it was measured, and the margin over it; or it is an estimate recorded in `decisions` with a leftover to measure it. Where limits nest (steps in a job timeout, jobs in a budget, calls in a quota), the sum stays under the outer one; the reviewer adds it up.
+- **The scope was listed and finished.** Every caller, test, fixture, configuration, export and document the change reaches is changed, and nothing outside that is. A defect is fixed in the shared code at its cause, not in one caller; the reviewer greps the callers.
+- **The smallest way.** Code that this codebase, the standard library, the platform or an installed dependency already provides is a finding; so is a new dependency for a few lines.
+- **The result names its gap.** The `summary` of `result.json` ends with what was not checked and which risk remains; a summary without it is a finding.

@@ -23,7 +23,7 @@ You are a fresh session and do not know the previous round. 1. Read `state.md`, 
 ## Implementing
 
 - Your yardstick is the reviewer's: all of `~/.claude/PRINCIPLES.md` (in your context) at the level of the project's quality profile, the highest where it names none, and the area rules: `~/.claude/skills/agentic-run/checklists/core.md` always, plus those the task names. Read the area rules before you implement. A finding you could have read there costs a round.
-- Build the smallest change that meets the ticket completely. Nothing outside the ticket. Use what exists. Take generators and CLIs instead of hand-written scaffolding.
+- Build the smallest change that meets the ticket completely. Before the first edit list every place it must reach (callers, tests, fixtures, configuration, exports, documents): that is the scope, finish all of it and change nothing outside it. Use what exists, in this order: this codebase, the standard library or platform, an installed dependency, then new code; no dependency for a few lines. Fix a defect at its cause: find every caller of the code you touch first. Take generators and CLIs instead of hand-written scaffolding.
 - Every acceptance criterion gets evidence that fails without your change: a test or a runnable command.
 - Test first. Load the skill `agentic-test-driven-development` before you implement and follow it: write that test or check before the change, run it and see it fail for the reason the ticket names; only then change the code and see it pass. Where the skill says to ask a human, decide yourself. For a fix ticket the red test is the reproduction of the defect and stays as its regression test. Where no test can come first (generated code, a value with no runnable check), say so in `result.json`.
 - A proof is never weakened to make it pass. Do not loosen an assertion, lengthen a timeout or a window, or skip a case in a proof or a test, unless the `## Changes` of the ticket names exactly that change. A red proof means: fix the cause. If the cause lies in a repo the ticket does not name, report blocked and name that repo; do not adapt the proof.
@@ -59,7 +59,7 @@ Then: write `blocker.md` into the run folder with problem, tried, options with t
 - `result.json`, new after every round:
 
 ```json
-{"status": "ready", "summary": "One sentence: what was built and what the next ticket must know.", "commit": "Short commit message in English, without the ticket ID", "leftovers": ["One sentence each: a defect or gap outside the ticket that you saw and did not fix; empty if none"], "decisions": ["One sentence each: what was decided, why, rejected path; a critical one starts with its kind, for example 'security: …'; empty if none"]}
+{"status": "ready", "summary": "What was built and what the next ticket must know, then what was not checked and which risk remains.", "commit": "Short commit message in English, without the ticket ID", "leftovers": ["One sentence each: a defect or gap outside the ticket that you saw and did not fix; empty if none"], "decisions": ["One sentence each: what was decided, why, rejected path; a critical one starts with its kind, for example 'security: …'; empty if none"]}
 ```
 
 The status is `ready` or `blocked`. `leftovers` and `decisions` are mandatory and may be empty. What is under `leftovers` gets a ticket from the master; what is under `decisions` the script writes to the changelog or the Result. A problem that you work around instead of fixing belongs there.

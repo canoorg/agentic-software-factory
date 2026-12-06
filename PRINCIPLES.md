@@ -64,6 +64,9 @@ No software and no platform is ever perfect; the product gets better iteration b
 - Pin versions; update on purpose. No tag that can move. The one exception is the snapshot of an API module on a feature branch (Interfaces between services).
 - Prefer the change that is easiest to take back. Prefer what the platform already offers over something new.
 - A race is a defect, not flakiness: find the order that makes it deterministic instead of waiting longer.
+- Before the first edit, list every place the change must reach: callers, tests, fixtures, configuration, exports, documents. That list is the scope; finish all of it, change nothing outside it.
+- A defect is fixed once, at its cause: find every caller of the code you touch before you edit, and fix the shared code, not one symptom.
+- Every result ends by saying what was not checked and which risk remains: a worker in its result, a reviewer in its verdict, Claude in its reply to the owner.
 
 ## Model and effort for delegated work
 
@@ -79,7 +82,7 @@ No software and no platform is ever perfect; the product gets better iteration b
 
 In this order; a later rule never justifies breaking an earlier one.
 
-- **As little as possible (KISS, YAGNI).** Every line is needed for the task. No option, abstraction or layer without a second user. What exists is used instead of built anew.
+- **As little as possible (KISS, YAGNI).** Every line is needed for the task. No option, abstraction or layer without a second user. What exists is used instead of built anew. Take the first that fully works: it need not exist; this codebase already has it (use it the way the surrounding code does); the standard library or the platform has it; an installed dependency has it; otherwise the minimum new code. A dependency is never added for a few lines.
 - **SOLID, as far as the code calls for it.** Always: one reason to change per class, function or module (S), and dependencies that point from the detail to the rule, never the other way (D). As soon as there is inheritance or a second implementation: open for extension without editing what works (O), a subtype that can stand in for its type (L), small interfaces cut for their caller (I). Never an abstraction only to satisfy a letter: an interface with one implementation is a layer without a second user.
 - **No third copy (DRY).** The same logic in three places is a defect; in two it is fine. Two things that look alike but change for different reasons are not a copy.
 - **No false resilience.** No catch without handling, no fallback that hides an outage, no retry on a call that is not idempotent, no default instead of an error, no network call without a timeout.

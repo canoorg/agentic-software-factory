@@ -71,7 +71,7 @@ AREAS = (("pipeline", re.compile(r"(^|/)\.gitlab-ci[^/]*\.ya?ml$|^\.gitlab/|^tem
          ("db", re.compile(r"(^|/)(db|migrations?)/|\.sql$")))
 AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
 # Plugins every session of the workflow keeps. All other enabled plugins are switched off for it.
-KEEP_PLUGINS = ("ponytail@", "rtk-plugin@", "security-guidance@")
+KEEP_PLUGINS = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")  # the only way a session pushes
 EFFORTS = ("S", "M", "L")

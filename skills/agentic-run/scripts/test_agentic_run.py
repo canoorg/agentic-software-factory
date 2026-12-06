@@ -701,13 +701,14 @@ class Small(Case):
     def test_session_settings(self):
         home = os.path.join(self.root, "home")
         write(os.path.join(home, ".claude", "settings.json"), json.dumps(
-            {"enabledPlugins": {"ponytail@x": True, "foo@m": True, "bar@m": False, "off@m": False}}))
+            {"enabledPlugins": {"ponytail@x": True, "rtk-plugin@x": True, "security-guidance@x": True,
+                                "foo@m": True, "bar@m": False, "off@m": False}}))
         for skill in ("keep", "drop"):
             os.makedirs(os.path.join(home, ".claude", "skills", skill))
         with mock.patch.object(ar, "HOME", home):
             s = ar.session_settings([{"plugins": ["bar@m"], "skills": ["keep"]}], {"forbidden": ["x"]})
             plain = ar.session_settings([{}], {})
-        self.assertEqual(s["enabledPlugins"], {"foo@m": False, "bar@m": True})
+        self.assertEqual(s["enabledPlugins"], {"ponytail@x": False, "foo@m": False, "bar@m": True})
         self.assertEqual(s["skillOverrides"], {"drop": "off"})
         self.assertIn("guard.py", s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
         self.assertNotIn("hooks", plain)
