@@ -128,7 +128,7 @@ In this order; a later rule never justifies breaking an earlier one.
 
 ## Lanes and areas
 
-- Two lanes say what may run at the same time: **software** and **platform**. Areas say which rules hold on top of this file. Software: backend, frontend, db, e2e. Platform: manifests, infra, pipeline, e2e.
+- Two lanes say what may run at the same time: **software** and **platform**. Areas say which rules hold on top of this file. Software: backend, frontend, db, e2e. Platform: manifests, infra, pipeline, proofs. End-to-end tests are journeys of a user and belong to the software lane; what the platform shows about itself (policies, edge, secrets, admission, a real wake) is a proof, not a journey.
 - The area rules are the checklists of the ticket workflow (`~/.claude/skills/agentic-run/checklists/`). Worker and reviewer read the same ones. An area gets a file of its own once it has five rules that hold nowhere else; until then its rules stand in the nearest area.
 - **Software lane:** a service is built as an onion (hexagonal where ports to several outside systems dominate) with the language and the building blocks of domain-driven design where there is domain logic. The dependency rule is an architecture test in the build (ArchUnit), not prose in a review.
 - **Platform lane:** what a tool can check on the rendered manifests, the pipeline files and the infrastructure code is a static check in the pipeline; the proof on a fresh cluster runs on a schedule.
