@@ -5,6 +5,7 @@
   next   <project> [--milestone M1-M4] [--count 5]   show tickets that can start now
   start  <project> <ID> [--model X] [--no-merge]     Ralph loop for one ticket, then merge
   gate   <project> <ID>                              after the push: done when the pipeline of the pushed commit is green
+  pipeline <project> <ID> [--trace JOB]              the newest pipeline of the pushed ticket branch per repo, its jobs
   record <project> <ID> <status> [--note TEXT]       set a ticket's running state by hand
   result <project> [ID ...]                          rewrite the Result section of done tickets
   capacity <project>                                 free lanes right now (memory, load, running runs)
@@ -60,6 +61,7 @@ STATUSES = ("open", "in-progress", "checked", WAITING, DONE, "blocked", "failed"
 SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance", "agentic-reviewer": "review"}
 POLL_SECONDS = 15
 GATE_MINUTES = 180
+GITLAB_RETRY_MINUTES = 10
 QUIET_MINUTES = 15
 MASTER = os.path.join(".agentic-run", "master.json")
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -88,7 +90,8 @@ Repos of the ticket as worktrees, the first one is the working directory:
 Check in the ticket (mandatory; the worker runs it once on the final state before stopping, not after every edit; the reviewer does not run it): {check}
 Deferred e2e proof (runs only in the proof round at the end of the milestone, not here): {proof}
 Push: {push}
-Area rules (worker and reviewer share them; under ~/.claude/skills/agentic-run/checklists/<name>.md, `core` means none): {checklists}"""
+Pipeline of the pushed ticket branch: {pipeline}
+Area rules (worker and reviewer share them; read each under ~/.claude/skills/agentic-run/): {checklists}"""
 PREFLIGHT = """Preflight for ticket {id}. Check nothing and change nothing. Read the ticket: why, acceptance and `## Changes` (a line there may replace a criterion).
 Decide for every acceptance criterion whether it can be proven where it must be proven:
 - marked [proof]: by the deferred proof on a live cluster after the merge;
@@ -213,6 +216,15 @@ def as_list(value):
     return [x.strip() for x in value.strip("[]").split(",") if x.strip()]
 
 
+QUOTED = re.compile(r'"([^"]*)"|\'([^\']*)\'')
+
+
+def header_value(text):
+    """A header value as written, or the inside of one pair of quotes around it: `title: "Fix: x"` reads `Fix: x`."""
+    m = QUOTED.fullmatch(text.strip())
+    return next(g for g in m.groups() if g is not None) if m else text.strip()
+
+
 def parse_ticket(path):
     with open(path, encoding="utf-8") as f:
         m = re.match(r"---\n(.*?)\n---\n", f.read(), re.S)
@@ -222,7 +234,7 @@ def parse_ticket(path):
     for line in m.group(1).splitlines():
         if ":" in line:
             k, v = line.split(":", 1)
-            t[k.strip()] = v.strip()
+            t[k.strip()] = header_value(v)
     if "id" not in t:
         return None
     t["deps"] = as_list(t.get("deps", ""))
@@ -248,7 +260,26 @@ def load_tickets(project, c):
     return found
 
 
+def is_fix(t):
+    return t.get("title", "").startswith("Fix:")
+
+
 NOT_ON_A_BRANCH = re.compile(r"(`main`|\bmain\b) pipeline|pipeline (of|on) (`main`|main\b)", re.I)
+
+
+def acceptance_items(t):
+    """The criteria of a ticket: the list items right under **Acceptance:**. A paragraph after the list is none."""
+    with open(t["path"], encoding="utf-8") as f:
+        text = f.read()
+    crit, inside = [], False
+    for line in text.split("\n"):
+        if line.startswith("**Acceptance:**"):
+            inside = True
+        elif inside and line.startswith("- "):
+            crit.append(line[2:].strip())
+        elif inside and not line.startswith("  "):
+            break
+    return crit
 
 
 def lint_ticket(t):
@@ -257,17 +288,10 @@ def lint_ticket(t):
         return []
     with open(t["path"], encoding="utf-8") as f:
         text = f.read()
-    problems, crit, inside = [], [], False
+    problems, crit = [], acceptance_items(t)
     for key, allowed in (("importance", IMPORTANCE), ("effort", EFFORTS)):
         if key in t and t[key] not in allowed:
             problems.append("%s '%s' is not one of %s" % (key, t[key], ", ".join(allowed)))
-    for line in text.split("\n"):
-        if line.startswith("**Acceptance:**"):
-            inside = True
-        elif inside and line.startswith("- "):
-            crit.append(line[2:].strip())
-        elif inside and not line.startswith("  "):
-            break
     if not crit:
         problems.append("no acceptance criteria under **Acceptance:**")
     proof = t.get("proof", "").strip()
@@ -279,7 +303,7 @@ def lint_ticket(t):
         if hit and not (mark and mark.group(1) == "proof"):
             problems.append("criterion %d: names '%s', which no ticket branch can show; mark it [proof] with a proof in "
                             "the header, or word it so that the check command proves it" % (n, hit.group(0)))
-    if t.get("title", "").startswith("Fix:"):
+    if is_fix(t):
         why = re.search(r"^\*\*Why:\*\*(.*)$", text, re.M)
         if not t["deps"]:
             problems.append("fix ticket without deps on the original ticket")
@@ -509,14 +533,18 @@ def capacity(project, c):
             "load": round(load, 1), "cpus": cpus, "running": running}
 
 
-def record(project, c, tid, status, model="–", rounds="–", commit="–", note="", extra=(), usd=None, minutes=None):
-    """Write the ticket's running state to .agentic-run/<ID>/status.json; commit the inbox and extra files on main."""
+def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), usd=None, minutes=None):
+    """Write the ticket's running state to .agentic-run/<ID>/status.json; commit the inbox and extra files on main.
+    Model, rounds and commit not given keep what the status file holds."""
     note = " ".join(note.replace("|", "/").split())[:200] or "–"
     run = os.path.join(project, ".agentic-run", tid)
     os.makedirs(run, exist_ok=True)
     old = load_json(os.path.join(run, "status.json")) or {}
-    st = {"status": status, "date": datetime.date.today().isoformat(), "model": model, "rounds": str(rounds),
-          "commit": commit, "note": note, "runs": old.get("runs", 0) + (1 if usd is not None else 0),
+    st = {"status": status, "date": datetime.date.today().isoformat(),
+          "model": old.get("model", "–") if model is None else model,
+          "rounds": old.get("rounds", "–") if rounds is None else str(rounds),
+          "commit": old.get("commit", "–") if commit is None else commit, "note": note,
+          "runs": old.get("runs", 0) + (1 if usd is not None else 0),
           "usd": round(old.get("usd", 0) + (usd or 0), 2), "minutes": int(old.get("minutes", 0) + (minutes or 0)),
           "e2e": old.get("e2e", [])}
     with open(os.path.join(run, "status.json"), "w", encoding="utf-8") as f:
@@ -588,12 +616,23 @@ def status_of(state, tid):
     return state[tid][1] if tid in state else "open"
 
 
-BRIEF_LABEL = re.compile(r"(?:^|[.;][ \t]+)(Model{1,2}|Worker|Acceptance|Review):[ \t]*", re.M | re.I)
+PIPELINE_RED = "pipeline red: "
+
+
+def open_deps(state, t):
+    """The deps that keep a ticket from starting: every one that is not done. A fix ticket also starts on a dep that was
+    merged and then failed at its pipeline gate, which `gate` marks by the start of its note."""
+    return [d for d in t["deps"] if status_of(state, d) != DONE and not (
+        is_fix(t) and status_of(state, d) == "failed" and state[d][6].startswith(PIPELINE_RED))]
+
+
+BRIEF_LABEL = re.compile(r"(?:^|[.;,][ \t]+)(Model{1,2}|Worker|Acceptance|Review):[ \t]*", re.M | re.I)
 BRIEF_VALUE = re.compile(r"([a-z0-9]+(?:[.-][a-z0-9]+)*)\b[ \t]*(low|medium|high|xhigh|max)?", re.I)
 
 
 def brief_roles(project, tid):
-    """Every role label of the brief, at a line start or after '. ', with its value read, or None where it cannot be."""
+    """Every role label of the brief, at a line start or after '. ', '; ' or ', ', with its value read, or None where it
+    cannot be."""
     path = os.path.join(project, ".agentic-run", tid, "brief.md")
     if not os.path.isfile(path):
         return []
@@ -680,8 +719,7 @@ def scoped(project, c, milestone):
 def startable(project, c, ts, state, scope, free):
     """Open tickets of the scope whose deps are done, and of those the auto ones as (ticket, lane, waiting note).
     With free, only the auto tickets that can start now."""
-    ready = [t for t in scope if status_of(state, t["id"]) == "open"
-             and all(status_of(state, d) == DONE for d in t["deps"])]
+    ready = [t for t in scope if status_of(state, t["id"]) == "open" and not open_deps(state, t)]
     auto = sorted((t for t in ready if t.get("mode", "auto") == "auto"), key=importance_rank)
     cap = capacity(project, c) if free else None
     gated = {r: x["id"] for x in ts.values() if status_of(state, x["id"]) == WAITING for r in repo_names(x)}
@@ -894,23 +932,40 @@ def add_lines(path, wanted):
             f.write("\n".join(missing) + "\n")
 
 
-def verdict_lists(rev, acc):
+def filled_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+REVIEW_FIELDS = {"read": lambda v: isinstance(v, list) and bool(v) and all(map(filled_text, v)),
+                 "assumption": filled_text,
+                 "unproven": lambda v: isinstance(v, list)}
+
+
+def verdict_lists(rev, acc, wanted):
     """Findings and criteria of the two verdicts, and what is invalid about them. A verdict whose list is missing
-    or malformed (say, written with the old German keys) is never clean."""
+    or malformed (say, written with the old German keys), a review without the fields that earn a clean verdict and
+    an acceptance with another number of criteria than the `wanted` list items of the ticket are never clean."""
     problems = []
     findings, crit = (rev or {}).get("findings"), (acc or {}).get("criteria")
     if rev and not (isinstance(findings, list) and all(isinstance(f, dict) and "severity" in f for f in findings)):
         problems.append("Review invalid: review.json needs a list 'findings' whose entries have 'severity'")
         findings = []
+    lacking = [k for k, filled in REVIEW_FIELDS.items() if rev and not filled(rev.get(k))]
+    if lacking:
+        problems.append("Review invalid: review.json lacks " + ", ".join(lacking))
     if acc and not (isinstance(crit, list) and all(isinstance(k, dict) for k in crit)):
         problems.append("Acceptance invalid: acceptance.json needs a list 'criteria'")
         crit = []
+    elif acc and len(crit) != wanted:
+        problems.append("Acceptance invalid: %d criteria for the %d list item(s) under **Acceptance:** of the ticket"
+                        % (len(crit), wanted))
     return problems, findings or [], crit or []
 
 
-def gate(repos, rev, acc, project, c):
+def gate(repos, rev, acc, project, c, wanted):
     """Both verdicts must be clean and must belong to the trees that are checked out now. `rev` and `acc` are the
-    verdicts as the runner read them once when the checker sessions ended; the gate opens no verdict file."""
+    verdicts as the runner read them once when the checker sessions ended; the gate opens no verdict file. `wanted`
+    is the number of criteria of the ticket."""
     problems = []
     for name, _, path in repos:
         if dirty(path, project, c):
@@ -922,7 +977,7 @@ def gate(repos, rev, acc, project, c):
                                           capture_output=True).returncode != 0:
                 problems.append("%s does not apply to the current state of %s" % (label, name))
     problems += [label + " is missing" for label, verdict in (("Review", rev), ("Acceptance", acc)) if not verdict]
-    invalid, findings, crit = verdict_lists(rev, acc)
+    invalid, findings, crit = verdict_lists(rev, acc, wanted)
     problems += invalid
     sev = [f.get("severity") for f in findings]
     if "blocker" in sev or "major" in sev:
@@ -1046,6 +1101,17 @@ def worktree(project, tid, name, path, branch, main):
     else:
         git(path, "worktree", "add", "-q", "-b", branch, wt, main)
     return wt
+
+
+def align_with_main(wt, main):
+    """Before a worker starts: a ticket branch without commits of its own moves to the current main (a fast-forward).
+    One with commits of its own keeps them and is not rebased. Returns the number of commits of main the branch lacks."""
+    if git(wt, "rev-list", "--count", main + "..HEAD") == "0":
+        if subprocess.run(["git", "-C", wt, "merge", "--ff-only", "-q", main], capture_output=True).returncode:
+            die("Worktree %s cannot be brought onto `%s` by a fast-forward; clean it or remove it, then start again"
+                % (wt, main), 4)
+        return 0
+    return int(git(wt, "rev-list", "--count", "HEAD.." + main))
 
 
 def drop_worktree(path, wt, branch):
@@ -1172,7 +1238,7 @@ def current_verdict(run, name, kept):
     return kept[name]
 
 
-def verdict_reusable(v, review, repos, wt_of):
+def verdict_reusable(v, review, repos, wt_of, wanted):
     """A clean verdict whose sha matches every repo's HEAD needs no new checker session. `v` is a verdict the
     runner kept from a checker session of this process; a file alone cannot attest itself."""
     if not v:
@@ -1182,7 +1248,7 @@ def verdict_reusable(v, review, repos, wt_of):
         sha = sha.get(rname) if isinstance(sha, dict) else sha if len(repos) == 1 else None
         if not sha or git(wt_of[rname], "rev-parse", "HEAD", check=False) != sha:
             return False
-    invalid, findings, crit = verdict_lists(v if review else None, None if review else v)
+    invalid, findings, crit = verdict_lists(v if review else None, None if review else v, wanted)
     if invalid:
         return False
     if review:
@@ -1204,14 +1270,19 @@ def areas(repos, main):
             names += [name for name, pattern in AREAS if pattern.search(f)]
             if f.endswith((".yaml", ".yml")) and is_manifest(os.path.join(wt, f)):
                 names.append("manifests")
-    return ", ".join(dict.fromkeys(names))
+    return ", ".join("checklists/%s.md" % name for name in dict.fromkeys(names))
 
 
-def environment_failure(acc):
+def environment_failure(failed):
     """True when every failed acceptance criterion is marked as an environment problem, not a code problem."""
-    crit = verdict_lists(None, acc)[2]
-    failed = [k for k in crit if not k.get("passed")]
     return bool(failed) and all(k.get("environment") for k in failed)
+
+
+def checker_failure(problems, failed):
+    """True when the checker, not the code, failed: every problem is an invalid verdict, or every failed criterion is
+    an environment problem and no finding is open. A worker round cannot fix either."""
+    invalid = all(p.startswith(("Review invalid", "Acceptance invalid")) for p in problems)
+    return invalid or environment_failure(failed) and not any(p.startswith("Review open") for p in problems)
 
 
 def note_leftovers(project, c, t, res):
@@ -1346,9 +1417,9 @@ def cmd_start(a):
     problems = lint_ticket(t)
     if problems:
         die("Ticket %s does not pass the lint:\n  %s" % (a.ticket, "\n  ".join(problems)), 4)
-    open_deps = [d for d in t["deps"] if status_of(state, d) != DONE]
-    if open_deps:
-        die("Open dependencies: " + ", ".join(open_deps), 4)
+    waiting_for = open_deps(state, t)
+    if waiting_for:
+        die("Open dependencies: " + ", ".join(waiting_for), 4)
     if t.get("mode", "auto") != "auto":
         die("Ticket %s has mode '%s' and belongs to the owner" % (t["id"], t.get("mode")), 4)
     for other in ts.values():
@@ -1391,29 +1462,41 @@ def cmd_start(a):
         if os.path.exists(os.path.join(r, ".git")):
             ex = git(r, "rev-parse", "--git-path", "info/exclude")
             add_lines(ex if os.path.isabs(ex) else os.path.join(r, ex), [".agentic-run/"])
-    record(project, c, t["id"], "in-progress", worker)
-    wt_of, lines = {}, []
+    wt_of, lines, restart = {}, [], []
     for name, cfg, path in repos:
         wt_of[name] = worktree(project, t["id"], name, path, branch, main)
+        behind = align_with_main(wt_of[name], main)
+        if behind:
+            restart.append("- Restart %s: `%s` of %s has %d commit(s) that the ticket branch `%s` does not hold; the branch "
+                           "keeps its own commits and is not rebased by the script." % (
+                               datetime.date.today().isoformat(), main, name, behind, branch))
         lines.append("- %s: %s, base commit %s, check command: %s" % (
             name, wt_of[name], git(wt_of[name], "merge-base", main, "HEAD")[:12], cfg.get("check", "none")))
+    record(project, c, t["id"], "in-progress", worker)
+    if restart:
+        add_lines(os.path.join(run, "brief.md"), restart)
     pushes = ["`%s %s`" % (PUSH, wt_of[name]) for name, cfg, _ in repos if cfg.get("push_url")]
     cwd = wt_of[repos[0][0]]
     cfgs = [cfg for _, cfg, _ in repos]
+    wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in repos]
     ptr = dict(id=t["id"], ticket=t["path"], run=run, branch=branch, repos="\n".join(lines), max=MAX_ROUNDS,
                rules=os.path.join(project, c["rules"]) if c.get("rules") else "none",
-               checklists=", ".join(dict.fromkeys(cfg.get("checklist", "core") for cfg in cfgs)),
+               checklists=areas(wt_repos, main),
                check=t.get("check", "").strip() or "none in the header; every criterion still needs evidence",
                proof=t.get("proof", "").strip() or "none", base=main,
                push="only the worker, only when the ticket or the brief asks for it, only with " + " or ".join(pushes)
-               if pushes else "not possible, no repo of this ticket has push_url in the contract")
+               if pushes else "not possible, no repo of this ticket has push_url in the contract",
+               pipeline="`python3 %s pipeline %s %s`, with `--trace <job>` for the log of a job; it reads the GitLab token "
+               "itself, so no command of yours names it" % (os.path.abspath(__file__), project, t["id"])
+               if any(cfg.get("push_url") and cfg.get("pipeline", True) is not False for cfg in cfgs)
+               else "none, no repo of this ticket has push_url and a pipeline")
     sessions = Sessions(cwd, project, run, cfgs, c)
     sid = str(uuid.uuid4())
     started = time.time()
     res, problems, findings, crit, failed, round_no, aborted = {}, ["not run"], [], [], [], 0, ""
-    wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in repos]
     rechecked, gate_notes = False, []
     kept = {}  # per verdict file: (hash, bytes) from the one read when its checker session ended
+    wanted = len(acceptance_items(t))
 
     # The Ralph loop. Round 1 starts the worker; later rounds start a fresh session with the findings
     # (resume: true in the contract keeps the old behaviour of resuming the same session).
@@ -1451,7 +1534,7 @@ def cmd_start(a):
             check = CHECK.format(round=round_no, **ptr)
             procs = []
             for name, agent, model, role in zip(VERDICTS, AGENTS[1:], (m_acc, m_rev), ("acceptance", "review")):
-                if not verdict_reusable(parsed(current_verdict(run, name, kept)), role == "review", repos, wt_of):
+                if not verdict_reusable(parsed(current_verdict(run, name, kept)), role == "review", repos, wt_of, wanted):
                     proc = sessions.start(check, agent, model, effort=levels.get(role, ""))
                     proc.tr_file = os.path.join(run, name)
                     procs.append((proc, role))
@@ -1465,10 +1548,10 @@ def cmd_start(a):
                     put(os.path.join(run, name.replace(".json", "-r%d.json" % round_no)), kept[name])
                     put(os.path.join(run, name), kept[name])
             acc = parsed(kept.get("acceptance.json"))
-            problems, findings, crit, failed = gate(wt_repos, parsed(kept.get("review.json")), acc, project, c)
-            if problems and not rechecked and environment_failure(acc) and \
-                    not any(p.startswith("Review open") for p in problems):
-                rechecked = True  # the checker, not the code, failed: one re-check without a worker round
+            problems, findings, crit, failed = gate(wt_repos, parsed(kept.get("review.json")), acc, project, c, wanted)
+            if problems and not rechecked and checker_failure(problems, failed):
+                rechecked = True
+                print("Re-check in round %d without a worker round: %s" % (round_no, "; ".join(problems)), flush=True)
                 continue
             break
         if aborted or not problems:
@@ -1557,16 +1640,31 @@ def cmd_start(a):
     sys.exit(code)
 
 
+def gitlab_read(url):
+    """The body of one GitLab API read, each try with the token of this moment, which a rotation may have replaced since
+    the last one. The token goes on standard input into the header, never into an argument. A read is idempotent: one
+    that gets no answer (timeout, no connection) is tried again every POLL_SECONDS until GITLAB_RETRY_MINUTES have
+    passed; an answer that is not 2xx (401, 403, 404) ends the command at once."""
+    deadline = time.time() + GITLAB_RETRY_MINUTES * 60
+    while True:
+        token = read_token() or die("No GitLab token in the Keychain entry %s" % KEYCHAIN_SERVICE, 4)
+        r = subprocess.run(["curl", "-sS", "--max-time", "30", "-H", "@-", "-w", "\n%{http_code}", url],
+                           input="PRIVATE-TOKEN: %s\n" % token, capture_output=True, text=True)
+        body, _, status = r.stdout.rpartition("\n")
+        if r.returncode == 0 and status.startswith("2"):
+            return body
+        failure = r.stderr.strip() or "HTTP %s %s" % (status, " ".join(body.split())[:200])
+        if r.returncode == 0:
+            die("GitLab call failed (%s): %s" % (url, failure[:300]), 1)
+        if time.time() >= deadline:
+            die("GitLab call failed for %d min (%s): %s" % (GITLAB_RETRY_MINUTES, url, failure[:300]), 1)
+        print("GitLab read failed, again in %d s: %s" % (POLL_SECONDS, failure[:300]), file=sys.stderr, flush=True)
+        time.sleep(POLL_SECONDS)
+
+
 def gitlab_get(url):
-    """One GitLab API call with the token of this moment, which a rotation may have replaced since the last call.
-    The token goes on standard input into the header, never into an argument."""
-    token = read_token() or die("No GitLab token in the Keychain entry %s" % KEYCHAIN_SERVICE, 4)
-    r = subprocess.run(["curl", "-sS", "--fail", "--max-time", "30", "-H", "@-", url],
-                       input="PRIVATE-TOKEN: %s\n" % token, capture_output=True, text=True)
-    if r.returncode != 0:
-        die("GitLab call failed (%s): %s" % (url, r.stderr.strip()[:300]), 1)
     try:
-        return json.loads(r.stdout)
+        return json.loads(gitlab_read(url))
     except ValueError:
         die("GitLab answered no JSON for %s" % url, 1)
 
@@ -1662,7 +1760,7 @@ def cmd_gate(a):
     model, rounds, note = st.get("model", "–"), st.get("rounds", "–"), st.get("note", "–")
     red = ["%s %s" % (name, text) for name, (state, text) in verdicts.items() if state == "red"]
     if red:
-        record(project, c, t["id"], "failed", model, rounds, st["commit"], "pipeline red: " + "; ".join(red))
+        record(project, c, t["id"], "failed", model, rounds, st["commit"], PIPELINE_RED + "; ".join(red))
         print("TICKET %s: NOT PASSED (failed)" % t["id"])
         sys.exit(3)
     if "wait" in [v[0] for v in verdicts.values()]:
@@ -1674,6 +1772,40 @@ def cmd_gate(a):
     record(project, c, t["id"], DONE, model, rounds, st["commit"], note, extra=extra)
     print("TICKET %s: DONE (done)" % t["id"])
     sys.exit(0)
+
+
+def cmd_pipeline(a):
+    """For the pushed head of the ticket branch in every repo of the ticket: its newest pipeline and one line per job,
+    with --trace the log of that job. Exit 0 when every pipeline is success, 3 otherwise (also while a pipeline is
+    missing), 4 when every pipeline was read and none has the traced job."""
+    project = os.path.abspath(a.project)
+    c = load_contract(project)
+    t = load_tickets(project, c).get(a.ticket) or die("Ticket %s not found" % a.ticket, 4)
+    branch, green, traced, read_repos, missing = ticket_branch(t["id"]), True, False, [], False
+    for name, cfg, path in ticket_repos(t, c, project):
+        if cfg.get("pipeline", True) is False:
+            print("Pipeline %s: no pipeline (contract)" % name)
+            continue
+        api = gitlab_api(name, cfg)
+        head = git(path, "rev-parse", "--verify", "-q", branch, check=False) or die(
+            "Repo %s has no branch %s" % (name, branch), 4)
+        found = gitlab_get("%s/pipelines?sha=%s&order_by=id&sort=desc&per_page=1" % (api, head))
+        if not found:
+            print("Pipeline %s: no pipeline for %s" % (name, head[:12]))
+            green, missing = False, True
+            continue
+        p = found[0]
+        read_repos.append(name)
+        print("Pipeline %s: pipeline %s %s %s" % (name, p.get("id"), p.get("status"), p.get("web_url", "")))
+        green = green and p.get("status") == "success"
+        for j in gitlab_get("%s/pipelines/%s/jobs?per_page=100" % (api, p["id"])):
+            print("  %s %s" % (j.get("name"), j.get("status")))
+            if j.get("name") == a.trace:
+                traced = True
+                print(gitlab_read("%s/jobs/%s/trace" % (api, j["id"])), end="")
+    if a.trace and not traced and not missing:
+        die("no job %s in the pipeline of %s" % (a.trace, ", ".join(read_repos) or "any repo"), 4)
+    sys.exit(0 if green else 3)
 
 
 def cmd_cleanup(a):
@@ -1777,12 +1909,13 @@ def cmd_proofs(a):
     if not lock.acquire(owner="proofs"):
         die("k3d is locked by %s" % lock.holder(), 4)
     try:
-        if not resource_up(project, c, "k3d"):
-            die("k3d could not be started", 4)
         out_dir, setup, state = os.path.dirname(setup_stamp(project)), c.get("proof_setup"), setup_state(project, c)
         os.makedirs(out_dir, exist_ok=True)
         fresh = all(state["main"].values()) and load_json(setup_stamp(project)) == state
-        if setup and (a.setup or not (fresh or a.skip_setup)):
+        sets_up = setup and (a.setup or not (fresh or a.skip_setup))
+        if not sets_up and not resource_up(project, c, "k3d"):
+            die("k3d could not be started", 4)
+        if sets_up:
             drop_setup_stamp(project)
             if subprocess.run(setup, shell=True, cwd=project).returncode != 0:
                 die("Setup failed: " + setup, 1)
@@ -1901,7 +2034,7 @@ def cmd_report(a):
         line = "Effort %s: %d tickets with cost, median $%.2f, " % (effort, len(costs), statistics.median(costs))
         print(line + ("no budget" if budget is None or "overrun_factor" not in c else "budget $%.2f, %d over %s times the budget"
                       % (budget, sum(over_budget(c, effort, x) for x in costs), c["overrun_factor"])))
-    fixes = [t for t in scope if t.get("title", "").startswith("Fix:")]
+    fixes = [t for t in scope if is_fix(t)]
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
@@ -1961,6 +2094,11 @@ def main():
     g.add_argument("project")
     g.add_argument("ticket")
     g.set_defaults(fn=cmd_gate)
+    pl = sub.add_parser("pipeline")
+    pl.add_argument("project")
+    pl.add_argument("ticket")
+    pl.add_argument("--trace", metavar="JOB", help="also print the log of this job")
+    pl.set_defaults(fn=cmd_pipeline)
     cl = sub.add_parser("cleanup")
     cl.add_argument("project")
     cl.set_defaults(fn=cmd_cleanup)

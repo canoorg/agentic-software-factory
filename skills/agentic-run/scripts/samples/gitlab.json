@@ -1,0 +1,62 @@
+{
+ "source": "GitLab.com REST API v4, read on 2026-12-08 with curl 8.7.1 (macOS) for MAN-38: GET projects/canoorg%2Fmyself-gateway/pipelines?order_by=id&sort=desc&per_page=1, its pipelines/<id>/jobs?per_page=100 and jobs/<id>/trace, the token on standard input. Jobs trimmed to the keys named here; the trace to its last line.",
+ "pipelines": [
+  {
+   "id": 3158462689,
+   "iid": 35,
+   "project_id": 88562204,
+   "sha": "626fed181d007d695a0fa45d213c0aa9d5018efe",
+   "ref": "master",
+   "status": "success",
+   "source": "api",
+   "created_at": "2026-12-05T19:28:57.149Z",
+   "updated_at": "2026-12-05T20:18:32.800Z",
+   "web_url": "https://gitlab.com/canoorg/myself-gateway/-/pipelines/3158462689",
+   "name": null
+  }
+ ],
+ "jobs": [
+  {
+   "id": 18682254591,
+   "status": "success",
+   "stage": "scan",
+   "name": "checks",
+   "ref": "master",
+   "created_at": "2026-12-05T19:28:57.197Z",
+   "started_at": "2026-12-05T19:30:38.121Z",
+   "finished_at": "2026-12-05T19:30:54.900Z",
+   "web_url": "https://gitlab.com/canoorg/myself-gateway/-/jobs/18682254591"
+  }
+ ],
+ "trace_last_line": "2026-12-05T19:30:54.477651Z 00O \u001b[32;1mJob succeeded\u001b[0;m",
+ "answers": {
+  "refused": {
+   "command": "curl -sS --max-time 30 -H @- -w '\\n%{http_code}' <pipelines url>, header with a wrong token",
+   "stdout": "{\"message\":\"401 Unauthorized\"}\n401",
+   "exit": 0
+  },
+  "not_found": {
+   "command": "the same without a token header",
+   "stdout": "{\"message\":\"404 Project Not Found\"}\n404",
+   "exit": 0
+  },
+  "refused_with_fail": {
+   "command": "curl -sS --fail --max-time 30 <pipelines url> without a token header",
+   "stderr": "curl: (56) The requested URL returned error: 404",
+   "exit": 56,
+   "note": "under HTTP/2 curl 8.7.1 ends a refusal with exit 56, a receive error: the exit code does not tell a refusal from a network failure, the HTTP status does"
+  },
+  "timeout": {
+   "command": "curl -sS --max-time 2 -w '\\n%{http_code}' https://10.255.255.1/api/v4/projects; the 30002 ms line is the one `ar gate . PLT-86` printed on 2026-12-08 (MAN-38, Changes)",
+   "stderr": "curl: (28) Connection timed out after 30002 milliseconds",
+   "stdout": "\n000",
+   "exit": 28
+  },
+  "no_connection": {
+   "command": "curl -sS --max-time 5 -w '\\n%{http_code}' https://127.0.0.1:1/api",
+   "stderr": "curl: (7) Failed to connect to 127.0.0.1 port 1 after 0 ms: Couldn't connect to server",
+   "stdout": "\n000",
+   "exit": 7
+  }
+ }
+}

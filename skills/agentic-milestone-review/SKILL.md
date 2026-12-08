@@ -12,7 +12,7 @@ You prepare the owner's review of one milestone and then work through it with th
 
 1. `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py report . --milestone <M>`: tickets, models, rounds, minutes, cost, e2e results, cost per effort against its budget, fix tickets, count of changelog entries and how many are functional. Take every number from this output; do not add anything up by hand.
 2. Read `changelog.md` next to the owner inbox (the contract key `decisions` names the inbox). Format and kinds are in `~/.claude/skills/agentic-run/agentic-ticket-format.md`.
-3. Read the fix tickets of the milestone (title starts with `Fix:`): the Why and the note of the Result.
+3. Read the fix tickets of the milestone (title starts with `Fix:`, quoted or not): the Why and the note of the Result.
 4. Collect the lines `- Open minor:` and `- Open major:` from the Results of the milestone's tickets, and the open points of the milestone's file in `docs/spec-results/`, if there is one.
 
 Reading run logs, diffs and verdict files is a job for a subagent, not for you: give it the question and take back the numbers.
