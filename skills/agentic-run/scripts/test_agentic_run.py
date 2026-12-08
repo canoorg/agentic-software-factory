@@ -2410,5 +2410,56 @@ class TokenName(unittest.TestCase):
         self.assertEqual(r.stdout, "")
 
 
+WORKFLOW = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), ".github", "workflows", "tests.yml")
+TEST_COMMANDS = ("python3 skills/agentic-run/scripts/test_agentic_run.py",
+                 "python3 skills/agentic-run/scripts/test_rotate_token.py")
+
+
+def workflow_problems(text):
+    problems = [f"missing test command: {c}" for c in TEST_COMMANDS if not re.search(rf"^\s*run: {re.escape(c)}\s*$", text, re.M)]
+    problems += [f"not pinned by a commit SHA: {u}" for u in re.findall(r"^\s*-?\s*uses:\s*(\S+)", text, re.M)
+                 if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", u)]
+    problems += [f"a step can pass while failing: {m}" for m in re.findall(r"^\s*(continue-on-error:.*|if:.*)$", text, re.M)]
+    blocks = re.findall(r"^\s*permissions:[ \t]*(.*)\n((?:[ \t]+\S.*\n)*)", text, re.M)
+    if [(inline, body) for inline, body in blocks] != [("", "  contents: read\n")]:
+        problems.append("permissions are not exactly contents: read")
+    return problems
+
+
+class Workflow(unittest.TestCase):
+    def text(self):
+        with open(WORKFLOW, encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_workflow_is_clean(self):
+        self.assertEqual(workflow_problems(self.text()), [])
+
+    def test_a_missing_test_command_is_found(self):
+        text = self.text().replace(TEST_COMMANDS[1], "true")
+        self.assertEqual(workflow_problems(text), [f"missing test command: {TEST_COMMANDS[1]}"])
+
+    def test_an_action_pinned_by_tag_is_found(self):
+        text = re.sub(r"(uses: \S+)@[0-9a-f]{40}", r"\1@v7", self.text())
+        self.assertEqual(workflow_problems(text), ["not pinned by a commit SHA: actions/checkout@v7"])
+
+    def test_wider_permissions_are_found(self):
+        text = self.text().replace("  contents: read\n", "  contents: write\n", 1)
+        self.assertEqual(workflow_problems(text), ["permissions are not exactly contents: read"])
+        text = self.text().replace("  contents: read\n", "  contents: read\n  issues: write\n", 1)
+        self.assertEqual(workflow_problems(text), ["permissions are not exactly contents: read"])
+
+    def test_a_step_that_cannot_turn_the_run_red_is_found(self):
+        for extra in ("        continue-on-error: true\n", "        if: false\n"):
+            text = self.text().replace("        run: " + TEST_COMMANDS[1] + "\n", "        run: " + TEST_COMMANDS[1] + "\n" + extra)
+            self.assertEqual(workflow_problems(text), ["a step can pass while failing: " + extra.strip()])
+
+    def test_the_runner_is_fixed_and_the_run_bounded(self):
+        text = self.text()
+        self.assertNotRegex(text, r"runs-on:.*latest")
+        self.assertRegex(text, r"timeout-minutes: \d+")
+        self.assertNotIn("pull_request_target", text)
+        self.assertNotIn("secrets.", text)
+
+
 if __name__ == "__main__":
     unittest.main()

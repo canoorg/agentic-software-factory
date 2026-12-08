@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Place the repo at ~/.claude as the install does
+        run: ln -s "$GITHUB_WORKSPACE" "$HOME/.claude"
+      - name: Tests of the workflow script
+        run: python3 skills/agentic-run/scripts/test_agentic_run.py
+      - name: Tests of the token rotation
+        run: python3 skills/agentic-run/scripts/test_rotate_token.py

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import shutil
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -183,6 +184,7 @@ def schedule():
     return json.loads(out.stdout)
 
 
+@unittest.skipUnless(shutil.which("plutil"), "plutil reads the launchd plist and exists only on macOS")
 class Schedule(unittest.TestCase):
     def test_the_schedule_runs_this_script_weekly_and_logs_beside_the_failure_file(self):
         job = schedule()

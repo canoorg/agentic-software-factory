@@ -18,6 +18,8 @@ The author's choices, needed only by projects that use them:
 - **`agentic-run.defaults.json`:** `tools` holds only what every project needs (`git`, `jq`) and `services` is empty; a project names its own stack under `tools` and `services` of its contract (`.claude/agentic-run.json`). The `forbidden` guard patterns fit a Kubernetes, Terraform and Google Cloud project; a different stack edits that list in its own copy.
 - **`rtk`**, a token-saving CLI proxy: `CLAUDE.md` imports `RTK.md`. Without `rtk` the text is loaded and changes nothing; delete the line `@RTK.md` if you do not want it.
 
+The tests run by themselves on every push and pull request; the run of a push is seen under the Actions tab of the GitHub mirror, `canoorg/agentic-software-factory`.
+
 ## Install
 
 You need only Claude Code, Git and Python 3 to start:
