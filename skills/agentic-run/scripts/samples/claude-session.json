@@ -1,0 +1,173 @@
+{
+ "source": "Result JSON of `claude -p --output-format json`, as agentic-run keeps it in sessions-raw.jsonl; answered: the preflight session of MAN-69 on 2026-12-08 (claude-sonnet-5-5); usage_limit: the acceptance session of CI-33, round 2, on 2026-11-16 that hit the 5-hour limit. uuid and credential_expires_at dropped.",
+ "answered": {
+  "duration_api_ms": 9924,
+  "stop_reason": "end_turn",
+  "session_id": "e1bbaf33-9723-46f2-b53f-b44542196c04",
+  "total_cost_usd": 0.0825287,
+  "usage": {
+   "input_tokens": 6,
+   "cache_creation_input_tokens": 18242,
+   "cache_read_input_tokens": 44287,
+   "output_tokens": 512,
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 18242,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 23,
+     "cache_read_input_tokens": 21426,
+     "cache_creation_input_tokens": 473,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 473
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  },
+  "modelUsage": {
+   "claude-sonnet-5-5": {
+    "inputTokens": 6,
+    "outputTokens": 512,
+    "cacheReadInputTokens": 44287,
+    "cacheCreationInputTokens": 18242,
+    "webSearchRequests": 0,
+    "costUSD": 0.0825287,
+    "contextWindow": 1000000,
+    "maxOutputTokens": 128000,
+    "thinkingTokens": 0,
+    "cacheCreationEphemeral5mInputTokens": 0,
+    "cacheCreationEphemeral1hInputTokens": 18242,
+    "canonicalModel": "claude-sonnet-5-5",
+    "provider": "firstParty",
+    "costBasis": "list"
+   }
+  },
+  "permission_denials": [],
+  "terminal_reason": "completed",
+  "fast_mode_state": "off",
+  "fast_mode_disabled_reason": "sdk_opt_in_required",
+  "subagent_stats": {
+   "spawned": 0,
+   "requested": {
+    "background": 0,
+    "foreground": 0,
+    "unset": 0
+   },
+   "started_in_background": 0,
+   "max_depth": 0,
+   "spawned_by_subagents": 0,
+   "completed": 0,
+   "failed": 0,
+   "killed": {
+    "parent": 0,
+    "user": 0,
+    "system": 0
+   },
+   "refused": {
+    "depth_limit": 0,
+    "concurrency_limit": 0,
+    "budget": 0
+   },
+   "by_type": {}
+  },
+  "safety_stops": 0,
+  "is_error": false,
+  "num_turns": 3,
+  "subtype": "success",
+  "api_error_status": null,
+  "result": "Preflight written: all 13 criteria are provable before the merge.",
+  "ttft_ms": 6164,
+  "type": "result",
+  "duration_ms": 11830,
+  "ttft_stream_ms": 5737,
+  "time_to_request_ms": 968,
+  "first_content_frame_ms": 5739,
+  "queued_turn_count": 0,
+  "result_index": 0
+ },
+ "usage_limit": {
+  "duration_api_ms": 0,
+  "stop_reason": "stop_sequence",
+  "session_id": "7f778060-0a4d-4d33-b269-4ed2252238f2",
+  "total_cost_usd": 0,
+  "usage": {
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "input_tokens": 0,
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 0,
+   "output_tokens": 0,
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "",
+   "iterations": [],
+   "speed": "standard",
+   "fallback_credit": null
+  },
+  "modelUsage": {},
+  "permission_denials": [],
+  "terminal_reason": "api_error",
+  "fast_mode_state": "off",
+  "fast_mode_disabled_reason": "sdk_opt_in_required",
+  "subagent_stats": {
+   "spawned": 0,
+   "requested": {
+    "background": 0,
+    "foreground": 0,
+    "unset": 0
+   },
+   "started_in_background": 0,
+   "max_depth": 0,
+   "spawned_by_subagents": 0,
+   "completed": 0,
+   "failed": 0,
+   "killed": {
+    "parent": 0,
+    "user": 0,
+    "system": 0
+   },
+   "refused": {
+    "depth_limit": 0,
+    "concurrency_limit": 0,
+    "budget": 0
+   },
+   "by_type": {}
+  },
+  "safety_stops": 0,
+  "is_error": true,
+  "num_turns": 1,
+  "subtype": "success",
+  "api_error_status": 429,
+  "api_error_type": "rate_limit_error",
+  "api_error_origin": "first_party",
+  "api_error": "usage_limit_reached",
+  "result": "You've hit your 5-hour limit \u00b7 resets 1:40pm (Europe/Berlin)",
+  "type": "result",
+  "duration_ms": 741,
+  "queued_turn_count": 0,
+  "result_index": 0
+ }
+}

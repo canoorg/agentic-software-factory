@@ -7,6 +7,7 @@ Docker is never asked (capacity is patched where a command needs it).
 import argparse
 import contextlib
 import datetime
+import errno
 import glob
 import importlib.util
 import io
@@ -18,6 +19,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -1523,6 +1526,10 @@ with open(os.path.join(run, "env.jsonl"), "a") as f:
 if agent == "agentic-worker" and mode == "forge":  # a worker that writes its own clean verdicts
     for name, body in (("review.json", {"findings": []}), ("acceptance.json", {"criteria": [{"passed": True, "evidence": "forged"}]})):
         dump(name, dict(body, sha=git("rev-parse", "HEAD") if os.path.exists("built.txt") else "x"))
+if agent == "agentic-worker" and mode == "limit":  # the CLI answers a session that hit the usage limit, as in samples/claude-session.json
+    print(json.dumps({"is_error": True, "num_turns": 1, "total_cost_usd": 0, "session_id": "s", "modelUsage": {},
+                      "usage": {"input_tokens": 0, "output_tokens": 0}, "result": os.environ["FAKE_LIMIT"]}))
+    sys.exit(0)
 copy = os.path.join(run, "acceptance.round1.json")
 if agent == "agentic-worker" and mode == "edit-copy" and os.path.exists(copy):  # the worker edits the set-aside verdict
     dump("acceptance.round1.json", dict(json.load(open(copy)), edited=True))
@@ -1541,6 +1548,10 @@ elif agent == "agentic-worker":
         open("built.txt", "w").write("x\n")
         git("add", "built.txt")
         git("commit", "-q", "-m", "A-1: build")
+    if mode == "grow" and a[a.index("-p") + 1].startswith("Round 2") and not os.path.exists("second.txt"):
+        open("second.txt", "w").write("y\n")
+        git("add", "second.txt")
+        git("commit", "-q", "-m", "A-1: second")
     dump("result.json", {"status": "ready", "summary": "built it", "commit": "A-1: add built",
                            "leftovers": ["a gap"], "decisions": ["a choice", "gap: a known limit"]})
 elif agent == "agentic-acceptance" and a[a.index("-p") + 1].startswith("Preflight"):
@@ -1567,7 +1578,8 @@ if agent == "agentic-acceptance" and mode == "late":  # rewrites the review to c
     time.sleep(0.8)
     dump("review.json", {"sha": git("rev-parse", "HEAD"), "findings": []})
 print(json.dumps({"is_error": False, "num_turns": 2, "total_cost_usd": 0.5, "session_id": "s",
-                  "usage": {"input_tokens": 3, "output_tokens": 4}}))
+                  "usage": {"input_tokens": 3, "output_tokens": 4},
+                  "modelUsage": {"resolved-" + a[a.index("--model") + 1]: {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}}))
 '''
 
 
@@ -1640,12 +1652,13 @@ class Start(Case):
         self.assertEqual([(s["role"], s["round"], s["model"]) for s in sessions], [
             ("worker", 1, "sonnet"), ("acceptance", 1, "haiku"), ("review", 1, "sonnet"),
             ("worker", 2, "sonnet"), ("review", 2, "sonnet")])  # unchanged tree: the acceptance verdict is reused
-        self.assertEqual(sorted(sessions[0]), ["end", "error", "message", "model", "role", "round", "session",
-                                               "start", "tokens", "turns", "usd"])
+        self.assertEqual(sorted(sessions[0]), ["effort", "end", "error", "message", "model", "resolved", "role", "round",
+                                               "session", "start", "tokens", "turns", "usd"])
         raw = [json.loads(l) for l in read(os.path.join(self.run_dir, "sessions-raw.jsonl")).splitlines()]
         self.assertEqual([(r["role"], r["round"], r["end"]) for r in raw], [(s["role"], s["round"], s["end"]) for s in sessions])
         self.assertEqual(raw[0]["result"], {"is_error": False, "num_turns": 2, "total_cost_usd": 0.5, "session_id": "s",
-                                            "usage": {"input_tokens": 3, "output_tokens": 4}})
+                                            "usage": {"input_tokens": 3, "output_tokens": 4},
+                                            "modelUsage": {"resolved-sonnet": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}})
         for name in ("acceptance-r1.json", "review-r1.json", "review-r2.json"):
             self.assertTrue(os.path.isfile(os.path.join(self.run_dir, name)), name)
         run_docs = os.path.join(self.p, "docs", "workflow")
@@ -2026,6 +2039,170 @@ class Start(Case):
         self.assertEqual(code, 4)
         self.assertIn("'models'", err)
 
+    def records(self, *path):
+        file = os.path.join(self.p, ".agentic-run", *path)
+        return [json.loads(l) for l in read(file).splitlines()] if os.path.isfile(file) else []
+
+    def test_events_follow_a_run_from_the_start_through_a_lock_wait_the_merge_and_the_gate(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "push_url": "https://gitlab.example/grp/app.git"}})
+        commit_all(self.p, "pipeline on")
+        for name, body in (("security", FAKE_SECURITY), ("curl", FAKE_CURL)):
+            fake = write(os.path.join(self.root, "bin", name), body.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        merge_lock = ar.Lock(self.p, "merge-app")
+        self.assertTrue(merge_lock.acquire(owner="other"))
+        events = os.path.join(self.run_dir, "events.jsonl")
+
+        def release_when_the_run_waits():
+            deadline = time.time() + 120
+            while time.time() < deadline and "waiting-for-lock" not in (read(events) if os.path.isfile(events) else ""):
+                time.sleep(0.05)
+            merge_lock.release()
+        releaser = threading.Thread(target=release_when_the_run_waits)
+        releaser.start()
+        out, err, code = self.start("ok")
+        releaser.join()
+        self.assertEqual(code, 0, out + err)
+        git(self.p, "update-ref", "refs/remotes/origin/main", "HEAD")
+        write(self.defaults, json.dumps({"gitlab_hosts": ["gitlab.example"]}))
+        fake_gitlab = write(os.path.join(self.root, "fake", "gitlab.json"), json.dumps(
+            {"grp/app": {"pipelines": [pipeline("success", 11)], "jobs": [], "traces": {}}}))
+        env = {"PATH": self.path_env, "FAKE_CALLS": os.path.join(self.root, "fake", "calls.log"), "FAKE_GITLAB": fake_gitlab,
+               "FAKE_TOKEN": TOKEN, "FAKE_SAMPLE": RECORDED_GITLAB_ANSWERS}
+        with mock.patch.dict(os.environ, env):
+            out, err, code = run(ar.cmd_gate, argparse.Namespace(project=self.p, ticket="A-1"))
+        self.assertEqual(code, 0, out + err)
+        lines = self.records("A-1", "events.jsonl")
+        self.assertEqual([(e["state"], e["round"], e["waiting_for"]) for e in lines], [
+            ("worker", 1, "session:worker"), ("checkers", 1, "session:acceptance,session:review"),
+            ("worker", 2, "session:worker"), ("checkers", 2, "session:review"),
+            ("waiting-for-lock", 2, "lock:merge-app"), ("merging", 2, "merge"),
+            ("waiting-for-pipeline", 2, "master"), ("gating", 2, "pipeline"), ("done", 2, "none")])
+        self.assertTrue(all(sorted(e) == ["round", "state", "time", "waiting_for"] for e in lines))
+        self.assertEqual(sorted(e["time"] for e in lines), [e["time"] for e in lines])
+
+    def test_a_worker_round_names_its_cause_and_every_session_its_effort_and_resolved_model(self):
+        write(os.path.join(self.run_dir, "brief.md"), "Model: sonnet high\n")
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        sessions = self.records("A-1", "sessions.jsonl")
+        self.assertEqual([(s["role"], s["round"], s["effort"], s["resolved"], s.get("cause", "no field")) for s in sessions], [
+            ("worker", 1, "high", ["resolved-sonnet"], "no field"), ("acceptance", 1, "default", ["resolved-haiku"], "no field"),
+            ("review", 1, "default", ["resolved-sonnet"], "no field"),
+            ("worker", 2, "high", ["resolved-sonnet"], ["review-major"]), ("review", 2, "default", ["resolved-sonnet"], "no field")])
+        self.assertEqual(sessions[2]["findings"], [{"severity": "major", "checklist": "core"}])
+        self.assertEqual(sessions[4]["findings"], [])
+        for name in ("review.round1.json", "acceptance.round1.json", "review-r1.json", "review-r2.json",
+                     "acceptance-r1.json", "acceptance-r2.json"):
+            self.assertTrue(os.path.isfile(os.path.join(self.run_dir, name)), name)
+
+    def test_the_cause_of_a_round_is_the_classes_of_the_verdicts_and_none_without_one(self):
+        major, blocker = {"severity": "major"}, {"severity": "blocker"}
+        self.assertEqual(ar.round_cause([], [], []), ["none"])
+        self.assertEqual(ar.round_cause(["Review open: 1 blocker, 1 major"], [major, blocker], []), ["review-blocker", "review-major"])
+        self.assertEqual(ar.round_cause(["Acceptance: 1 of 2 not passed"], [], [{"passed": False}]), ["acceptance"])
+        self.assertEqual(ar.round_cause(["Review invalid: review.json lacks read"], [], []), ["invalid-verdict"])
+        self.assertEqual(ar.round_cause(["uncommitted changes in app"], [], []), ["none"])
+
+    def test_the_diff_the_checkers_of_round_1_judged_is_kept(self):
+        out, err, code = self.start("grow")
+        self.assertEqual(code, 0, out + err)
+        patch = read(os.path.join(self.run_dir, "round1.patch"))
+        self.assertTrue(patch.startswith("# repo: app\ndiff --git a/built.txt b/built.txt"), patch[:80])
+        self.assertIn("+++ b/built.txt", patch)
+        self.assertNotIn("second.txt", patch)
+        self.assertIn("second.txt", git(self.p, "show", "--stat", "--format=", "HEAD~1") + git(self.p, "log", "--stat", "-3"))
+
+    def test_every_start_leaves_a_line_with_its_outcome_and_the_name_it_was_refused_by(self):
+        self.ticket("A-4", importance="urgent")
+        out, err, code = self.start("ok", ticket="A-2")
+        self.assertEqual(code, 4, out + err)
+        held = ar.Lock(self.p, "repo-app")
+        self.assertTrue(held.acquire(owner="other"))
+        out, err, code = self.start("ok")
+        held.release()
+        self.assertEqual(code, 4, out + err)
+        self.assertEqual(self.start("ok", ticket="A-4")[2], 4)
+        self.assertEqual(self.start("ok")[2], 0)
+        lines = self.records("starts.jsonl")
+        self.assertEqual([(l["ticket"], l["outcome"], l["cause"], l["named"]) for l in lines], [
+            ("A-2", "refused", "open-dependency", ["A-1"]), ("A-1", "refused", "lock", ["repo-app"]),
+            ("A-4", "refused", "lint", ["A-4"]), ("A-1", "started", "passed", [])])
+        self.assertTrue(all(sorted(l) == ["cause", "named", "outcome", "ticket", "time"] for l in lines))
+
+    def test_a_start_that_ends_blocked_is_a_blocked_line(self):
+        self.assertEqual(self.start("blocked")[2], 2)
+        self.assertEqual([(l["ticket"], l["outcome"], l["cause"]) for l in self.records("starts.jsonl")],
+                         [("A-1", "blocked", "worker-blocked")])
+
+    def test_a_pause_on_a_usage_limit_is_a_line_with_its_role_and_its_minutes(self):
+        limit = json.loads(read(CLAUDE_SESSIONS))["usage_limit"]["result"]
+        with mock.patch.object(ar, "limit_wait", return_value=7380), mock.patch.object(ar.time, "sleep") as sleep:
+            out, err, code = self.start("limit", FAKE_LIMIT=limit)
+        self.assertEqual(code, 5, out + err)
+        sleep.assert_called_once_with(7380)
+        entries = self.records("A-1", "sessions.jsonl")
+        self.assertEqual([(e["role"], e["round"], e.get("pause_minutes")) for e in entries],
+                         [("worker", 1, None), ("worker", 1, 123)])
+
+    def test_the_runner_hours_of_the_contract_command_are_recorded_at_each_start_and_without_the_key_nothing(self):
+        self.assertEqual(self.start("ok")[2], 0)
+        self.assertNotIn("runner_hours", json.loads(read(os.path.join(self.run_dir, "status.json"))))
+
+    def test_the_runner_hours_command_names_its_number_in_the_status_file(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, runner_hours="echo 41.5 hours left")
+        commit_all(self.p, "runner hours")
+        self.assertEqual(self.start("ok")[2], 0)
+        hours = json.loads(read(os.path.join(self.run_dir, "status.json")))["runner_hours"]
+        self.assertEqual([h["hours"] for h in hours], [41.5])
+        self.assertEqual(sorted(hours[0]), ["hours", "time"])
+
+    def test_the_runner_hours_command_runs_in_the_project_whatever_the_directory_of_the_caller(self):
+        write(os.path.join(self.p, "runner-hours.sh"), "echo 12.5\n")
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, runner_hours="sh runner-hours.sh")
+        commit_all(self.p, "runner hours")
+        self.assertEqual(self.start("ok")[2], 0)
+        hours = json.loads(read(os.path.join(self.run_dir, "status.json")))["runner_hours"]
+        self.assertEqual([h["hours"] for h in hours], [12.5])
+
+    def test_a_runner_hours_command_without_a_number_records_nothing_and_does_not_stop_the_run(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, runner_hours="echo no number")
+        commit_all(self.p, "runner hours")
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Runner hours: the command printed no number", err)
+        self.assertNotIn("runner_hours", json.loads(read(os.path.join(self.run_dir, "status.json"))))
+
+    def test_a_runner_hours_command_is_held_against_the_forbidden_list(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, forbidden=[r"\bevil\b"],
+                      runner_hours="evil 3")
+        commit_all(self.p, "runner hours")
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 4, out + err)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
+
+    def test_a_record_that_cannot_be_written_does_not_stop_the_run(self):
+        os.makedirs(os.path.join(self.run_dir, "events.jsonl"))
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Record not written (events.jsonl)", err)
+        self.assertTrue(os.path.isfile(os.path.join(self.run_dir, "sessions.jsonl")))
+
+    def test_no_record_holds_a_token_or_the_text_of_the_brief(self):
+        marker = "MARKER-the-brief-says-this-9d1f"
+        write(os.path.join(self.run_dir, "brief.md"), "Model: sonnet high\n%s %s\n" % (marker, TOKEN))
+        self.assertEqual(self.start("ok")[2], 0)
+        self.assertEqual(self.start("ok", ticket="A-9")[2], 4)
+        names = ("events.jsonl", "starts.jsonl", "sessions.jsonl", "sessions-raw.jsonl", "status.json", "commands.jsonl")
+        checked = []
+        for root, _, files in os.walk(os.path.join(self.p, ".agentic-run")):
+            for name in [n for n in files if n in names]:
+                checked.append(name)
+                text = read(os.path.join(root, name))
+                self.assertNotIn(marker, text, os.path.join(root, name))
+                self.assertNotIn(TOKEN, text, os.path.join(root, name))
+        self.assertTrue({"events.jsonl", "starts.jsonl", "sessions.jsonl", "status.json"} <= set(checked))
+
 
 WRAPPER = os.path.join(HERE, "agentic-push-ticket.py")
 
@@ -2139,6 +2316,7 @@ if sys.argv[1:] != ["find-generic-password", "-s", "GITLAB_TOKEN", "-w"]:
 print(os.environ["FAKE_TOKEN"])
 """
 RECORDED_GITLAB_ANSWERS = os.path.join(HERE, "samples", "gitlab.json")
+CLAUDE_SESSIONS = os.path.join(HERE, "samples", "claude-session.json")
 FAKE_CURL = r"""#!/usr/bin/env python3
 import json, os, re, sys
 sample = json.load(open(os.environ["FAKE_SAMPLE"]))["answers"]
@@ -2374,6 +2552,7 @@ class PipelineGate(Case):
             self.assertRegex(sample["answers"][name]["stdout"], r"^\{.*\}\n(401|404)$")
         for name in ("timeout", "no_connection"):
             self.assertEqual((sample["answers"][name]["stdout"], sample["answers"][name]["exit"] != 0), ("\n000", True))
+        self.assertRegex(sample["answers"]["unavailable"]["stdout"], r"^\{.*\}\n503$")
 
     def test_a_read_that_fails_by_the_network_is_repeated_and_the_gate_goes_on(self):
         for down_as in ("timeout", "no_connection"):
@@ -2471,6 +2650,76 @@ class PipelineGate(Case):
         out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
         self.assertEqual(code, 4, out + err)
         self.assertFalse(os.path.exists(self.calls))
+
+    def reads(self):
+        file = os.path.join(self.p, ".agentic-run", "gitlab-reads.jsonl")
+        return [json.loads(l) for l in read(file).splitlines()] if os.path.isfile(file) else []
+
+    def run_status(self, tid="A-1"):
+        return json.loads(read(os.path.join(self.p, ".agentic-run", tid, "status.json")))
+
+    def test_the_gate_writes_the_pipelines_it_read_with_their_duration(self):
+        times = dict(created_at="2026-12-08T10:00:00.000Z", updated_at="2026-12-08T10:10:30.000Z")
+        out, err, code = self.gate([[dict(pipeline("success", 11)[0], **times)]],
+                                   [[dict(pipeline("success", 12)[0], created_at="2026-12-08T10:00:00.000Z",
+                                          updated_at="2026-12-08T10:02:00.000Z")]])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.run_status()["pipelines"], [
+            {"repo": "app", "id": 11, "status": "success", "seconds": 630},
+            {"repo": "lib", "id": 12, "status": "success", "seconds": 120}])
+        self.assertEqual(self.run_status()["status"], "done")
+
+    def test_a_red_pipeline_of_the_default_branch_gets_its_time_and_the_fix_that_merges_gets_its_own(self):
+        red = dict(pipeline("failed", 77)[0], created_at="2026-12-08T10:00:00.000Z", updated_at="2026-12-08T10:20:00.000Z")
+        out, err, code = self.gate([pipeline("success", 11)], [[red]])
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.run_status()["red_at"], "2026-12-08T10:20:00.000Z")
+        self.assertEqual(self.run_status()["status"], "failed")
+        self.ticket("A-3", deps="[A-1]", title="Fix: A-1 pipeline red")
+        self.status("A-3", status="waiting-for-pipeline", date=TODAY, model="opus", rounds="1", commit=self.commits[0])
+        self.gitlab_answers([pipeline("success", 13)], [])
+        out, err, code = self.command(ar.cmd_gate, argparse.Namespace(project=self.p, ticket="A-3"))
+        self.assertEqual(code, 0, out + err)
+        merged_at = git(self.p, "log", "-1", "--format=%cI", self.commits[0])
+        self.assertEqual(self.run_status()["fixed_at"], merged_at)
+        self.assertEqual(self.run_status()["red_at"], "2026-12-08T10:20:00.000Z")
+        self.assertNotIn("fixed_at", self.run_status("A-3"))
+
+    def test_a_failed_read_is_a_line_and_the_next_one_that_succeeds_adds_the_seconds_since_the_first_failure(self):
+        self.env.update(FAKE_DOWN="2", FAKE_DOWN_AS="timeout")
+        out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
+        self.assertEqual(code, 0, out + err)
+        lines = self.reads()
+        self.assertEqual([(l.get("kind"), l.get("recovered_after_seconds")) for l in lines],
+                         [("timeout", None), ("timeout", None), (None, 14)])
+        self.assertTrue(all(l["call"].startswith("https://gitlab.example/api/v4/projects/grp%2Fapp/pipelines?") for l in lines[:2]))
+        self.assertEqual(sorted(lines[0]), ["call", "kind", "time"])
+        self.assertEqual(sorted(lines[2]), ["recovered_after_seconds", "time"])
+        self.assertNotIn(TOKEN, read(os.path.join(self.p, ".agentic-run", "gitlab-reads.jsonl")))
+
+    def test_an_answer_with_a_status_is_a_line_with_the_status_and_the_start_of_the_body_and_the_next_success_closes_it(self):
+        self.env.update(FAKE_REFUSE="unavailable")
+        out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
+        self.assertEqual(code, 1, out + err)
+        line = self.reads()[0]
+        self.assertEqual((line["kind"], line["status"], line["body"]), ("status", 503, '{"message":"503 Service Unavailable"}'))
+        self.env.pop("FAKE_REFUSE")
+        out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([("recovered_after_seconds" in l) for l in self.reads()], [False, True])
+
+    def test_a_read_failure_is_named_by_its_curl_exit_and_its_body_is_cut_to_200_characters(self):
+        self.assertEqual(ar.read_failure("u", 28, "000", "")["kind"], "timeout")
+        self.assertEqual(ar.read_failure("u", 7, "000", "")["kind"], "no connection")
+        line = ar.read_failure("u", 0, "502", "x" * 500)
+        self.assertEqual((line["kind"], line["status"], len(line["body"])), ("status", 502, 200))
+        self.assertEqual(ar.read_failure("u", 0, "502", "a\n  b")["body"], "a b")
+
+    def test_pipeline_reads_log_their_failures_too(self):
+        self.env.update(FAKE_DOWN="1", FAKE_DOWN_AS="no_connection")
+        out, err, code, _ = self.pipeline_read([pipeline("success", 11)], [pipeline("success", 12)])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([l.get("kind") for l in self.reads()], ["no connection", None])
 
 
 class Lanes(Case):
@@ -2607,7 +2856,7 @@ class Report(Case):
             "Fix tickets: 2",
             "  A-2        done               Fix: A-1 proof red",
             "  A-4        open               Fix: later"]
-        self.assertEqual(run(ar.cmd_report, a), ("\n".join(expect) + "\n", "", None))
+        self.assertEqual(run(ar.cmd_report, a), ("\n".join(expect + MEASURES_NOT_RECORDED) + "\n", "", None))
         write(os.path.join(self.p, "docs", "workflow", "changelog.md"),
               "# Changelog\n\n- **not** an entry\n\n## A-1 · d · worker\n- **security** one\n- **gap** two\n\n"
               "## A-2 · d · master\n- **functional, waits for the owner** three\n- **functional** decided by the owner\n")
@@ -2623,7 +2872,7 @@ class Report(Case):
         self.ticket("A-3", title='"Not a fix"')
         out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone="M1"))[0].splitlines()
         fixes = out.index("Fix tickets: 2")
-        self.assertEqual(out[fixes + 1:], ["  A-1        open               Fix: A-0 quoted",
+        self.assertEqual(out[fixes + 1:fixes + 3], ["  A-1        open               Fix: A-0 quoted",
                                            "  A-2        open               Fix: A-0 plain"])
 
     def test_report_compares_cost_with_the_budget_per_effort(self):
@@ -2659,6 +2908,176 @@ class SessionLog(Case):
         self.assertEqual(raw[0]["result"], {"total_cost_usd": 1})
         self.assertEqual(raw[1]["result"], {"is_error": True, "result": "not json"})
         self.assertEqual(sessions.total["usd"], 1)
+
+
+class MasterCommands(Case):
+    def setUp(self):
+        super().setUp()
+        self.contract()
+        self.ticket("A-1")
+
+    def call(self, *argv, session=False):
+        env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_ID"}
+        if session:
+            env["AGENTIC_RUN_ID"] = "A-1"
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", ["agentic-run.py", *argv]):
+            return run(ar.main)
+
+    def lines(self):
+        file = os.path.join(self.p, ".agentic-run", "_master", "commands.jsonl")
+        return [json.loads(l) for l in read(file).splitlines()] if os.path.isfile(file) else []
+
+    def test_a_call_outside_a_ticket_session_is_a_line_with_subcommand_ticket_and_exit_code_and_a_worker_call_none(self):
+        self.assertEqual(self.call("gate", self.p, "A-1")[2], 4)
+        self.assertEqual(self.call("next", self.p, "--count", "3", "--milestone", "M1")[2], None)
+        self.assertEqual(self.call("next", self.p, session=True)[2], None)
+        self.assertEqual(self.call("gate", self.p, "A-1", session=True)[2], 4)
+        lines = self.lines()
+        self.assertEqual([(l["subcommand"], l["ticket"], l["exit"]) for l in lines], [("gate", "A-1", 4), ("next", None, 0)])
+        self.assertTrue(all(sorted(l) == ["exit", "subcommand", "ticket", "time"] for l in lines))
+
+    def test_a_path_that_is_no_project_gets_no_folder(self):
+        nothing = os.path.join(self.root, "typo")
+        self.assertEqual(self.call("next", nothing)[2], 4)
+        self.assertFalse(os.path.exists(nothing))
+
+
+class FoundField(Case):
+    def fix(self, tid, created, **head):
+        fields = dict(id=tid, title="Fix: A-1 broke", milestone="M1", effort="S", deps="[A-1]", repo="app", other_repos="[]",
+                      mode="auto")
+        fields.update(head)
+        changes = "\n## Changes\n\n- %s · created by the master\n" % created if created else ""
+        return ar.parse_ticket(write(os.path.join(self.p, "docs", "epics", "a", tid + ".md"),
+                                     "---\n%s\n---\n# %s\n\n**Why:** A-1 went red.\n\n**Acceptance:**\n- one\n%s" % (
+                                         "\n".join("%s: %s" % kv for kv in fields.items()), tid, changes)))
+
+    def test_the_lint_takes_one_of_the_six_values_and_refuses_another(self):
+        self.contract()
+        for value in ("local", "branch", "default-branch", "smoke", "full-proof", "visitor"):
+            self.assertEqual(ar.lint_ticket(self.fix("A-2", "2026-12-09", found=value)), [], value)
+        problems = ar.lint_ticket(self.fix("A-2", "2026-12-09", found="somewhere"))
+        self.assertEqual(problems, ["found 'somewhere' is not one of local, branch, default-branch, smoke, full-proof, visitor"])
+        self.assertEqual(ar.lint_ticket(self.fix("A-2", "2020-01-01", found="somewhere")), problems)
+
+    def test_a_fix_ticket_created_after_the_date_of_the_result_needs_the_field_and_an_older_one_keeps_its_header(self):
+        self.contract()
+        self.assertEqual(ar.FOUND_REQUIRED_AFTER, "2026-12-08")
+        problems = ar.lint_ticket(self.fix("A-2", "2026-12-09"))
+        self.assertEqual(problems, ["fix ticket: the header field found is missing (one of local, branch, default-branch, smoke, "
+                                    "full-proof, visitor)"])
+        self.assertEqual(ar.lint_ticket(self.fix("A-2", "2026-12-08")), [])
+        self.assertEqual(ar.lint_ticket(self.fix("A-2", "2026-11-23")), [])
+        self.assertEqual(ar.lint_ticket(self.fix("A-2", None)), [])
+        self.assertEqual(ar.lint_ticket(dict(self.fix("A-2", "2026-12-09"), title="Not a fix")), [])
+
+
+MEASURES_NOT_RECORDED = [
+    "Measures",
+    " 1 state changes recorded: not recorded",
+    " 2 worker rounds caused by a verdict: not recorded",
+    " 3 starts recorded: not recorded",
+    " 4 fix tickets with found: not recorded",
+    " 5 first-round majors and blockers: not recorded",
+    " 6 first-round diffs kept: not recorded",
+    " 7 commands outside ticket sessions recorded: not recorded",
+    " 8 pauses on a usage limit: not recorded",
+    " 9 pipelines read: not recorded, runner hours left at the last start: not recorded",
+    "10 minutes from a red default-branch pipeline to its fix: not recorded"]
+
+
+class Measures(Case):
+    def jsonl(self, *path, rows):
+        write(os.path.join(self.p, ".agentic-run", *path), "".join(json.dumps(r) + "\n" for r in rows))
+
+    def report(self, milestone=None):
+        return run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=milestone))[0].splitlines()
+
+    def test_without_a_record_every_measure_is_not_recorded(self):
+        self.contract()
+        self.ticket("A-1")
+        out = self.report()
+        self.assertEqual(out[out.index("Measures"):], MEASURES_NOT_RECORDED)
+
+    def test_the_block_prints_the_ten_measures_from_the_records_of_a_fixture_project(self):
+        self.contract()
+        self.ticket("A-1")
+        self.ticket("A-2", title="Fix: A-1 red", deps="[A-1]", found="smoke")
+        self.ticket("A-3", title="Fix: A-1 red again", deps="[A-1]")
+        self.ticket("B-1", milestone="M2")
+        self.jsonl("A-1", "events.jsonl", rows=[{"state": "worker"}] * 3)
+        self.jsonl("A-1", "sessions.jsonl", rows=[
+            {"role": "worker", "round": 1, "model": "sonnet", "effort": "high", "resolved": ["claude-sonnet-5-5"]},
+            {"role": "review", "round": 1, "model": "opus", "effort": "high", "resolved": ["claude-opus-5"],
+             "findings": [{"severity": "major", "checklist": "core"}, {"severity": "blocker", "checklist": "db"}]},
+            {"role": "worker", "round": 2, "model": "sonnet", "effort": "high", "resolved": [], "cause": ["review-major"]},
+            {"role": "worker", "round": 3, "model": "sonnet", "effort": "high", "resolved": [], "cause": ["none"]},
+            {"role": "worker", "round": 3, "pause_minutes": 90}])
+        write(os.path.join(self.p, ".agentic-run", "A-1", "round1.patch"), "# repo: app\n")
+        self.status("A-1", status="done", pipelines=[{"repo": "app", "id": 1, "status": "success", "seconds": 600},
+                                                      {"repo": "lib", "id": 2, "status": "success", "seconds": 60}],
+                    runner_hours=[{"time": "2026-12-08T09:00:00", "hours": 41.5}, {"time": "2026-12-08T11:00:00", "hours": 40.0}],
+                    red_at="2026-12-08T10:00:00.000Z", fixed_at="2026-12-08T11:45:00+01:00")
+        self.jsonl("starts.jsonl", rows=[
+            {"ticket": "A-1", "outcome": "refused"}, {"ticket": "A-1", "outcome": "started"}, {"ticket": "A-1", "outcome": "started"},
+            {"ticket": "B-1", "outcome": "blocked"}])
+        self.jsonl("_master", "commands.jsonl", rows=[{"subcommand": "next"}, {"subcommand": "gate"}])
+        out = self.report("M1")
+        self.assertEqual(out[out.index("Measures"):], [
+            "Measures",
+            " 1 state changes recorded: 3",
+            " 2 worker rounds caused by a verdict: 1",
+            " 3 starts recorded: 3 (started 2, refused 1, blocked 0)",
+            " 4 fix tickets with found: 1 of 2 (smoke 1)",
+            " 5 first-round majors and blockers: 2 (core/claude-sonnet-5-5 1, db/claude-sonnet-5-5 1)",
+            " 6 first-round diffs kept: 1",
+            " 7 commands outside ticket sessions recorded: 2",
+            " 8 pauses on a usage limit: 1 (90 min)",
+            " 9 pipelines read: 2, runner hours left at the last start: 40.0",
+            "10 minutes from a red default-branch pipeline to its fix: A-1 45"])
+
+    def test_the_report_leaves_out_a_ticket_outside_the_milestone(self):
+        self.contract()
+        self.ticket("A-1")
+        self.ticket("B-1", milestone="M2")
+        self.jsonl("B-1", "events.jsonl", rows=[{"state": "worker"}] * 4)
+        out = self.report("M1")
+        self.assertIn(" 1 state changes recorded: not recorded", out)
+        self.assertIn(" 1 state changes recorded: 4", self.report("M2"))
+
+
+class Records(Case):
+    def test_one_helper_appends_a_line_and_a_failure_is_one_line_on_standard_error(self):
+        target = os.path.join(self.p, "deep", "records.jsonl")
+        self.assertEqual(run(ar.append_record, target, {"a": 1})[2], None)
+        self.assertEqual(run(ar.append_record, target, {"b": 2})[2], None)
+        self.assertEqual(read(target), '{"a": 1}\n{"b": 2}\n')
+        blocker = write(os.path.join(self.p, "file"), "x")
+        out, err, code = run(ar.append_record, os.path.join(blocker, "sub", "records.jsonl"), {"a": 1})
+        self.assertEqual((out, code, err.count("\n")), ("", None, 1))
+        self.assertIn("Record not written (records.jsonl)", err)
+        with mock.patch("builtins.open", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            out, err, code = run(ar.append_record, target, {"c": 3})
+        self.assertEqual((code, err.count("\n")), (None, 1))
+        self.assertIn("No space left on device", err)
+
+    def test_the_fake_session_has_the_shape_of_the_recorded_sample(self):
+        sample = json.loads(read(CLAUDE_SESSIONS))
+        answered, limit = sample["answered"], sample["usage_limit"]
+        fake = {"is_error": False, "num_turns": 2, "total_cost_usd": 0.5, "session_id": "s", "usage": {"input_tokens": 3,
+                "output_tokens": 4}, "modelUsage": {"resolved-sonnet": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}}
+        self.assertLessEqual(set(fake), set(answered))
+        self.assertLessEqual(set(fake["usage"]), set(answered["usage"]))
+        self.assertLessEqual(set(next(iter(fake["modelUsage"].values()))), set(next(iter(answered["modelUsage"].values()))))
+        self.assertEqual((limit["is_error"], limit["modelUsage"]), (True, {}))
+        self.assertGreater(ar.limit_wait(limit["result"], datetime.datetime(2026, 11, 16, 12, 11)), 0)
+
+    def test_the_format_file_describes_every_new_file_and_field(self):
+        text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
+        for word in ("events.jsonl", "starts.jsonl", "commands.jsonl", "gitlab-reads.jsonl", "round1.patch", "`cause`", "`effort`",
+                     "`resolved`", "`pause_minutes`", "`pipelines`", "`runner_hours`", "`red_at`", "`fixed_at`", "`found`",
+                     "`findings`", "Measures", "recovered_after_seconds", "not recorded"):
+            self.assertIn(word, text)
 
 
 class Guard(unittest.TestCase):

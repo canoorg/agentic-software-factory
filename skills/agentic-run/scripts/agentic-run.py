@@ -12,7 +12,8 @@
   proofs <project> [--only ID] [--long] [--setup|--skip-setup]
                                                      run the deferred e2e proofs against main, under the k3d lock
   down   <project>                                   stop every resource of the contract (end of the work, after a crash)
-  report <project> [--milestone M1-M4]               per ticket: status, model, rounds, minutes, cost, e2e; then the sums
+  report <project> [--milestone M1-M4]               per ticket: status, model, rounds, minutes, cost, e2e; then the sums and
+                                                     the block Measures (the ten measures of the premortem)
   watchdog <project> [--session ID --task TEXT [--milestone M5] | --off]
                                                      set or clear the master's standing task; without flags one line:
                                                      WAKE <session> <reason> or IDLE <reason>
@@ -77,6 +78,9 @@ KEEP_PLUGINS = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")  # the only way a session pushes
 EFFORTS = ("S", "M", "L")
+FOUNDS = ("local", "branch", "default-branch", "smoke", "full-proof", "visitor")
+FOUND_REQUIRED_AFTER = "2026-12-08"
+SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 IMPORTANCE = ("must", "should", "could")
 MODELS = {"S": ("sonnet", "haiku", "sonnet"),  # effort -> worker, acceptance, review
           "M": ("sonnet", "sonnet", "opus"),
@@ -118,9 +122,55 @@ LEGACY_STATUS = ("offen", "in-arbeit", "geprueft", "erledigt", "blockiert", "feh
 LEGACY_FILES = ("akzeptanz.json", "ergebnis.json")
 
 
-def die(msg, code=1):
+class Refused(SystemExit):
+    """An exit that refuses before a run does anything; `start` records its cause and the names it holds."""
+
+    def __init__(self, code, cause, named):
+        super().__init__(code)
+        self.cause, self.named = cause, list(named)
+
+
+def die(msg, code=1, cause="", named=()):
     print("ERROR: " + msg, file=sys.stderr)
-    sys.exit(code)
+    raise Refused(code, cause, named)
+
+
+def stamp():
+    return datetime.datetime.fromtimestamp(time.time()).isoformat(timespec="seconds")
+
+
+def append_record(path, record):
+    """One line to a .jsonl record of the run. A record that cannot be written is one line on standard error and never
+    stops the command: the run is worth more than its bookkeeping."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as e:
+        unwritten(path, e)
+
+
+def unwritten(path, error):
+    print("Record not written (%s): %s" % (os.path.basename(path), error), file=sys.stderr, flush=True)
+
+
+def amend_status(run, **fields):
+    """Fields of a record in .agentic-run/<ID>/status.json beside what `record` writes; `record` keeps them."""
+    path = os.path.join(run, "status.json")
+    status = dict(load_json(path) or {}, **fields)
+    try:
+        os.makedirs(run, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(status, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        unwritten(path, e)
+
+
+def note_event(run, state, round_no, waiting_for):
+    """One state change of a run: what it is in now and what it waits for (a session, a lock, the merge, a pipeline, the
+    master, or none)."""
+    append_record(os.path.join(run, "events.jsonl"),
+                  {"time": stamp(), "state": state, "round": round_no, "waiting_for": waiting_for})
 
 
 def sh(args, cwd=None, check=True):
@@ -282,6 +332,13 @@ def acceptance_items(t):
     return crit
 
 
+def created_after(text, date):
+    """True when the first line under `## Changes` of a ticket (the one that says it was created) starts with a date after
+    `date`. A ticket without such a line is older than the field and not asked for it."""
+    m = re.search(r"^## Changes\n\n- (\d{4}-\d\d-\d\d) ", text, re.M)
+    return bool(m) and m.group(1) > date
+
+
 def lint_ticket(t):
     """Problems that make a ticket unfit to start; empty list when it is fine. Owner tickets are not linted."""
     if t.get("mode") == "owner":
@@ -303,7 +360,11 @@ def lint_ticket(t):
         if hit and not (mark and mark.group(1) == "proof"):
             problems.append("criterion %d: names '%s', which no ticket branch can show; mark it [proof] with a proof in "
                             "the header, or word it so that the check command proves it" % (n, hit.group(0)))
+    if "found" in t and t["found"] not in FOUNDS:
+        problems.append("found '%s' is not one of %s" % (t["found"], ", ".join(FOUNDS)))
     if is_fix(t):
+        if "found" not in t and created_after(text, FOUND_REQUIRED_AFTER):
+            problems.append("fix ticket: the header field found is missing (one of %s)" % ", ".join(FOUNDS))
         why = re.search(r"^\*\*Why:\*\*(.*)$", text, re.M)
         if not t["deps"]:
             problems.append("fix ticket without deps on the original ticket")
@@ -410,7 +471,8 @@ def refuse_forbidden(c, *commands):
     for cmd in filter(None, commands):
         hit = blocked(cmd, c.get("forbidden", []))
         if hit:
-            die("The script does not run '%s': it matches the forbidden pattern %s" % (" ".join(cmd.split())[:120], hit), 4)
+            die("The script does not run '%s': it matches the forbidden pattern %s" % (" ".join(cmd.split())[:120], hit), 4,
+                "forbidden-command")
 
 
 def resource_command(c, name, which):
@@ -540,13 +602,13 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
     run = os.path.join(project, ".agentic-run", tid)
     os.makedirs(run, exist_ok=True)
     old = load_json(os.path.join(run, "status.json")) or {}
-    st = {"status": status, "date": datetime.date.today().isoformat(),
-          "model": old.get("model", "–") if model is None else model,
-          "rounds": old.get("rounds", "–") if rounds is None else str(rounds),
-          "commit": old.get("commit", "–") if commit is None else commit, "note": note,
-          "runs": old.get("runs", 0) + (1 if usd is not None else 0),
-          "usd": round(old.get("usd", 0) + (usd or 0), 2), "minutes": int(old.get("minutes", 0) + (minutes or 0)),
-          "e2e": old.get("e2e", [])}
+    st = dict(old, status=status, date=datetime.date.today().isoformat(),
+              model=old.get("model", "–") if model is None else model,
+              rounds=old.get("rounds", "–") if rounds is None else str(rounds),
+              commit=old.get("commit", "–") if commit is None else commit, note=note,
+              runs=old.get("runs", 0) + (1 if usd is not None else 0),
+              usd=round(old.get("usd", 0) + (usd or 0), 2), minutes=int(old.get("minutes", 0) + (minutes or 0)),
+              e2e=old.get("e2e", []))
     with open(os.path.join(run, "status.json"), "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=1)
     # Commit the bookkeeping only on the main branch, one writer at a time.
@@ -619,11 +681,15 @@ def status_of(state, tid):
 PIPELINE_RED = "pipeline red: "
 
 
+def red_at_gate(state, tid):
+    """True for a ticket that was merged and then failed at its pipeline gate, which `gate` marks by the start of its note."""
+    return status_of(state, tid) == "failed" and state[tid][6].startswith(PIPELINE_RED)
+
+
 def open_deps(state, t):
     """The deps that keep a ticket from starting: every one that is not done. A fix ticket also starts on a dep that was
-    merged and then failed at its pipeline gate, which `gate` marks by the start of its note."""
-    return [d for d in t["deps"] if status_of(state, d) != DONE and not (
-        is_fix(t) and status_of(state, d) == "failed" and state[d][6].startswith(PIPELINE_RED))]
+    merged and then failed at its pipeline gate."""
+    return [d for d in t["deps"] if status_of(state, d) != DONE and not (is_fix(t) and red_at_gate(state, d))]
 
 
 BRIEF_LABEL = re.compile(r"(?:^|[.;,][ \t]+)(Model{1,2}|Worker|Acceptance|Review):[ \t]*", re.M | re.I)
@@ -669,15 +735,18 @@ def refuse_unlisted(c, models):
             die("No 'models' list in %s: name every model the workflow may use" % DEFAULTS, 4)
         return  # no defaults file at all: nothing is configured, as for the forbidden list
     for model in models:
-        entry = c["models"].get(model) or die("Model '%s' is not listed under 'models' in %s" % (model, DEFAULTS), 4)
+        entry = c["models"].get(model) or die("Model '%s' is not listed under 'models' in %s" % (model, DEFAULTS), 4,
+                                              "model-not-listed", [model])
         name = entry.get("provider")
         provider = c.get("providers", {}).get(name) or die(
-            "Model '%s': provider '%s' is not listed under 'providers' in %s" % (model, name, DEFAULTS), 4)
+            "Model '%s': provider '%s' is not listed under 'providers' in %s" % (model, name, DEFAULTS), 4,
+            "model-not-listed", [model])
         if not shutil.which(provider.get("cli", "")):
-            die("Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, provider.get("cli"), name), 4)
+            die("Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, provider.get("cli"), name), 4,
+                "model-not-listed", [model])
         if name != "claude":
             die("Model '%s': the script has no session launch for provider '%s' yet (only claude; its guard is unproven)"
-                % (model, name), 4)
+                % (model, name), 4, "model-not-listed", [model])
 
 
 def over_budget(c, effort, usd):
@@ -1001,7 +1070,7 @@ class Sessions:
     """Starts claude sessions for one ticket and keeps a log of what each one used."""
 
     def __init__(self, cwd, project, run, cfgs, c):
-        self.cwd, self.run, self.total = cwd, run, {}
+        self.cwd, self.run, self.total, self.limited = cwd, run, {}, None
         self.base = ["--permission-mode", c.get("permissions", "bypassPermissions"), "--output-format", "json",
                      "--settings", json.dumps(session_settings(cfgs, c))]
         if cfgs[0].get("mcp"):
@@ -1031,7 +1100,7 @@ class Sessions:
                    CLOUDSDK_CONFIG=cloudsdk)
         proc = subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        proc.tr_start, proc.tr_model = time.time(), model
+        proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
         return proc
 
     @staticmethod
@@ -1048,15 +1117,22 @@ class Sessions:
         for th in threads:
             th.join()
 
-    def finish(self, proc, role, round_no):
+    def pause(self, minutes):
+        """The wait on a usage limit, as the line of the session that hit it."""
+        role, round_no = self.limited
+        append_record(os.path.join(self.run, "sessions.jsonl"),
+                      {"role": role, "round": round_no, "start": stamp(), "pause_minutes": minutes})
+
+    def finish(self, proc, role, round_no, more=None):
+        """Log a session that ended. `more` adds fields to its line: the cause of a worker round, the findings of a review."""
         out, err = getattr(proc, "tr_out", None) or proc.communicate()
         end = datetime.datetime.fromtimestamp(getattr(proc, "tr_end", time.time())).isoformat(timespec="seconds")
         try:
             sess = json.loads(out)
         except ValueError:
             sess = {"is_error": True, "result": (err or out).strip()[-300:]}
-        with open(os.path.join(self.run, "sessions-raw.jsonl"), "a", encoding="utf-8") as f:  # to check token counts later
-            f.write(json.dumps({"role": role, "round": round_no, "end": end, "result": sess}, ensure_ascii=False) + "\n")
+        # to check token counts later
+        append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
             sess = {"is_error": True, "result": str(sess)[-300:]}
         use = sess.get("usage", {})
@@ -1064,12 +1140,16 @@ class Sessions:
                  "start": datetime.datetime.fromtimestamp(getattr(proc, "tr_start", time.time())).isoformat(timespec="seconds"),
                  "end": end,
                  "turns": sess.get("num_turns"), "usd": sess.get("total_cost_usd"),
+                 "effort": getattr(proc, "tr_effort", "default"),
+                 "resolved": sorted(sess["modelUsage"]) if isinstance(sess.get("modelUsage"), dict) else [],
                  "error": bool(sess.get("is_error")), "session": sess.get("session_id"),
                  "message": " ".join(str(sess.get("result", "")).split())[:300] if sess.get("is_error") else "",
                  "tokens": {k: use.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens",
                                                        "cache_read_input_tokens", "output_tokens")}}
-        with open(os.path.join(self.run, "sessions.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        entry.update(more or {})
+        append_record(os.path.join(self.run, "sessions.jsonl"), entry)
+        if entry["error"] and not self.limited and limit_wait(entry["message"]):
+            self.limited = (role, round_no)
         for k, v in entry["tokens"].items():
             self.total[k] = self.total.get(k, 0) + (v or 0)
         self.total["usd"] = self.total.get("usd", 0) + (entry["usd"] or 0)
@@ -1109,7 +1189,7 @@ def align_with_main(wt, main):
     if git(wt, "rev-list", "--count", main + "..HEAD") == "0":
         if subprocess.run(["git", "-C", wt, "merge", "--ff-only", "-q", main], capture_output=True).returncode:
             die("Worktree %s cannot be brought onto `%s` by a fast-forward; clean it or remove it, then start again"
-                % (wt, main), 4)
+                % (wt, main), 4, "worktree")
         return 0
     return int(git(wt, "rev-list", "--count", "HEAD.." + main))
 
@@ -1136,10 +1216,14 @@ def rebase_onto_main(wt, main):
     return (r.stdout + r.stderr).strip()[-300:] or "rebase failed"
 
 
-def locked_merge(project, name, owner, *args):
-    """merge_worktree under the merge lock of the repo: two runs of one repo rebase and merge one after the other."""
+def locked_merge(project, name, owner, *args, note=lambda state, waits: None):
+    """merge_worktree under the merge lock of the repo: two runs of one repo rebase and merge one after the other. `note`
+    is told when the run waits for the lock and when it holds it."""
     lock = Lock(project, "merge-" + name)
-    lock.acquire(blocking=True, owner=owner)
+    if not lock.acquire(owner=owner):
+        note("waiting-for-lock", "lock:merge-" + name)
+        lock.acquire(blocking=True, owner=owner)
+    note("merging", "merge")
     try:
         return merge_worktree(*args)
     finally:
@@ -1390,69 +1474,155 @@ def take_locks(project, c, t, force):
         if not lock:
             for held in locks:
                 held.release()
-            die("Locked: %s (by %s)" % (name, ", ".join(h for h in holders(project, c, name) if h)), 4)
+            die("Locked: %s (by %s)" % (name, ", ".join(h for h in holders(project, c, name) if h)), 4, "lock", [name])
         locks.append(lock)
     lane = lane_of(t, c)
     cap = capacity(project, c) if needs_cluster(t, c) and not force else None
     if cap and cap[lane] <= 0:
         for lock in locks:
             lock.release()
-        die("Lane %s is full (%s); --force overrides that" % (lane, cap["running"]), 4)
+        die("Lane %s is full (%s); --force overrides that" % (lane, cap["running"]), 4, "lane-full", [lane])
     if any(not lock.name.startswith("repo-") for lock in locks):
         drop_setup_stamp(project)
     for lock in locks:
         if not lock.name.startswith("repo-") and not resource_up(project, c, lock.name):
             for held in locks:
                 held.release()
-            die("Resource %s could not be started" % lock.name, 4)
+            die("Resource %s could not be started" % lock.name, 4, "resource", [lock.name])
     return locks
 
 
+def round_cause(problems, findings, failed):
+    """Why a worker round follows, as the verdicts of the checkers gave it; `none` when no verdict asked for it."""
+    severities = {f.get("severity") for f in findings}
+    cause = ["review-" + s for s in ("blocker", "major") if s in severities]
+    if failed:
+        cause.append("acceptance")
+    if any(p.startswith(("Review invalid", "Acceptance invalid")) for p in problems):
+        cause.append("invalid-verdict")
+    return cause or ["none"]
+
+
+def finding_checklist(finding, cfg):
+    """The checklist a finding breaks: the area of its file, else the checklist of the repo."""
+    return next((name for name, pattern in AREAS if pattern.search(str(finding.get("file", "")))), cfg.get("checklist", "core"))
+
+
+def review_findings(proc, cfg):
+    """The open blockers and majors of a review session, each with its checklist: the line of that session says them."""
+    findings = (parsed(getattr(proc, "tr_verdict", None)) or {}).get("findings")
+    return {"findings": [{"severity": f["severity"], "checklist": finding_checklist(f, cfg)}
+                         for f in findings if isinstance(f, dict) and f.get("severity") in ("blocker", "major")]
+            if isinstance(findings, list) else []}
+
+
+def keep_diff(path, repos, main):
+    """The diff of the ticket branch as the checkers of round 1 judge it, one block per repo."""
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join("# repo: %s\n%s\n" % (name, git(wt, "diff", main + "...HEAD")) for name, _, wt in repos))
+    except OSError as e:
+        unwritten(path, e)
+
+
+RUNNER_HOURS_SECONDS = 60
+
+
+def note_runner_hours(c, project, run):
+    """With `runner_hours` in the contract (a command that prints the runner hours left) its number goes into status.json at
+    each start; without the key nothing is recorded."""
+    command = c.get("runner_hours")
+    if not command:
+        return
+    try:
+        r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=RUNNER_HOURS_SECONDS,
+                           cwd=project)
+    except subprocess.TimeoutExpired:
+        return print("Runner hours: the command did not answer in %d s" % RUNNER_HOURS_SECONDS, file=sys.stderr, flush=True)
+    number = re.search(r"\d+(?:\.\d+)?", r.stdout)
+    if r.returncode != 0 or not number:
+        return print("Runner hours: the command printed no number (exit %d)" % r.returncode, file=sys.stderr, flush=True)
+    before = (load_json(os.path.join(run, "status.json")) or {}).get("runner_hours", [])
+    amend_status(run, runner_hours=before + [{"time": stamp(), "hours": float(number.group(0))}])
+
+
+def start_outcome(code, error, ctx):
+    """(outcome, cause, named) of a `start` call from the way it ended: refused before a run began, blocked (exit 2), or a
+    run that began. The cause is a fixed word; the names are the lock, lane, ticket, repo or model that caused a refusal."""
+    if not ctx.get("begun"):
+        cause = getattr(error, "cause", "") or ("precondition" if code == 4 else "error")
+        return "refused", cause, getattr(error, "named", [])
+    if code == 2:
+        return "blocked", ctx["blocked_by"], []
+    return "started", {0: "passed", 3: "not-passed", 5: "aborted"}.get(code, "error"), []
+
+
 def cmd_start(a):
+    """start_ticket, and one line of .agentic-run/starts.jsonl for the call, however it ends. A project whose contract or
+    tickets cannot be read gets no line: the script writes nothing into a project it refuses to read."""
+    ctx = {}
+    try:
+        start_ticket(a, ctx)
+    except (SystemExit, Exception) as e:
+        if not ctx.get("read"):
+            raise
+        outcome, cause, named = start_outcome(e.code if isinstance(e, SystemExit) else 1, e, ctx)
+        append_record(os.path.join(os.path.abspath(a.project), ".agentic-run", "starts.jsonl"), {
+            "time": stamp(), "ticket": a.ticket if TICKET_ID.fullmatch(a.ticket) else None, "outcome": outcome,
+            "cause": cause, "named": [n for n in named if SAFE_NAME.fullmatch(n)]})
+        raise
+
+
+def start_ticket(a, ctx):
     project = os.path.abspath(a.project)
     c = load_contract(project)
     ts = load_tickets(project, c)
-    t = ts.get(a.ticket) or die("Ticket %s not found" % a.ticket, 4)
+    ctx["read"] = True
+    t = ts.get(a.ticket) or die("Ticket %s not found" % a.ticket, 4, "ticket-not-found")
     state = read_state(project, c)
     problems = lint_ticket(t)
     if problems:
-        die("Ticket %s does not pass the lint:\n  %s" % (a.ticket, "\n  ".join(problems)), 4)
+        die("Ticket %s does not pass the lint:\n  %s" % (a.ticket, "\n  ".join(problems)), 4, "lint", [t["id"]])
     waiting_for = open_deps(state, t)
     if waiting_for:
-        die("Open dependencies: " + ", ".join(waiting_for), 4)
+        die("Open dependencies: " + ", ".join(waiting_for), 4, "open-dependency", waiting_for)
     if t.get("mode", "auto") != "auto":
-        die("Ticket %s has mode '%s' and belongs to the owner" % (t["id"], t.get("mode")), 4)
+        die("Ticket %s has mode '%s' and belongs to the owner" % (t["id"], t.get("mode")), 4, "owner-mode", [t["id"]])
     for other in ts.values():
         shared = sorted(set(repo_names(other)) & set(repo_names(t)))
         if status_of(state, other["id"]) == WAITING and shared and one_run_per_repo(c):
-            die("Ticket %s waits at the pipeline gate of %s; run `gate` for it first" % (other["id"], ", ".join(shared)), 4)
+            die("Ticket %s waits at the pipeline gate of %s; run `gate` for it first" % (other["id"], ", ".join(shared)), 4,
+                "pipeline-gate", [other["id"]])
     repos = ticket_repos(t, c, project)
     main = c.get("main_branch", "main")
     branch = ticket_branch(t["id"])
     run = os.path.join(project, ".agentic-run", t["id"])
     old = [f for f in LEGACY_FILES if os.path.exists(os.path.join(run, f))]
     if old:
-        die("Run folder %s holds the legacy file %s; %s" % (run, old[0], MIGRATE), 4)
+        die("Run folder %s holds the legacy file %s; %s" % (run, old[0], MIGRATE), 4, "legacy-file")
     os.makedirs(run, exist_ok=True)
     unread = [role for role, value in brief_roles(project, t["id"]) if not value]
     if unread:
-        die("Brief of %s: the model of %s cannot be read; write it as 'Review: opus high'" % (t["id"], ", ".join(unread)), 4)
+        die("Brief of %s: the model of %s cannot be read; write it as 'Review: opus high'" % (t["id"], ", ".join(unread)), 4,
+            "brief")
     worker, m_acc, m_rev = model_for(t, a.model, project)
     refuse_unlisted(c, (worker, m_acc, m_rev))
     levels = {role: level for role, (_, level) in brief_choice(project, t["id"]).items()}
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
-        die("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]), 4)
+        die("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]), 4,
+            "no-check", [t["id"]])
     lanes = {c["lanes"].get(cfg.get("checklist", "core"), "software") for _, cfg, _ in repos}
     if len(lanes) > 1:
-        die("Ticket %s mixes the lanes %s: platform and software are separate, one ticket each" % (t["id"], ", ".join(sorted(lanes))), 4)
+        die("Ticket %s mixes the lanes %s: platform and software are separate, one ticket each" % (t["id"], ", ".join(sorted(lanes))), 4,
+            "mixed-lanes", [t["id"]])
     for name, _, path in repos:
         if not git(path, "rev-parse", "--verify", "-q", main, check=False):
-            die("Repo %s has no branch %s" % (name, main), 4)
+            die("Repo %s has no branch %s" % (name, main), 4, "repo-state", [name])
         if git(path, "rev-parse", "--abbrev-ref", "HEAD") != main:
             die("Repo %s is not on %s (worktrees work on the ticket branch, the main checkout stays on %s)"
-                % (name, main, main), 4)
+                % (name, main, main), 4, "repo-state", [name])
 
-    refuse_forbidden(c, t.get("proof"), *[cfg.get("check") for _, cfg, _ in repos],
+    refuse_forbidden(c, t.get("proof"), c.get("runner_hours"), *[cfg.get("check") for _, cfg, _ in repos],
                      *[resource_command(c, name, "start") for name in lock_names(t, c)])
 
     locks = take_locks(project, c, t, a.force)
@@ -1473,6 +1643,7 @@ def cmd_start(a):
         lines.append("- %s: %s, base commit %s, check command: %s" % (
             name, wt_of[name], git(wt_of[name], "merge-base", main, "HEAD")[:12], cfg.get("check", "none")))
     record(project, c, t["id"], "in-progress", worker)
+    note_runner_hours(c, project, run)
     if restart:
         add_lines(os.path.join(run, "brief.md"), restart)
     pushes = ["`%s %s`" % (PUSH, wt_of[name]) for name, cfg, _ in repos if cfg.get("push_url")]
@@ -1501,6 +1672,7 @@ def cmd_start(a):
     # The Ralph loop. Round 1 starts the worker; later rounds start a fresh session with the findings
     # (resume: true in the contract keeps the old behaviour of resuming the same session).
     unprovable = preflight(sessions, t, run, ptr, m_acc, levels.get("acceptance", "")) if c.get("preflight") else []
+    cause, ctx["begun"] = ["none"], True
     for round_no in range(1, MAX_ROUNDS + 1):
         if unprovable:
             res = {"status": "blocked", "summary": "preflight: " + "; ".join(unprovable)}
@@ -1517,8 +1689,9 @@ def cmd_start(a):
         prompt = FIRST.format(**ptr) if round_no == 1 else \
             AGAIN.format(round=round_no, problems="\n".join("- " + p for p in problems), **ptr)
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
+        note_event(run, "worker", round_no, "session:worker")
         proc = sessions.start(prompt, AGENTS[0], worker, extra, levels.get("worker", ""))
-        aborted = sessions.finish(proc, "worker", round_no)
+        aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if aborted:
             break
         res = load_json(os.path.join(run, "result.json")) or res  # later rounds need not rewrite it
@@ -1526,9 +1699,11 @@ def cmd_start(a):
             break
         wip = [name for name, _, path in wt_repos if dirty(path, project, c)]
         if wip:  # nothing to check yet, and no tokens spent on checkers
-            problems = ["uncommitted changes in " + ", ".join(wip)]
+            problems, cause = ["uncommitted changes in " + ", ".join(wip)], ["none"]
             continue
         restore_verdicts(run, round_no, kept)
+        if round_no == 1:
+            keep_diff(os.path.join(run, "round1.patch"), wt_repos, main)
         while True:
             ptr["checklists"] = areas(wt_repos, main)
             check = CHECK.format(round=round_no, **ptr)
@@ -1538,9 +1713,13 @@ def cmd_start(a):
                     proc = sessions.start(check, agent, model, effort=levels.get(role, ""))
                     proc.tr_file = os.path.join(run, name)
                     procs.append((proc, role))
+            if procs:
+                note_event(run, "checkers", round_no, ",".join("session:" + role for _, role in procs))
             sessions.wait([proc for proc, _ in procs])
             kept.update({os.path.basename(proc.tr_file): proc.tr_verdict for proc, _ in procs})
-            aborted = "; ".join(filter(None, [sessions.finish(proc, role, round_no) for proc, role in procs]))
+            aborted = "; ".join(filter(None, [
+                sessions.finish(proc, role, round_no, review_findings(proc, cfgs[0]) if role == "review" else None)
+                for proc, role in procs]))
             if aborted:  # no verdict for this round, the files in the run folder are stale
                 break
             for name in VERDICTS:  # keep the verdict of every round, and the files as the runner read them
@@ -1549,6 +1728,7 @@ def cmd_start(a):
                     put(os.path.join(run, name), kept[name])
             acc = parsed(kept.get("acceptance.json"))
             problems, findings, crit, failed = gate(wt_repos, parsed(kept.get("review.json")), acc, project, c, wanted)
+            cause = round_cause(problems, findings, failed)
             if problems and not rechecked and checker_failure(problems, failed):
                 rechecked = True
                 print("Re-check in round %d without a worker round: %s" % (round_no, "; ".join(problems)), flush=True)
@@ -1561,6 +1741,7 @@ def cmd_start(a):
         outcome, code, problems = "aborted", 5, ["Session aborted: " + aborted]
     elif res.get("status") == "blocked":
         outcome, code = "blocked", 2
+        ctx["blocked_by"] = "preflight" if unprovable else "worker-blocked"
     elif not problems:
         outcome, code = "done", 0
     else:
@@ -1573,7 +1754,7 @@ def cmd_start(a):
         merged = []
         for name, cfg, path in repos:
             sha, problem, gate_note = locked_merge(project, name, t["id"], path, wt_of[name], main, branch, message,
-                                                    cfg.get("check"))
+                                                    cfg.get("check"), note=lambda state, waits: note_event(run, state, round_no, waits))
             if gate_note:
                 gate_notes.append("Merge gate %s: %s" % (name, gate_note))
             if problem:
@@ -1601,6 +1782,7 @@ def cmd_start(a):
     else:
         record(project, c, t["id"], status, worker, round_no, " ".join(commits), note, extra=extra,
                usd=tot.get("usd", 0), minutes=(time.time() - started) // 60)
+    note_event(run, DONE if status == DONE else status, round_no, "none" if status == DONE else "master")
     for lock in locks:  # resources stay up for the next run; `down` stops them
         lock.release()
 
@@ -1636,8 +1818,38 @@ def cmd_start(a):
     if 0 < wait <= 6 * 3600:
         # The caller shares the limit. Returning only after the reset lets an unattended run go on by itself.
         print("Limit reached, waiting %d min for the reset" % (wait // 60), flush=True)
+        sessions.pause(wait // 60)
         time.sleep(wait)
     sys.exit(code)
+
+
+GITLAB_READS = os.path.join(".agentic-run", "gitlab-reads.jsonl")
+reads_log = None
+
+
+def use_reads_log(project):
+    global reads_log
+    reads_log = os.path.join(project, GITLAB_READS)
+
+
+def read_failure(url, returncode, status, body):
+    """The line of a failed GitLab read: the call without its token (the token goes through standard input, never into the
+    call), and the kind: timeout, no connection, or the status code with the first 200 characters of the body."""
+    line = {"time": stamp(), "call": url}
+    if returncode == 0:
+        return dict(line, kind="status", status=int(status), body=" ".join(body.split())[:200])
+    return dict(line, kind="timeout" if returncode == 28 else "no connection")
+
+
+def note_read_succeeded():
+    """The next read that succeeds closes the open failure: the seconds since the first failure after the last success."""
+    first = None
+    for entry in (read_jsonl(reads_log) if reads_log else None) or []:
+        first = (first or entry["time"]) if "kind" in entry else None
+    if first:
+        now = stamp()
+        seconds = (datetime.datetime.fromisoformat(now) - datetime.datetime.fromisoformat(first)).total_seconds()
+        append_record(reads_log, {"time": now, "recovered_after_seconds": int(seconds)})
 
 
 def gitlab_read(url):
@@ -1652,7 +1864,10 @@ def gitlab_read(url):
                            input="PRIVATE-TOKEN: %s\n" % token, capture_output=True, text=True)
         body, _, status = r.stdout.rpartition("\n")
         if r.returncode == 0 and status.startswith("2"):
+            note_read_succeeded()
             return body
+        if reads_log:
+            append_record(reads_log, read_failure(url, r.returncode, status, body))
         failure = r.stderr.strip() or "HTTP %s %s" % (status, " ".join(body.split())[:200])
         if r.returncode == 0:
             die("GitLab call failed (%s): %s" % (url, failure[:300]), 1)
@@ -1711,19 +1926,32 @@ def jobs_verdict(api, p, jobs, ordered):
 
 
 def pipeline_verdict(api, sha, main, jobs, ordered):
-    """('wait' | 'red' | 'green', text) for the newest pipeline of the pushed commit on the main branch."""
+    """('wait' | 'red' | 'green', text, pipeline) for the newest pipeline of the pushed commit on the main branch; the
+    pipeline is None while there is none."""
     found = gitlab_get("%s/pipelines?sha=%s&ref=%s&order_by=id&sort=desc&per_page=1" % (
         api, sha, urllib.parse.quote(main, safe="")))
     if not found:
-        return "wait", "no pipeline yet"
+        return "wait", "no pipeline yet", None
     p = found[0]
     text = "pipeline %s %s %s" % (p.get("id"), p.get("status"), p.get("web_url", ""))
     if p.get("status") in RUNNING_PIPELINE:
-        return "wait", text
+        return "wait", text, p
     if p.get("status") != "success":
-        return "red", text
+        return "red", text, p
     wrong = jobs_verdict(api, p, jobs, ordered) if jobs else ""
-    return ("red", "%s in %s" % (wrong, text)) if wrong else ("green", text)
+    return ("red", "%s in %s" % (wrong, text), p) if wrong else ("green", text, p)
+
+
+def gitlab_time(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def pipeline_record(repo, p):
+    """What the gate keeps of a pipeline it read: its duration from creation to its last update, which holds the time it
+    queued, as the list of pipelines gives no other."""
+    created, updated = p.get("created_at"), p.get("updated_at")
+    seconds = int((gitlab_time(updated) - gitlab_time(created)).total_seconds()) if created and updated else None
+    return {"repo": repo, "id": p.get("id"), "status": p.get("status"), "seconds": seconds}
 
 
 def cmd_gate(a):
@@ -1731,10 +1959,13 @@ def cmd_gate(a):
     project = os.path.abspath(a.project)
     c = load_contract(project)
     t = load_tickets(project, c).get(a.ticket) or die("Ticket %s not found" % a.ticket, 4)
+    use_reads_log(project)
     run = os.path.join(project, ".agentic-run", t["id"])
     st = load_json(os.path.join(run, "status.json")) or {}
     if st.get("status") != WAITING:
         die("Ticket %s does not wait at the pipeline gate (status %s)" % (t["id"], st.get("status", "open")), 4)
+    state = read_state(project, c)
+    rounds = int(st["rounds"]) if str(st.get("rounds")).isdigit() else None
     main, repos, commits = c.get("main_branch", "main"), ticket_repos(t, c, project), st.get("commit", "").split()
     if len(commits) != len(repos):
         die("Ticket %s: status.json names %d commits for %d repos" % (t["id"], len(commits), len(repos)), 4)
@@ -1746,7 +1977,8 @@ def cmd_gate(a):
         ordered = cfg.get("required_jobs", [])
         jobs = ordered + (as_list(t.get("jobs", "")) if name == repos[0][0] else [])
         pending[name] = (gitlab_api(name, cfg), pushed_commit(name, path, short, main), jobs, ordered)
-    verdicts, deadline = {name: ("wait", "") for name in pending}, time.time() + GATE_MINUTES * 60
+    verdicts, deadline = {name: ("wait", "", None) for name in pending}, time.time() + GATE_MINUTES * 60
+    note_event(run, "gating", rounds, "pipeline")
     while True:
         for name in [n for n, v in verdicts.items() if v[0] == "wait"]:
             api, sha, jobs, ordered = pending[name]
@@ -1755,21 +1987,31 @@ def cmd_gate(a):
         if "red" in states or "wait" not in states or time.time() >= deadline:
             break
         time.sleep(POLL_SECONDS)
-    for name, (_, text) in verdicts.items():
+    for name, (_, text, _) in verdicts.items():
         print("Pipeline gate %s: %s" % (name, text))
-    model, rounds, note = st.get("model", "–"), st.get("rounds", "–"), st.get("note", "–")
-    red = ["%s %s" % (name, text) for name, (state, text) in verdicts.items() if state == "red"]
+    amend_status(run, pipelines=[pipeline_record(name, p) for name, (_, _, p) in verdicts.items() if p])
+    model, rounds_text, note = st.get("model", "–"), st.get("rounds", "–"), st.get("note", "–")
+    red = ["%s %s" % (name, text) for name, (verdict, text, _) in verdicts.items() if verdict == "red"]
     if red:
-        record(project, c, t["id"], "failed", model, rounds, st["commit"], PIPELINE_RED + "; ".join(red))
+        red_times = [p["updated_at"] for verdict, _, p in verdicts.values() if verdict == "red" and p.get("updated_at")]
+        if red_times:
+            amend_status(run, red_at=min(red_times))
+        record(project, c, t["id"], "failed", model, rounds_text, st["commit"], PIPELINE_RED + "; ".join(red))
+        note_event(run, "failed", rounds, "master")
         print("TICKET %s: NOT PASSED (failed)" % t["id"])
         sys.exit(3)
     if "wait" in [v[0] for v in verdicts.values()]:
+        note_event(run, WAITING, rounds, "master")
         print("TICKET %s: STILL WAITING (%s) after %d min" % (t["id"], WAITING, GATE_MINUTES))
         sys.exit(3)
-    record(project, c, t["id"], DONE, model, rounds, st["commit"], note)
-    write_result(t, run, DONE, model, rounds, commits, "" if note == "–" else note)
+    record(project, c, t["id"], DONE, model, rounds_text, st["commit"], note)
+    write_result(t, run, DONE, model, rounds_text, commits, "" if note == "–" else note)
     extra = [os.path.relpath(t["path"], project)] + list(filter(None, [defer_proof(project, c, t)]))
-    record(project, c, t["id"], DONE, model, rounds, st["commit"], note, extra=extra)
+    record(project, c, t["id"], DONE, model, rounds_text, st["commit"], note, extra=extra)
+    merged_at = git(repos[0][2], "log", "-1", "--format=%cI", commits[0], check=False)
+    for dep in [d for d in t["deps"] if is_fix(t) and red_at_gate(state, d) and merged_at]:
+        amend_status(os.path.join(project, ".agentic-run", dep), fixed_at=merged_at)
+    note_event(run, DONE, rounds, "none")
     print("TICKET %s: DONE (done)" % t["id"])
     sys.exit(0)
 
@@ -1781,6 +2023,7 @@ def cmd_pipeline(a):
     project = os.path.abspath(a.project)
     c = load_contract(project)
     t = load_tickets(project, c).get(a.ticket) or die("Ticket %s not found" % a.ticket, 4)
+    use_reads_log(project)
     branch, green, traced, read_repos, missing = ticket_branch(t["id"]), True, False, [], False
     for name, cfg, path in ticket_repos(t, c, project):
         if cfg.get("pipeline", True) is False:
@@ -1988,10 +2231,107 @@ def cmd_proofs(a):
 
 
 REPORT = "%-10s %-18s %-14s %6s %6s %8s  %s"
+NOT_RECORDED = "not recorded"
+
+
+def from_ticket_session():
+    return bool(os.environ.get("AGENTIC_RUN_ID"))
+
+
+def read_jsonl(path):
+    """The lines of a .jsonl record as dicts; None without the file. A line a crash cut short is no record."""
+    if not os.path.isfile(path):
+        return None
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    return rows
+
+
+def run_records(project, tickets, name):
+    """The lines of one record file per ticket of the scope, None for a ticket without the file."""
+    return {t["id"]: read_jsonl(os.path.join(project, ".agentic-run", t["id"], name)) for t in tickets}
+
+
+def recorded(per_ticket):
+    """Every line of the tickets that have the file, or None when no ticket has it."""
+    found = [rows for rows in per_ticket.values() if rows is not None]
+    return [row for rows in found for row in rows] if found else None
+
+
+def counted(counts, order=None):
+    return ", ".join("%s %d" % (k, counts[k]) for k in (order or sorted(counts)) if counts.get(k))
+
+
+def first_round_findings(sessions_by_ticket):
+    """Blockers and majors the reviewer found in round 1 as {(checklist, model): n}, or None before any review recorded them.
+    The model is the one the provider resolved for the worker of round 1, else the name asked for."""
+    counts, seen = {}, False
+    for rows in filter(None, sessions_by_ticket.values()):
+        reviews = [e for e in rows if e.get("role") == "review" and e.get("round") == 1 and "findings" in e]
+        workers = [e for e in rows if e.get("role") == "worker" and e.get("round") == 1]
+        if reviews and workers:
+            seen = True
+            model = ",".join(workers[0].get("resolved") or []) or str(workers[0].get("model"))
+            for f in reviews[-1]["findings"]:
+                key = "%s/%s" % (f.get("checklist"), model)
+                counts[key] = counts.get(key, 0) + 1
+    return counts if seen else None
+
+
+def red_to_fix_minutes(project, tickets):
+    """Per ticket whose status file holds both times: the minutes from the red default-branch pipeline to the merged fix."""
+    out = []
+    for t in tickets:
+        st = load_json(os.path.join(project, ".agentic-run", t["id"], "status.json")) or {}
+        if st.get("red_at") and st.get("fixed_at"):
+            out.append("%s %d" % (t["id"], round((gitlab_time(st["fixed_at"]) - gitlab_time(st["red_at"])).total_seconds() / 60)))
+    return out
+
+
+def measures(project, scope):
+    """The ten measures of the premortem (spec m6, 5.11) as printed lines: a number, or `not recorded` where nothing was
+    recorded. A measure that counts sessions counts only when sessions of this script version (those with `effort`) exist."""
+    ids = {t["id"] for t in scope}
+    sessions_by_ticket = run_records(project, scope, "sessions.jsonl")
+    sessions = recorded(sessions_by_ticket) or []
+    era = any("effort" in e for e in sessions)
+    events = recorded(run_records(project, scope, "events.jsonl"))
+    starts = read_jsonl(os.path.join(project, ".agentic-run", "starts.jsonl"))
+    starts = None if starts is None else [r for r in starts if r.get("ticket") in ids]
+    commands = read_jsonl(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"))
+    fixes = [t for t in scope if is_fix(t) and "found" in t]
+    first = first_round_findings(sessions_by_ticket)
+    pauses = [e["pause_minutes"] for e in sessions if "pause_minutes" in e]
+    statuses = [load_json(os.path.join(project, ".agentic-run", t["id"], "status.json")) or {} for t in scope]
+    pipelines = [x for st in statuses for x in st.get("pipelines", [])] if any("pipelines" in st for st in statuses) else None
+    hours = sorted((h for st in statuses for h in st.get("runner_hours", [])), key=lambda h: h["time"])
+    patches = sum(os.path.isfile(os.path.join(project, ".agentic-run", t["id"], "round1.patch")) for t in scope)
+    fixed = red_to_fix_minutes(project, scope)
+    rows = [
+        ("state changes recorded", NOT_RECORDED if events is None else len(events)),
+        ("worker rounds caused by a verdict", sum(e.get("cause", ["none"]) != ["none"] for e in sessions) if era else NOT_RECORDED),
+        ("starts recorded", NOT_RECORDED if starts is None else "%d (%s)" % (len(starts), ", ".join(
+            "%s %d" % (o, sum(r.get("outcome") == o for r in starts)) for o in ("started", "refused", "blocked")))),
+        ("fix tickets with found", "%d of %d (%s)" % (len(fixes), sum(is_fix(t) for t in scope), counted(
+            {f: sum(t["found"] == f for t in fixes) for f in FOUNDS}, FOUNDS)) if fixes else NOT_RECORDED),
+        ("first-round majors and blockers", NOT_RECORDED if first is None else "%d (%s)" % (sum(first.values()), counted(first))),
+        ("first-round diffs kept", patches if era else NOT_RECORDED),
+        ("commands outside ticket sessions recorded", NOT_RECORDED if commands is None else len(commands)),
+        ("pauses on a usage limit", "%d (%d min)" % (len(pauses), sum(pauses)) if era else NOT_RECORDED),
+        ("pipelines read: %s, runner hours left at the last start" % (NOT_RECORDED if pipelines is None else len(pipelines)),
+         hours[-1]["hours"] if hours else NOT_RECORDED),
+        ("minutes from a red default-branch pipeline to its fix", ", ".join(fixed) or NOT_RECORDED)]
+    return ["Measures"] + ["%2d %s: %s" % (n, label, value) for n, (label, value) in enumerate(rows, 1)]
 
 
 def cmd_report(a):
-    """Per ticket and in total. Data only from status.json, sessions.jsonl and the tickets."""
+    """Per ticket and in total. Its data comes from the files of the run folders and the tickets; the records of the measures are
+    in the format file, section "Records for the measures of the premortem"."""
     project = os.path.abspath(a.project)
     c = load_contract(project)
     ts, state = load_tickets(project, c), read_state(project, c)
@@ -2003,15 +2343,9 @@ def cmd_report(a):
         run, row = os.path.join(project, ".agentic-run", t["id"]), state.get(t["id"])
         st = load_json(os.path.join(run, "status.json")) or {}
         workers, spent = [], 0.0  # worker sessions over all runs of the ticket, and what all sessions cost
-        if os.path.isfile(os.path.join(run, "sessions.jsonl")):
-            with open(os.path.join(run, "sessions.jsonl"), encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        e = json.loads(line)
-                    except ValueError:
-                        continue
-                    workers += [e.get("model")] if e.get("role") == "worker" else []
-                    spent += e.get("usd") or 0
+        for e in read_jsonl(os.path.join(run, "sessions.jsonl")) or []:
+            workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
+            spent += e.get("usd") or 0
         with open(t["path"], encoding="utf-8") as f:  # a done ticket keeps minutes and cost in its Result line
             m = re.search(r"^## Result\n\n- .* · (\d+) min · \$([\d.]+)$", f.read(), re.M)
         mins = st.get("minutes") or (int(m.group(1)) if m else 0)
@@ -2038,6 +2372,7 @@ def cmd_report(a):
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
+    print("\n".join(measures(project, scope)))
     log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
     if os.path.isfile(log):
         with open(log, encoding="utf-8") as f:
@@ -2148,7 +2483,20 @@ def main():
     w.add_argument("tickets", nargs="*")
     w.set_defaults(fn=cmd_result)
     a = p.parse_args()
-    a.fn(a)
+    code = 1
+    try:
+        a.fn(a)
+        code = 0
+    except SystemExit as e:
+        code = 0 if e.code is None else e.code if isinstance(e.code, int) else 1
+        raise
+    finally:
+        project = os.path.abspath(a.project)
+        if not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
+            ticket = getattr(a, "ticket", None)
+            append_record(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"), {
+                "time": stamp(), "subcommand": a.cmd, "exit": code,
+                "ticket": ticket if isinstance(ticket, str) and TICKET_ID.fullmatch(ticket) else None})
 
 
 if __name__ == "__main__":

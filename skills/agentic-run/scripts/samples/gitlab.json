@@ -40,6 +40,11 @@
    "stdout": "{\"message\":\"404 Project Not Found\"}\n404",
    "exit": 0
   },
+  "unavailable": {
+   "command": "not recorded: no 502, 503 or 504 of GitLab has been read yet (MAN-69, Changes). Shaped after the two answers above, the same message and status line; replace it with the first such line of .agentic-run/gitlab-reads.jsonl",
+   "stdout": "{\"message\":\"503 Service Unavailable\"}\n503",
+   "exit": 0
+  },
   "refused_with_fail": {
    "command": "curl -sS --fail --max-time 30 <pipelines url> without a token header",
    "stderr": "curl: (56) The requested URL returned error: 404",
