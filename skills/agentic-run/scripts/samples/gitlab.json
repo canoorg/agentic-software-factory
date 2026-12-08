@@ -64,7 +64,7 @@
    "exit": 7
   }
  },
- "merge_request_source": "Merge requests API | GitLab Docs, https://docs.gitlab.com/api/merge_requests/, read on 2026-12-08 for MAN-47: the example response of 'Retrieve a merge request' (GET projects/:id/merge_requests/:merge_request_iid), trimmed to the keys named here and head_pipeline to its first keys. The page names no field for the commit of a fast-forward merge; merge_commit_sha 'Returns null until merged'. Merge a merge request (PUT .../merge): auto_merge 'If true, the merge request merges when checks pass', sha 'If present, this SHA must match the HEAD of the source branch', failures 405 'The merge request cannot merge', 409 'SHA does not match HEAD of source branch', 422 'Branch cannot be merged'. Cancel auto merge (POST .../cancel_auto_merge, introduced in 19.5, replacing the deprecated cancel_merge_when_pipeline_succeeds): 201 returns the merge request, 409 'Can't cancel the automatic merge'. merge_when_pipeline_succeeds: 'If true, the merge request is set to auto-merge'; detailed_merge_status conflict 'Conflicts exist between the source and target branches', need_rebase 'The merge request must be rebased'. Not a recorded answer: the throwaway project of MAN-50 records one.",
+ "merge_request_source": "Merge requests API | GitLab Docs, https://docs.gitlab.com/api/merge_requests/, read on 2026-12-08 for MAN-47: the example response of 'Retrieve a merge request' (GET projects/:id/merge_requests/:merge_request_iid), trimmed to the keys named here and head_pipeline to its first keys. The page names no field for the commit of a fast-forward merge; merge_commit_sha 'Returns null until merged'. Merge a merge request (PUT .../merge): auto_merge 'If true, the merge request merges when checks pass', sha 'If present, this SHA must match the HEAD of the source branch', failures 405 'The merge request cannot merge', 409 'SHA does not match HEAD of source branch', 422 'Branch cannot be merged'. Cancel auto merge (POST .../cancel_auto_merge, introduced in 19.5, replacing the deprecated cancel_merge_when_pipeline_succeeds): 201 returns the merge request, 409 'Can't cancel the automatic merge'. merge_when_pipeline_succeeds: 'If true, the merge request is set to auto-merge'; detailed_merge_status conflict 'Conflicts exist between the source and target branches', need_rebase 'The merge request must be rebased'. Not a recorded answer: the throwaway project of MAN-50 records one. For MAN-48, read on 2026-12-08 on the same page: head_pipeline carries created_at, updated_at and finished_at ('Timestamp of when the pipeline finished'), kept here from the example response; merged_at is 'Timestamp of when the merge request merged'. Auto-merge, https://docs.gitlab.com/user/project/merge_requests/auto_merge/, read on 2026-12-08: 'If the pipeline fails, the author can either retry any failed jobs, or push new commits to fix the failure: If a retried job succeeds on the second try, the merge request merges. If you add new commits to the merge request, GitLab cancels the request'; 'If you add new commits to the target branch, and your project uses the ... Fast-forward merge method without automatic rebase before merge turned on, GitLab cancels the request to prevent merge conflicts.'",
  "merge_request": {
   "id": 155016530,
   "iid": 133,
@@ -93,7 +93,42 @@
    "ref": "refs/merge-requests/133/merge",
    "status": "failed",
    "source": "merge_request_event",
-   "web_url": "https://gitlab.com/marcel.amirault/test-project/-/pipelines/538317940"
+   "created_at": "2022-05-13T09:46:39.560Z",
+   "updated_at": "2022-05-13T09:47:20.706Z",
+   "web_url": "https://gitlab.com/marcel.amirault/test-project/-/pipelines/538317940",
+   "finished_at": "2022-05-13T09:47:20.697Z"
   }
+ },
+ "branch_source": "Branches API | GitLab Docs, https://docs.gitlab.com/api/branches/, read on 2026-12-08 for MAN-48: the example response of 'GET /projects/:id/repository/branches/:branch', trimmed to the keys named here and commit to its first keys. Not a recorded answer.",
+ "branch": {
+  "name": "main",
+  "merged": false,
+  "protected": true,
+  "default": true,
+  "developers_can_push": false,
+  "developers_can_merge": false,
+  "can_push": true,
+  "web_url": "https://gitlab.example.com/my-group/my-project/-/tree/main",
+  "commit": {
+   "id": "7b5c3cc8be40ee161ae89a06bba6229da1032a0c",
+   "short_id": "7b5c3cc",
+   "created_at": "2012-06-28T03:44:20-07:00",
+   "parent_ids": [
+    "4ad91d3c1144c406e50c7b33bae684bd6837faf8"
+   ],
+   "title": "add projects API"
+  }
+ },
+ "pipeline_retry_source": "Pipelines API | GitLab Docs, https://docs.gitlab.com/api/pipelines/, read on 2026-12-08 for MAN-48: 'Retry jobs in a pipeline', POST /projects/:id/pipelines/:pipeline_id/retry, 'Retries failed or canceled jobs in a pipeline'; 409 for a retry of the same pipeline already in progress, 429 over the rate limit. The example response, trimmed to the keys named here. Not a recorded answer.",
+ "pipeline_retry": {
+  "id": 46,
+  "iid": 11,
+  "project_id": 1,
+  "status": "pending",
+  "ref": "main",
+  "sha": "a91957a858320c0e17f3a0eca7cfacbff50ea29a",
+  "before_sha": "a91957a858320c0e17f3a0eca7cfacbff50ea29a",
+  "tag": false,
+  "yaml_errors": null
  }
 }
