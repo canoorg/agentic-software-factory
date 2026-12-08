@@ -24,7 +24,10 @@ The loop ends on the check, never on what the worker says about itself. Every ru
 under .agentic-run/wt/<ID>/ and holds file locks for its repos and resources, so several runs may go on at
 once (lanes: software and platform, capacity from ~/.claude/agentic-run.defaults.json).
 
-Exit codes of start: 0 merged (done, or waiting-for-pipeline until `gate`), 2 blocked, 3 not passed, 4 precondition missing, 5 aborted, 1 error.
+Exit codes of start: 0 merged (done, or waiting-for-pipeline until `gate`), 2 blocked, 3 not passed (or still
+waiting-for-merge at the deadline), 4 precondition missing, 5 aborted, 1 error.
+A repo with "merge": "request" in the contract is merged by GitLab through a merge request with auto-merge on the reviewed
+commit; `start` on a ticket in waiting-for-merge takes up that wait and starts no session.
 Aborted means a session itself failed (usage limit, API, CLI). That says nothing about the ticket.
 Names from before the move to English (contract and header keys, statuses, run file names) stop the command
 with exit code 4; migrate_english.py converts a project.
@@ -40,9 +43,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -58,10 +63,14 @@ CONTRACT = os.path.join(".claude", "agentic-run.json")
 MAX_ROUNDS = 10
 DONE = "done"
 WAITING = "waiting-for-pipeline"
-STATUSES = ("open", "in-progress", "checked", WAITING, DONE, "blocked", "failed", "waiting-for-owner")
+WAITING_MERGE = "waiting-for-merge"
+STATUSES = ("open", "in-progress", "checked", WAITING_MERGE, WAITING, DONE, "blocked", "failed", "waiting-for-owner")
+HOLDS_REPOS = {WAITING_MERGE: "waits for its merge request", WAITING: "waits at the pipeline gate"}
 SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance", "agentic-reviewer": "review"}
 POLL_SECONDS = 15
 GATE_MINUTES = 180
+MERGE_MINUTES = 60
+FETCH_SECONDS = 120
 GITLAB_RETRY_MINUTES = 10
 QUIET_MINUTES = 15
 MASTER = os.path.join(".agentic-run", "master.json")
@@ -249,7 +258,12 @@ def load_contract(project):
             re.compile(pattern)
     except (TypeError, re.error) as e:
         die("Contract key 'forbidden' must be a list of regular expressions (%s)" % e, 4)
+    if "merge_minutes" in c and (isinstance(c["merge_minutes"], bool) or not isinstance(c["merge_minutes"], (int, float))
+                                 or c["merge_minutes"] < 0):
+        die("Contract key 'merge_minutes' must be a number of minutes", 4)
     for name, cfg in c["repos"].items():
+        if cfg.get("merge", "request") != "request":
+            die("Repo %s: 'merge' is \"request\" or absent (the local squash merge)" % name, 4)
         if "push_url" in cfg and (not isinstance(cfg["push_url"], str) or not cfg["push_url"].strip()
                                   or cfg["push_url"].startswith("-")):
             die("Repo %s: 'push_url' must be a URL or a path" % name, 4)
@@ -667,6 +681,16 @@ def write_result(t, run, status, model, rounds, commits, note="", date=None):
     return os.path.relpath(path, os.path.dirname(os.path.dirname(os.path.abspath(run))))  # run is <project>/.agentic-run/<ID>
 
 
+def close_run(project, c, t, run, status, model, rounds, commits, note, extra, usd=None, minutes=None):
+    """The record of a run that ends: a done ticket gets its Result section, committed with `extra`."""
+    if status == DONE:
+        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, usd=usd, minutes=minutes)
+        write_result(t, run, status, model, rounds, commits, note)
+        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra)
+    else:
+        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra, usd=usd, minutes=minutes)
+
+
 def dirty(repo, project, c):
     """Uncommitted changes in a ticket repo, not counting the bookkeeping files of the project."""
     if repo != project:
@@ -791,7 +815,8 @@ def startable(project, c, ts, state, scope, free):
     ready = [t for t in scope if status_of(state, t["id"]) == "open" and not open_deps(state, t)]
     auto = sorted((t for t in ready if t.get("mode", "auto") == "auto"), key=importance_rank)
     cap = capacity(project, c) if free else None
-    gated = {r: x["id"] for x in ts.values() if status_of(state, x["id"]) == WAITING for r in repo_names(x)}
+    gated = {r: "%s %s" % (x["id"], HOLDS_REPOS[status_of(state, x["id"])]) for x in ts.values()
+             if status_of(state, x["id"]) in HOLDS_REPOS for r in repo_names(x)}
     shown = []
     for t in auto:
         held = [n for n in lock_names(t, c) if all(holders(project, c, n))]
@@ -799,7 +824,7 @@ def startable(project, c, ts, state, scope, free):
         lane = lane_of(t, c)
         note = ""
         if at_gate and one_run_per_repo(c):
-            note = "waiting: %s at the pipeline gate" % ", ".join(at_gate)
+            note = "waiting: " + ", ".join(at_gate)
         elif held:
             note = "waiting: %s locked" % ", ".join(held)
         elif cap and needs_cluster(t, c) and cap[lane] - sum(1 for x in shown if x[1] == lane and not x[2]) <= 0:
@@ -871,7 +896,7 @@ def watchdog(project, c, task):
     wake = "WAKE %s %%s %%s" % task["session"]
     for t in scope:
         s, name = status_of(state, t["id"]), t["id"] if TICKET_ID.fullmatch(t["id"]) else "1 ticket"
-        if s in ("failed", "blocked", "checked", WAITING):
+        if s in ("failed", "blocked", "checked", WAITING_MERGE, WAITING):
             return wake % (name, s)
         if s == "in-progress":
             return wake % (name, "in-progress without a run")
@@ -1580,6 +1605,9 @@ def start_ticket(a, ctx):
     ctx["read"] = True
     t = ts.get(a.ticket) or die("Ticket %s not found" % a.ticket, 4, "ticket-not-found")
     state = read_state(project, c)
+    if status_of(state, t["id"]) == WAITING_MERGE:
+        ctx["begun"] = True
+        take_up_merge(project, c, t)
     problems = lint_ticket(t)
     if problems:
         die("Ticket %s does not pass the lint:\n  %s" % (a.ticket, "\n  ".join(problems)), 4, "lint", [t["id"]])
@@ -1590,8 +1618,10 @@ def start_ticket(a, ctx):
         die("Ticket %s has mode '%s' and belongs to the owner" % (t["id"], t.get("mode")), 4, "owner-mode", [t["id"]])
     for other in ts.values():
         shared = sorted(set(repo_names(other)) & set(repo_names(t)))
-        if status_of(state, other["id"]) == WAITING and shared and one_run_per_repo(c):
-            die("Ticket %s waits at the pipeline gate of %s; run `gate` for it first" % (other["id"], ", ".join(shared)), 4,
+        other_status = status_of(state, other["id"])
+        if other_status in HOLDS_REPOS and shared and one_run_per_repo(c):
+            die("Ticket %s %s of %s; run `%s` for it first" % (
+                other["id"], HOLDS_REPOS[other_status], ", ".join(shared), "gate" if other_status == WAITING else "start"), 4,
                 "pipeline-gate", [other["id"]])
     repos = ticket_repos(t, c, project)
     main = c.get("main_branch", "main")
@@ -1622,6 +1652,9 @@ def start_ticket(a, ctx):
             die("Repo %s is not on %s (worktrees work on the ticket branch, the main checkout stays on %s)"
                 % (name, main, main), 4, "repo-state", [name])
 
+    for name, cfg, _ in repos:
+        if requests_merge(cfg):
+            gitlab_api(name, cfg)
     refuse_forbidden(c, t.get("proof"), c.get("runner_hours"), *[cfg.get("check") for _, cfg, _ in repos],
                      *[resource_command(c, name, "start") for name in lock_names(t, c)])
 
@@ -1646,7 +1679,8 @@ def start_ticket(a, ctx):
     note_runner_hours(c, project, run)
     if restart:
         add_lines(os.path.join(run, "brief.md"), restart)
-    pushes = ["`%s %s`" % (PUSH, wt_of[name]) for name, cfg, _ in repos if cfg.get("push_url")]
+    pushes = ["`%s %s`" % (PUSH, wt_of[name]) for name, cfg, _ in repos if cfg.get("push_url") and not requests_merge(cfg)]
+    merge_pushes = ["`%s %s`" % (PUSH, wt_of[name]) for name, cfg, _ in repos if cfg.get("push_url") and requests_merge(cfg)]
     cwd = wt_of[repos[0][0]]
     cfgs = [cfg for _, cfg, _ in repos]
     wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in repos]
@@ -1655,8 +1689,7 @@ def start_ticket(a, ctx):
                checklists=areas(wt_repos, main),
                check=t.get("check", "").strip() or "none in the header; every criterion still needs evidence",
                proof=t.get("proof", "").strip() or "none", base=main,
-               push="only the worker, only when the ticket or the brief asks for it, only with " + " or ".join(pushes)
-               if pushes else "not possible, no repo of this ticket has push_url in the contract",
+               push=push_line(pushes, merge_pushes, branch),
                pipeline="`python3 %s pipeline %s %s`, with `--trace <job>` for the log of a job; it reads the GitLab token "
                "itself, so no command of yours names it" % (os.path.abspath(__file__), project, t["id"])
                if any(cfg.get("push_url") and cfg.get("pipeline", True) is not False for cfg in cfgs)
@@ -1748,9 +1781,16 @@ def start_ticket(a, ctx):
         outcome, code = "not passed", 3
     status = {0: "checked", 2: "blocked", 3: "failed", 5: "open"}[code]
     commits = [git(path, "rev-parse", "--short", "HEAD") for _, _, path in wt_repos]
-    if code == 0 and not a.no_merge:
-        text = str(res.get("commit") or t.get("title", ""))
-        message = "%s: %s" % (t["id"], re.sub(r"^%s\s*:\s*" % re.escape(t["id"]), "", text))
+    requested, merge_failed = [r for r in repos if requests_merge(r[1])], False
+    if code == 0 and not a.no_merge and requested:
+        use_reads_log(project)
+        try:
+            open_merge_requests(run, requested, wt_of, main, branch, merge_message(t, res))
+            outcome, status = "merge requested", WAITING_MERGE
+        except MergeFailed as e:
+            outcome, code, status, problems, merge_failed = "not passed", 3, "failed", [str(e)], True
+    elif code == 0 and not a.no_merge:
+        message = merge_message(t, res)
         merged = []
         for name, cfg, path in repos:
             sha, problem, gate_note = locked_merge(project, name, t["id"], path, wt_of[name], main, branch, message,
@@ -1768,20 +1808,14 @@ def start_ticket(a, ctx):
             else:
                 gate_notes += ["Pipeline gate %s: no pipeline (contract)" % name for name, _, _ in repos]
     tot = sessions.total
-    note = "; ".join(problems) if aborted else res.get("summary") or "; ".join(problems)
+    note = "; ".join(problems) if aborted or merge_failed else res.get("summary") or "; ".join(problems)
     extra = [os.path.relpath(t["path"], project)] if status == DONE else []
     for f in (note_leftovers(project, c, t, res), note_decisions(project, c, t, res),
               defer_proof(project, c, t) if status == DONE else None):
         if f:
             extra.append(f)
-    if status == DONE:
-        record(project, c, t["id"], status, worker, round_no, " ".join(commits), note, usd=tot.get("usd", 0),
-               minutes=(time.time() - started) // 60)
-        write_result(t, run, status, worker, round_no, commits, note)
-        record(project, c, t["id"], status, worker, round_no, " ".join(commits), note, extra=extra)
-    else:
-        record(project, c, t["id"], status, worker, round_no, " ".join(commits), note, extra=extra,
-               usd=tot.get("usd", 0), minutes=(time.time() - started) // 60)
+    close_run(project, c, t, run, status, worker, round_no, commits, note, extra, usd=tot.get("usd", 0),
+              minutes=(time.time() - started) // 60)
     note_event(run, DONE if status == DONE else status, round_no, "none" if status == DONE else "master")
     for lock in locks:  # resources stay up for the next run; `down` stops them
         lock.release()
@@ -1820,6 +1854,8 @@ def start_ticket(a, ctx):
         print("Limit reached, waiting %d min for the reset" % (wait // 60), flush=True)
         sessions.pause(wait // 60)
         time.sleep(wait)
+    if status == WAITING_MERGE:
+        take_up_merge(project, c, t)
     sys.exit(code)
 
 
@@ -1852,17 +1888,28 @@ def note_read_succeeded():
         append_record(reads_log, {"time": now, "recovered_after_seconds": int(seconds)})
 
 
+def gitlab_call(url, method="GET", data=None):
+    """One call to the GitLab API with the token of this moment, which a rotation may have replaced since the last one.
+    The token goes on standard input into the header, never into an argument; a write sends its JSON body as an
+    argument. Returns the finished curl process and the body and status of the answer."""
+    token = read_token() or die("No GitLab token in the Keychain entry %s" % KEYCHAIN_SERVICE, 4)
+    header, args = "PRIVATE-TOKEN: %s\n" % token, []
+    if method != "GET":
+        header += "Content-Type: application/json\n"
+        args = ["-X", method, "--data-binary", json.dumps(data)]
+    r = subprocess.run(["curl", "-sS", "--max-time", "30", "-H", "@-", "-w", "\n%{http_code}"] + args + [url],
+                       input=header, capture_output=True, text=True)
+    body, _, status = r.stdout.rpartition("\n")
+    return r, body, status
+
+
 def gitlab_read(url):
-    """The body of one GitLab API read, each try with the token of this moment, which a rotation may have replaced since
-    the last one. The token goes on standard input into the header, never into an argument. A read is idempotent: one
-    that gets no answer (timeout, no connection) is tried again every POLL_SECONDS until GITLAB_RETRY_MINUTES have
-    passed; an answer that is not 2xx (401, 403, 404) ends the command at once."""
+    """The body of one GitLab API read. A read is idempotent: one that gets no answer (timeout, no connection) is tried
+    again every POLL_SECONDS until GITLAB_RETRY_MINUTES have passed; an answer that is not 2xx (401, 403, 404) ends the
+    command at once."""
     deadline = time.time() + GITLAB_RETRY_MINUTES * 60
     while True:
-        token = read_token() or die("No GitLab token in the Keychain entry %s" % KEYCHAIN_SERVICE, 4)
-        r = subprocess.run(["curl", "-sS", "--max-time", "30", "-H", "@-", "-w", "\n%{http_code}", url],
-                           input="PRIVATE-TOKEN: %s\n" % token, capture_output=True, text=True)
-        body, _, status = r.stdout.rpartition("\n")
+        r, body, status = gitlab_call(url)
         if r.returncode == 0 and status.startswith("2"):
             note_read_succeeded()
             return body
@@ -1882,6 +1929,23 @@ def gitlab_get(url):
         return json.loads(gitlab_read(url))
     except ValueError:
         die("GitLab answered no JSON for %s" % url, 1)
+
+
+class MergeFailed(Exception):
+    """GitLab does not merge the ticket, or merged what was not reviewed; the text is the note of the failed ticket."""
+
+
+def gitlab_write(method, url, data):
+    """One write to the GitLab API and its JSON answer. A write is not repeated: one that fails raises MergeFailed with
+    GitLab's answer, and the ticket ends with it."""
+    r, body, status = gitlab_call(url, method, data)
+    if r.returncode == 0 and status.startswith("2"):
+        try:
+            return json.loads(body)
+        except ValueError:
+            pass
+    raise MergeFailed("GitLab refused %s %s: %s" % (method, url, (r.stderr.strip() or "HTTP %s %s" % (
+        status, " ".join(body.split())))[:200]))
 
 
 def gitlab_hosts():
@@ -1954,6 +2018,277 @@ def pipeline_record(repo, p):
     return {"repo": repo, "id": p.get("id"), "status": p.get("status"), "seconds": seconds}
 
 
+def push_line(pushes, merge_pushes, branch):
+    """The line `Push:` of the task. A repo merged through a merge request needs its final state on the remote: GitLab
+    opens the merge request from the remote ticket branch and the script sets auto-merge only on the reviewed commit."""
+    parts = (["the worker, in every round after its last commit and before it stops, always with " + " and ".join(
+        merge_pushes) + ": the script opens the merge request from %s on the remote and refuses it when its head is not "
+        "the final commit" % branch] if merge_pushes else []) + (
+        ["only the worker, only when the ticket or the brief asks for it, only with " + " or ".join(pushes)]
+        if pushes else [])
+    return "; ".join(parts) or "not possible, no repo of this ticket has push_url in the contract"
+
+
+def requests_merge(cfg):
+    return cfg.get("merge") == "request"
+
+
+def merge_message(t, res):
+    text = str(res.get("commit") or t.get("title", ""))
+    return "%s: %s" % (t["id"], re.sub(r"^%s\s*:\s*" % re.escape(t["id"]), "", text))
+
+
+def recorded_merges(run):
+    """The merge requests of a run as status.json holds them under `merges`, per repo: reviewed commit, iid, address,
+    merged commit."""
+    return (load_json(os.path.join(run, "status.json")) or {}).get("merges") or {}
+
+
+def note_merge(run, name, **fields):
+    merges = recorded_merges(run)
+    amend_status(run, merges=dict(merges, **{name: dict(merges.get(name, {}), **fields)}))
+
+
+def merge_request_url(name, cfg, iid):
+    return "%s/merge_requests/%s" % (gitlab_api(name, cfg), iid)
+
+
+def open_merge_requests(run, requested, wt_of, main, branch, title):
+    """After clean verdicts: per repo with a commit of its own, its head is recorded as the reviewed commit and one merge
+    request is opened from the ticket branch, fast-forward only (no squash) and the branch removed after the merge. Only
+    when the head of every remote ticket branch is the reviewed commit is auto-merge set, bound to that commit by `sha`.
+    A repo without a commit of its own gets none and counts as merged."""
+    amend_status(run, merges={})
+    opened = []
+    for name, cfg, _ in requested:
+        if git(wt_of[name], "rev-list", "--count", main + "..HEAD") == "0":
+            print("Merge request %s: no commit of its own, nothing to merge" % name)
+            continue
+        reviewed = git(wt_of[name], "rev-parse", "HEAD")
+        note_merge(run, name, reviewed=reviewed)
+        mr = gitlab_write("POST", gitlab_api(name, cfg) + "/merge_requests", {
+            "source_branch": branch, "target_branch": main, "title": title, "squash": False, "remove_source_branch": True})
+        note_merge(run, name, iid=mr.get("iid"), url=mr.get("web_url"))
+        if mr.get("sha") != reviewed:
+            raise MergeFailed("%s: the remote ticket branch holds %s, the checkers judged %s; no auto-merge on %s" % (
+                name, str(mr.get("sha"))[:12], reviewed[:12], mr.get("web_url")))
+        opened.append((name, cfg, mr, reviewed))
+    armed = []
+    for name, cfg, mr, reviewed in opened:
+        try:
+            answer = gitlab_write("PUT", merge_request_url(name, cfg, mr["iid"]) + "/merge", {"sha": reviewed, "auto_merge": True})
+        except MergeFailed as e:
+            raise MergeFailed("; ".join([str(e)] + cancel_auto_merges(armed)))
+        note_merge(run, name, auto_merge=bool(answer.get("merge_when_pipeline_succeeds")))
+        armed.append((name, cfg, mr))
+        print("Merge request %s: %s auto-merge on %s" % (name, mr.get("web_url"), reviewed[:12]))
+
+
+def cancel_auto_merges(armed):
+    """Takes auto-merge back from the merge requests that have it when the ticket fails before all have it, so GitLab
+    merges none of a failed ticket; one line per merge request saying whether that worked."""
+    lines = []
+    for name, cfg, mr in armed:
+        try:
+            gitlab_write("POST", merge_request_url(name, cfg, mr["iid"]) + "/cancel_auto_merge", {})
+            lines.append("%s: auto-merge of %s cancelled" % (name, mr.get("web_url")))
+        except MergeFailed as e:
+            lines.append("%s: auto-merge of %s may still merge, its cancel failed: %s" % (name, mr.get("web_url"), e))
+    return lines
+
+
+def refused_merge(mr, record, main):
+    """Why GitLab will not merge a merge request that is not merged yet, or '' while it may still merge. Auto-merge counts
+    as taken back only where the answer to its PUT had set it: a merge request that could merge at once is merged in the
+    background without it, and a locked one is being merged."""
+    pipeline = mr.get("head_pipeline") or {}
+    if mr.get("state") == "locked":
+        return ""
+    if mr.get("state") == "closed":
+        reason = "closed"
+    elif pipeline.get("status") in ("failed", "canceled"):
+        reason = "not merged: branch pipeline %s %s %s" % (
+            pipeline.get("id"), pipeline.get("status"), pipeline.get("web_url", ""))
+    elif mr.get("detailed_merge_status") == "need_rebase":
+        reason = "not merged: the branch is behind %s and the script does not rebase it" % main
+    elif mr.get("detailed_merge_status") == "conflict":
+        reason = "not merged: the branch conflicts with %s" % main
+    elif record.get("auto_merge") and not mr.get("merge_when_pipeline_succeeds"):
+        reason = "not merged: GitLab took auto-merge back (detailed_merge_status %s)" % mr.get("detailed_merge_status")
+    elif mr.get("merge_error"):
+        reason = "not merged"
+    else:
+        return ""
+    return reason + ("; " + mr["merge_error"] if mr.get("merge_error") else "")
+
+
+def await_merges(c, run, requested, main):
+    """Asks every open merge request every POLL_SECONDS until GitLab merged all, at most merge_minutes of the contract.
+    True when all merged, False at the deadline; MergeFailed for one GitLab does not merge."""
+    merges = recorded_merges(run)
+    pending = {name: merge_request_url(name, cfg, merges[name]["iid"]) for name, cfg, _ in requested if name in merges}
+    deadline = time.time() + float(c.get("merge_minutes", MERGE_MINUTES)) * 60
+    while True:
+        for name, url in list(pending.items()):
+            mr = gitlab_get(url)
+            refusal = "" if mr.get("state") == "merged" else refused_merge(mr, merges[name], main)
+            if refusal:
+                del pending[name]
+                raise MergeFailed("; ".join(["%s: %s %s" % (name, mr.get("web_url"), refusal)] + settle_others(
+                    run, [r for r in requested if r[0] != name and r[0] in merges], pending, main)))
+            if mr.get("state") == "merged":
+                del pending[name]
+        if not pending:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(POLL_SECONDS)
+
+
+def settle_others(run, others, pending, main):
+    """When GitLab refuses one merge request of a ticket: auto-merge is cancelled on those still pending, then every other
+    one GitLab merged meanwhile is recorded, compared and named with its merged commit."""
+    merges = recorded_merges(run)
+    lines = cancel_auto_merges([(name, cfg, {"iid": merges[name]["iid"], "web_url": merges[name].get("url")})
+                                for name, cfg, _ in others if name in pending])
+    lines += compare_merged(run, others, main)
+    merges = recorded_merges(run)
+    return lines + ["%s: %s merged %s before the ticket failed" % (name, merges[name].get("url"), merges[name]["merged"][:12])
+                    for name, _, _ in others if merges[name].get("merged")]
+
+
+def merged_commit(mr):
+    """The commit GitLab put on the target branch: the merge or squash commit where it made one, else the head of the
+    source branch, which a fast-forward merge puts there."""
+    return mr.get("merge_commit_sha") or mr.get("squash_commit_sha") or mr.get("sha")
+
+
+def compare_merged(run, requested, main):
+    """Reads every merge request again and records the commit GitLab merged for each one merged; returns one line per repo
+    where it is not the reviewed commit or not read on the main branch of the remote."""
+    merges = recorded_merges(run)
+    differ = []
+    for name, cfg, path in [r for r in requested if r[0] in merges]:
+        mr = gitlab_get(merge_request_url(name, cfg, merges[name]["iid"]))
+        if mr.get("state") != "merged":
+            continue
+        merged, reviewed = str(merged_commit(mr)), merges[name]["reviewed"]
+        note_merge(run, name, merged=merged)
+        print("Merge request %s: %s merged %s" % (name, mr.get("web_url"), merged[:12]))
+        if merged != reviewed:
+            differ.append("%s: GitLab merged %s, the checkers judged %s (%s)" % (
+                name, merged[:12], reviewed[:12], mr.get("web_url")))
+        else:
+            differ += filter(None, [remote_main_problem(name, path, main, merged, mr.get("web_url"))])
+    return differ
+
+
+def fetch_main(path, main):
+    """Fetches origin/<main> into the checkout: '' or why not. A fetch is idempotent: one that fails is tried again every
+    POLL_SECONDS until GITLAB_RETRY_MINUTES have passed, and the last reason is returned."""
+    deadline = time.time() + GITLAB_RETRY_MINUTES * 60
+    while True:
+        failed = fetch_main_once(path, main)
+        if not failed or time.time() >= deadline:
+            return failed
+        print("Fetch of origin/%s failed, again in %d s: %s" % (main, POLL_SECONDS, failed), file=sys.stderr, flush=True)
+        time.sleep(POLL_SECONDS)
+
+
+def fetch_main_once(path, main):
+    """One fetch of origin/<main>: '' or why not, git's error or no answer within FETCH_SECONDS. git sets no timeout of
+    its own; its process group is killed at the deadline, ssh included, and its error goes to a file, so no pipe a child
+    still holds keeps the wait open."""
+    with tempfile.TemporaryFile() as error:
+        fetch = subprocess.Popen(["git", "-C", path, "fetch", "-q", "origin", main], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=error, start_new_session=True)
+        try:
+            code = fetch.wait(timeout=FETCH_SECONDS)
+        except subprocess.TimeoutExpired:
+            os.killpg(fetch.pid, signal.SIGKILL)
+            fetch.wait()
+            return "no answer within %d s" % FETCH_SECONDS
+        error.seek(0)
+        return " ".join(error.read().decode(errors="replace").split())[:300] or "exit %d" % code if code else ""
+
+
+def remote_main_problem(name, path, main, sha, url):
+    """'' when origin/<main>, fetched just now, holds the commit; else whether it was read and found missing or not read."""
+    failed = fetch_main(path, main)
+    if failed:
+        return "%s: fetch of origin/%s failed: %s; whether it holds %s is unread (%s)" % (name, main, failed, sha[:12], url)
+    if subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", sha, "origin/" + main], capture_output=True).returncode:
+        return "%s: GitLab reports %s merged, origin/%s does not hold it (%s)" % (name, sha[:12], main, url)
+    return ""
+
+
+def follow_default_branch(name, path, main):
+    """Fetches the default branch GitLab merged into and fast-forwards the main checkout to it: the script pushes no
+    default branch of a merge-request repo. '' or what stops it."""
+    failed = fetch_main(path, main)
+    if failed:
+        return "Repo %s: fetch of origin/%s for the main checkout failed: %s; bring it there by hand" % (name, main, failed)
+    if git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False) != main or subprocess.run(
+            ["git", "-C", path, "merge", "--ff-only", "-q", "origin/" + main], capture_output=True).returncode:
+        return "Repo %s: `%s` of the main checkout cannot be fast-forwarded to origin/%s; bring it there by hand" % (
+            name, main, main)
+    return ""
+
+
+def take_up_merge(project, c, t):
+    """The wait of a ticket in waiting-for-merge, from `start` right after the merge requests are open or from a later
+    `start`: the merge, the comparison with the reviewed commit, the local merges of the other repos, the main checkouts
+    fast-forwarded. Exits 0 merged, 3 failed or still waiting at the deadline, 4 when a main checkout cannot follow."""
+    lock = Lock(project, "merge-wait-" + t["id"])
+    if not lock.acquire(owner=t["id"]):
+        die("Ticket %s: another `start` waits for its merge already" % t["id"], 4, "lock", [t["id"]])
+    use_reads_log(project)
+    run, main, branch = os.path.join(project, ".agentic-run", t["id"]), c.get("main_branch", "main"), ticket_branch(t["id"])
+    st = load_json(os.path.join(run, "status.json")) or {}
+    repos, rounds = ticket_repos(t, c, project), st.get("rounds", "–")
+    requested = [r for r in repos if requests_merge(r[1])]
+    wt_of = {name: os.path.join(project, ".agentic-run", "wt", t["id"], name) for name, _, _ in repos}
+    commits, problems = st.get("commit", "").split(), []
+    note_event(run, WAITING_MERGE, rounds, "merge")
+    try:
+        if not await_merges(c, run, requested, main):
+            note_event(run, WAITING_MERGE, rounds, "master")
+            print("TICKET %s: STILL WAITING (%s) after %s min" % (
+                t["id"], WAITING_MERGE, c.get("merge_minutes", MERGE_MINUTES)))
+            sys.exit(3)
+        problems = compare_merged(run, requested, main)
+    except MergeFailed as e:
+        problems = [str(e)]
+    merges = recorded_merges(run)
+    behind = [p for p in (follow_default_branch(name, path, main) for name, _, path in requested
+                          if merges.get(name, {}).get("merged")) if p]
+    for i, (name, cfg, path) in enumerate(repos):
+        if problems:
+            break
+        if requests_merge(cfg):
+            commits[i] = merges[name]["merged"][:7] if name in merges else commits[i]
+            drop_worktree(path, wt_of[name], branch)
+            continue
+        sha, problem, gate_note = locked_merge(project, name, t["id"], path, wt_of[name], main, branch,
+                                                merge_message(t, load_json(os.path.join(run, "result.json")) or {}),
+                                                cfg.get("check"), note=lambda state, waits: note_event(run, state, rounds, waits))
+        problems += [name + ": " + problem] if problem else []
+        commits[i] = sha or commits[i]
+        if gate_note:
+            print("Merge gate %s: %s" % (name, gate_note))
+    status = "failed" if problems else WAITING if any(cfg.get("pipeline", True) is not False for _, cfg, _ in repos) else DONE
+    extra = [os.path.relpath(t["path"], project)] + list(filter(None, [defer_proof(project, c, t)])) if status == DONE else []
+    close_run(project, c, t, run, status, st.get("model", "–"), rounds, commits, "; ".join(problems) or st.get("note", ""),
+              extra)
+    note_event(run, status, rounds, "none" if status == DONE else "master")
+    print("TICKET %s: %s (%s)" % (t["id"], "NOT PASSED" if problems else "MERGED", status))
+    for line in problems:
+        print("Open: " + line)
+    for line in behind:
+        print("ERROR: " + line, file=sys.stderr)
+    sys.exit(3 if problems else 4 if behind else 0)
+
+
 def cmd_gate(a):
     """After the master pushed: the ticket is done when the pipeline of the pushed commit is green in every repo."""
     project = os.path.abspath(a.project)
@@ -1976,7 +2311,8 @@ def cmd_gate(a):
             continue
         ordered = cfg.get("required_jobs", [])
         jobs = ordered + (as_list(t.get("jobs", "")) if name == repos[0][0] else [])
-        pending[name] = (gitlab_api(name, cfg), pushed_commit(name, path, short, main), jobs, ordered)
+        merged = (st.get("merges") or {}).get(name, {}).get("merged") if requests_merge(cfg) else None
+        pending[name] = (gitlab_api(name, cfg), merged or pushed_commit(name, path, short, main), jobs, ordered)
     verdicts, deadline = {name: ("wait", "", None) for name in pending}, time.time() + GATE_MINUTES * 60
     note_event(run, "gating", rounds, "pipeline")
     while True:
@@ -2329,6 +2665,18 @@ def measures(project, scope):
     return ["Measures"] + ["%2d %s: %s" % (n, label, value) for n, (label, value) in enumerate(rows, 1)]
 
 
+def merged_lines(project, scope, state):
+    """Per merge request GitLab merged: the reviewed and the merged commit; then the tickets where the two differ."""
+    pairs = [(t["id"], name, m["reviewed"], m["merged"]) for t in scope
+             for name, m in recorded_merges(os.path.join(project, ".agentic-run", t["id"])).items() if m.get("merged")]
+    for tid, name, reviewed, merged in pairs:
+        print("  merge request %s %s (%s): reviewed %s, merged %s" % (
+            tid, name, status_of(state, tid), reviewed[:12], merged[:12]))
+    if pairs:
+        print("Merged is not reviewed: %d of %d tickets" % (
+            len({p[0] for p in pairs if p[2] != p[3]}), len({p[0] for p in pairs})))
+
+
 def cmd_report(a):
     """Per ticket and in total. Its data comes from the files of the run folders and the tickets; the records of the measures are
     in the format file, section "Records for the measures of the premortem"."""
@@ -2368,6 +2716,7 @@ def cmd_report(a):
         line = "Effort %s: %d tickets with cost, median $%.2f, " % (effort, len(costs), statistics.median(costs))
         print(line + ("no budget" if budget is None or "overrun_factor" not in c else "budget $%.2f, %d over %s times the budget"
                       % (budget, sum(over_budget(c, effort, x) for x in costs), c["overrun_factor"])))
+    merged_lines(project, scope, state)
     fixes = [t for t in scope if is_fix(t)]
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:

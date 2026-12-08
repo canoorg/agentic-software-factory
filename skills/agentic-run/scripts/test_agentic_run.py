@@ -9,6 +9,7 @@ import contextlib
 import datetime
 import errno
 import glob
+import http.server
 import importlib.util
 import io
 import json
@@ -499,7 +500,7 @@ class Watchdog(Case):
 
     def test_statuses_for_the_master(self):
         self.standing()
-        for status in ("failed", "blocked", "checked", "waiting-for-pipeline"):
+        for status in ("failed", "blocked", "checked", "waiting-for-merge", "waiting-for-pipeline"):
             self.status("A-2", status=status)
             self.assertEqual(self.watch(), "WAKE local_abc A-2 %s" % status)
 
@@ -1523,11 +1524,14 @@ class Migrate(Case):
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 """Stands in for the claude CLI: plays worker, acceptance checker and reviewer of one ticket."""
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys
 a = sys.argv
 agent, run, mode = a[a.index("--agent") + 1], os.environ["FAKE_RUN"], os.environ["FAKE_MODE"]
 def git(*x):
     return subprocess.run(["git"] + list(x), check=True, capture_output=True, text=True).stdout.strip()
+def judged_commits():
+    repos = re.findall(r"^- ([^:\s]+): (\S+), base commit", a[a.index("-p") + 1], re.M)
+    return {name: git("-C", path, "rev-parse", "HEAD") for name, path in repos} if len(repos) > 1 else git("rev-parse", "HEAD")
 def dump(name, data):
     with open(os.path.join(run, name), "w") as f:
         json.dump(data, f)
@@ -1567,6 +1571,10 @@ elif agent == "agentic-worker":
         open("second.txt", "w").write("y\n")
         git("add", "second.txt")
         git("commit", "-q", "-m", "A-1: second")
+    if os.environ.get("FAKE_PUSH_TICKET_BRANCH"):
+        git("push", "-q", "origin", "HEAD:refs/heads/" + git("rev-parse", "--abbrev-ref", "HEAD"))
+    if os.environ.get("FAKE_COMMIT_ON_MAIN_CHECKOUT"):
+        git("-C", os.environ["FAKE_COMMIT_ON_MAIN_CHECKOUT"], "commit", "-q", "--allow-empty", "-m", "local only")
     dump("result.json", {"status": "ready", "summary": "built it", "commit": "A-1: add built",
                            "leftovers": ["a gap"], "decisions": ["a choice", "gap: a known limit"]})
 elif agent == "agentic-acceptance" and a[a.index("-p") + 1].startswith("Preflight"):
@@ -1574,16 +1582,19 @@ elif agent == "agentic-acceptance" and a[a.index("-p") + 1].startswith("Prefligh
 elif agent == "agentic-acceptance":
     first_check, later_checks = os.environ.get("FAKE_CRITERIA", "1,1").split(",")
     n = int(first_check if not os.path.exists(os.path.join(run, "acceptance-r1.json")) else later_checks)
-    dump("acceptance.json", {"sha": git("rev-parse", "HEAD"),
+    dump("acceptance.json", {"sha": judged_commits(),
                             "criteria": [{"text": "one", "passed": True, "evidence": "ran it"}] * n})
 else:
     first = not os.path.exists(os.path.join(run, "review-r1.json"))
     lacks = os.environ.get("FAKE_FIRST_CLEAN_REVIEW_LACKS")
     clean = not first or lacks or os.environ.get("FAKE_FIRST_REVIEW_CLEAN")
-    review = {"sha": git("rev-parse", "HEAD"), "findings": [] if clean else [
+    review = {"sha": judged_commits(), "findings": [] if clean else [
         {"severity": "major", "file": "built.txt", "line": 1, "problem": "wrong"}],
         "read": ["built.txt"], "assumption": "built.txt is the change; read it", "unproven": []}
     dump("review.json", {k: v for k, v in review.items() if not (first and k == lacks)})
+    if clean and os.environ.get("FAKE_PUSH_AFTER_VERDICT"):
+        late = git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "after the verdict")
+        git("push", "-q", "origin", late + ":refs/heads/" + git("rev-parse", "--abbrev-ref", "HEAD"))
 if mode == "push":  # every session tries the push wrapper; only the worker may
     r = subprocess.run([sys.executable, os.environ["FAKE_PUSH"], os.getcwd()], capture_output=True, text=True)
     with open(os.path.join(run, "push.txt"), "a") as f:
@@ -2555,6 +2566,29 @@ class PipelineGate(Case):
         out, err, code = self.gate(*green, app_jobs=[job("apply", "success"), job("plan-after-apply", "success", **later)])
         self.assertEqual(code, 0, out + err)
 
+    def test_the_gate_of_a_merge_request_repo_judges_the_merged_commit_and_its_required_jobs(self):
+        app = dict(self.repos["app"], merge="request", required_jobs=["apply", "plan-after-apply"])
+        self.contract(repos=dict(self.repos, app=app))
+        merged = git(self.p, "rev-parse", "HEAD")
+        git(self.p, "commit", "-q", "--allow-empty", "-m", "promotion after the merge")
+        git(self.p, "update-ref", "refs/remotes/origin/main", "HEAD")
+        merges = {"app": {"reviewed": merged, "merged": merged}}
+        self.status("A-1", status="waiting-for-pipeline", date=TODAY, model="opus", rounds="2",
+                    commit=" ".join(self.commits), note="built it", merges=merges)
+        green = [pipeline("success", 11)], [pipeline("success", 12)]
+        later = dict(started="2026-11-15T10:02:00Z", finished="2026-11-15T10:03:00Z")
+        out, err, code = self.gate(*green, app_jobs=[job("apply", "success"), job("plan-after-apply", "failed", **later)])
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("Pipeline gate app: job plan-after-apply failed", out)
+        self.assertEqual(self.state(), "failed")
+        self.assertIn("projects/grp%%2Fapp/pipelines?sha=%s&" % merged, self.pipeline_calls("grp%2Fapp")[0])
+        self.status("A-1", status="waiting-for-pipeline", date=TODAY, model="opus", rounds="2",
+                    commit=" ".join(self.commits), note="built it", merges=merges)
+        out, err, code = self.gate(*green, app_jobs=[job("apply", "success"), job("plan-after-apply", "success", **later)])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.state(), "done")
+        self.assertIn("\n## Result\n\n- %s · done · opus · 2 round(s)" % TODAY, read(self.path))
+
     def test_the_token_is_in_no_argument_file_or_output(self):
         out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
         self.assertEqual(code, 0, out + err)
@@ -2753,6 +2787,585 @@ class PipelineGate(Case):
         self.assertEqual([l.get("kind") for l in self.reads()], ["no connection", None])
 
 
+REAL_CURL = shutil.which("curl")
+KEYCHAIN = r"""#!/usr/bin/env python3
+import sys
+if sys.argv[1:] != ["find-generic-password", "-s", "GITLAB_TOKEN", "-w"]:
+    sys.exit(44)
+print("%s")
+""" % TOKEN
+CURL_TO_FAKE_GITLAB = r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_CALLS"], "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ)}) + "\n")
+os.execv(os.environ["REAL_CURL"], ["curl"] + [a.replace("https://gitlab.example", os.environ["FAKE_GITLAB_URL"]) for a in sys.argv[1:]])
+"""
+MERGE_REQUESTS = "/api/v4/projects/grp%2Fapp/merge_requests"
+
+
+class FakeGitLab:
+    """GitLab's merge request API for the project grp/app as a local HTTP server, reached by the real curl: answers in the
+    shape of the documented example in samples/gitlab.json (merge_request) and keeps every call with method, path, body,
+    headers and the status.json of the run at that moment. The git side of GitLab is a bare repo. `plan` says what GitLab
+    does at each read of the merge request, the last step stays: running (its pipeline runs), merge (fast-forward of the
+    default branch), later-push (a commit pushed after auto-merge was set is merged), promote (merge, then a promotion
+    commit on the default branch), pipeline-failed, closed, behind (needs a rebase), auto-merge-dropped (a push to the
+    branch made GitLab take auto-merge back, its new pipeline passed), merge-error (GitLab could not merge and says why),
+    merged-elsewhere (the merge request says merged, the default branch does not hold its commit), at-once (as first step:
+    the pipeline passed already, so the auto-merge PUT merges at once in the background and sets no auto-merge; the merge
+    request stays opened until the next step), locked (GitLab is merging it and has cleared auto-merge)."""
+
+    def __init__(self, bare, status_file, plan):
+        self.bare, self.status_file, self.plan, self.calls, self.mr = bare, status_file, list(plan), [], None
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def call(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(size).decode() if size else ""
+                fake.calls.append({"method": self.command, "path": self.path, "body": json.loads(raw) if raw else None,
+                                   "headers": dict(self.headers), "status": ar.load_json(fake.status_file) or {}})
+                code, data = fake.answer(self.command, self.path, json.loads(raw) if raw else {})
+                out = json.dumps(data).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            do_GET = do_POST = do_PUT = call
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def head(self, branch):
+        r = subprocess.run(["git", "-C", self.bare, "rev-parse", "--verify", "-q", "refs/heads/" + branch],
+                           capture_output=True, text=True)
+        return r.stdout.strip()
+
+    def on_top(self, sha, message):
+        return git(self.bare, "commit-tree", sha + "^{tree}", "-p", sha, "-m", message)
+
+    def merge(self, sha):
+        git(self.bare, "update-ref", "refs/heads/main", sha, self.head("main"))
+        git(self.bare, "update-ref", "-d", "refs/heads/" + self.mr["source_branch"])
+        self.mr.update(state="merged", sha=sha, detailed_merge_status="not_open",
+                       merge_user={"username": "auto"}, merged_at="2026-12-08T10:00:00.000Z")
+
+    def step(self):
+        what = self.plan.pop(0) if len(self.plan) > 1 else (self.plan[0] if self.plan else "running")
+        if self.mr["state"] not in ("opened", "locked"):
+            return
+        if what == "locked":
+            self.mr.update(state="locked", merge_when_pipeline_succeeds=False)
+        elif what == "pipeline-failed":
+            self.mr.update(merge_when_pipeline_succeeds=False,
+                           head_pipeline=dict(self.mr["head_pipeline"], status="failed"))
+        elif what == "closed":
+            self.mr.update(state="closed", merge_when_pipeline_succeeds=False)
+        elif what == "behind":
+            self.mr.update(detailed_merge_status="need_rebase")
+        elif what == "auto-merge-dropped":
+            late = self.on_top(self.head(self.mr["source_branch"]), "pushed after auto-merge")
+            git(self.bare, "update-ref", "refs/heads/" + self.mr["source_branch"], late)
+            self.mr.update(sha=late, merge_when_pipeline_succeeds=False, detailed_merge_status="mergeable",
+                           head_pipeline=dict(self.mr["head_pipeline"], sha=late, status="success"))
+        elif what == "merge-error":
+            self.mr.update(merge_error="Merge request is not mergeable")
+        elif what == "merged-elsewhere":
+            self.mr.update(state="merged", detailed_merge_status="not_open", merged_at="2026-12-08T10:00:00.000Z")
+        elif what == "later-push":
+            late = self.on_top(self.head(self.mr["source_branch"]), "pushed after auto-merge")
+            git(self.bare, "update-ref", "refs/heads/" + self.mr["source_branch"], late)
+            self.merge(late)
+        elif what in ("merge", "promote"):
+            self.merge(self.head(self.mr["source_branch"]))
+            if what == "promote":
+                git(self.bare, "update-ref", "refs/heads/main", self.on_top(self.head("main"), "promotion"))
+
+    def answer(self, method, path, body):
+        if method == "POST" and path == MERGE_REQUESTS:
+            self.mr = {"id": 155016530, "iid": 1, "project_id": 15513260, "title": body["title"], "state": "opened",
+                       "source_branch": body["source_branch"], "target_branch": body["target_branch"], "merge_user": None,
+                       "merged_at": None, "merge_when_pipeline_succeeds": False, "detailed_merge_status": "checking",
+                       "merge_error": None, "sha": self.head(body["source_branch"]), "merge_commit_sha": None,
+                       "squash_commit_sha": None, "squash": body.get("squash", False),
+                       "should_remove_source_branch": None, "force_remove_source_branch": body.get("remove_source_branch"),
+                       "web_url": "https://gitlab.example/grp/app/-/merge_requests/1",
+                       "head_pipeline": {"id": 9, "iid": 3, "project_id": 15513260, "sha": self.head(body["source_branch"]),
+                                         "ref": "refs/merge-requests/1/head", "status": "running",
+                                         "source": "merge_request_event",
+                                         "web_url": "https://gitlab.example/grp/app/-/pipelines/9"}}
+            return 201, self.mr
+        if method == "PUT" and path == MERGE_REQUESTS + "/1/merge" and self.mr:
+            if body.get("sha") != self.head(self.mr["source_branch"]):
+                return 409, {"message": "SHA does not match HEAD of source branch"}
+            if self.plan[:1] == ["at-once"]:
+                self.mr.update(detailed_merge_status="mergeable", head_pipeline=dict(self.mr["head_pipeline"], status="success"))
+            else:
+                self.mr["merge_when_pipeline_succeeds"] = bool(body.get("auto_merge"))
+            return 200, self.mr
+        if method == "GET" and path == MERGE_REQUESTS + "/1" and self.mr:
+            self.step()
+            return 200, self.mr
+        return 404, {"message": "404 Not found"}
+
+    def requests(self):
+        return [(c["method"], c["path"]) for c in self.calls]
+
+
+class MergeRequest(Case):
+    """`start` of a ticket whose repo carries "merge": "request": the fake claude plays the sessions and pushes the
+    ticket branch, a bare repo is GitLab's git and FakeGitLab its API."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = {"path": "app", "checklist": "core", "push_url": "https://gitlab.example/grp/app.git", "merge": "request"}
+        self.contract(repos={"app": self.repo})
+        claude = {"provider": "claude", "cost": 1, "for": "x"}
+        write(self.defaults, json.dumps({"gitlab_hosts": ["gitlab.example"], "providers": {"claude": {"cli": "claude"}},
+                                         "models": {"sonnet": claude, "haiku": claude}}))
+        self.path = self.ticket("A-1")
+        self.ticket("A-2")
+        write(os.path.join(self.p, ".gitignore"), ".agentic-run/\napp/\nlib/\n")
+        init_repo(self.p)
+        commit_all(self.p)
+        self.bare = os.path.join(self.root, "gitlab", "app.git")
+        self.app = os.path.join(self.p, "app")
+        self.origin(self.app, self.bare)
+        self.pushed = write(os.path.join(self.root, "gitlab", "pushed.log"), "")
+        hook = write(os.path.join(self.bare, "hooks", "pre-receive"),
+                     "#!/bin/sh\nwhile read old new ref; do echo \"$ref\" >> %s; done\n" % self.pushed)
+        os.chmod(hook, 0o755)
+        self.run_dir = os.path.join(self.p, ".agentic-run", "A-1")
+        bin_dir = os.path.join(self.root, "bin")
+        for name, body in (("claude", FAKE_CLAUDE), ("security", KEYCHAIN), ("curl", CURL_TO_FAKE_GITLAB)):
+            fake = write(os.path.join(bin_dir, name), body.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        self.curl_calls = os.path.join(self.root, "curl-calls.jsonl")
+        self.env = {"PATH": bin_dir + os.pathsep + os.environ["PATH"], "FAKE_RUN": self.run_dir, "FAKE_PUSH": WRAPPER,
+                    "AGENTIC_RUN_ROLE": "worker", "AGENTIC_RUN_ID": "X-9", "FAKE_CALLS": self.curl_calls,
+                    "REAL_CURL": REAL_CURL, "FAKE_PUSH_TICKET_BRANCH": "1", "FAKE_FIRST_REVIEW_CLEAN": "1"}
+
+    def origin(self, repo, bare):
+        init_repo(repo)
+        write(os.path.join(repo, "x.txt"), "x\n")
+        commit_all(repo)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True)
+        for k, v in (("user.email", "gitlab@example.invalid"), ("user.name", "gitlab")):
+            git(bare, "config", k, v)
+        git(repo, "remote", "add", "origin", bare)
+        git(repo, "push", "-q", "origin", "main")
+        git(repo, "fetch", "-q", "origin")
+
+    def start(self, plan=("merge",), minutes=None, rounds=None, again=False, ticket="A-1", **env):
+        """One `start` against a fresh FakeGitLab, or with `again` against the one of the start before; sleeping moves a
+        stand-in clock that starts at the real time."""
+        if again:
+            self.gitlab.plan = list(plan)
+        else:
+            self.gitlab = FakeGitLab(self.bare, os.path.join(self.run_dir, "status.json"), plan)
+            self.addCleanup(self.gitlab.close)
+        if minutes is not None:
+            self.contract(repos={"app": self.repo}, merge_minutes=minutes)
+        clock = [time.time()]
+        sleep = mock.Mock(side_effect=lambda s: clock.__setitem__(0, clock[0] + s))
+        a = argparse.Namespace(project=self.p, ticket=ticket, model=None, no_merge=False, force=False)
+        patches = [mock.patch.dict(os.environ, dict(self.env, FAKE_MODE="ok", FAKE_GITLAB_URL=self.gitlab.url, **env)),
+                   mock.patch.object(ar, "capacity", return_value=dict(CAP)),
+                   for_script_only("time", sleep=sleep, time=lambda: clock[0])]
+        if rounds:
+            patches.append(mock.patch.object(ar, "MAX_ROUNDS", rounds))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            out, err, code = run(ar.cmd_start, a)
+        self.sleeps = [c.args[0] for c in sleep.call_args_list]
+        return out, err, code
+
+    def run_status(self):
+        return json.loads(read(os.path.join(self.run_dir, "status.json")))
+
+    def sessions(self):
+        file = os.path.join(self.run_dir, "sessions.jsonl")
+        return len(read(file).splitlines()) if os.path.isfile(file) else 0
+
+    def reviewed(self):
+        return git(os.path.join(self.p, ".agentic-run", "wt", "A-1", "app"), "rev-parse", "HEAD")
+
+    def test_a_repo_without_the_key_keeps_the_local_squash_merge_and_gitlab_hears_nothing(self):
+        self.repo.pop("merge")
+        self.contract(repos={"app": self.repo})
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines()[0], "TICKET A-1: MERGED (waiting-for-pipeline)")
+        self.assertEqual(git(self.app, "log", "-1", "--format=%s"), "A-1: add built")
+        self.assertEqual(self.gitlab.calls, [])
+        self.assertFalse(os.path.exists(self.curl_calls))
+
+    def test_after_clean_verdicts_the_reviewed_commit_is_recorded_then_one_merge_request_gets_auto_merge_on_it(self):
+        out, err, code = self.start(("running", "merge"))
+        self.assertEqual(code, 0, out + err)
+        mr = MERGE_REQUESTS + "/1"
+        self.assertEqual(self.gitlab.requests(), [("POST", MERGE_REQUESTS), ("PUT", mr + "/merge"), ("GET", mr), ("GET", mr),
+                                                  ("GET", mr)])
+        post, put = self.gitlab.calls[0], self.gitlab.calls[1]
+        reviewed = post["status"]["merges"]["app"]["reviewed"]
+        self.assertEqual(reviewed, git(self.app, "rev-parse", "main"))
+        self.assertEqual(git(self.app, "log", "-1", "--format=%s", reviewed), "A-1: build")
+        self.assertEqual(post["body"], {"source_branch": "ticket/A-1", "target_branch": "main", "title": "A-1: add built",
+                                        "squash": False, "remove_source_branch": True})
+        self.assertEqual(put["body"], {"sha": reviewed, "auto_merge": True})
+        self.assertEqual(self.sleeps, [ar.POLL_SECONDS])
+        self.assertEqual(ar.POLL_SECONDS, 15)
+        self.assertIn("Merge request app: https://gitlab.example/grp/app/-/merge_requests/1 merged %s" % reviewed[:12], out)
+        st = self.run_status()
+        self.assertEqual((st["status"], st["commit"], st["merges"]["app"]["merged"]),
+                         ("waiting-for-pipeline", reviewed[:7], reviewed))
+        self.assertEqual(out.splitlines()[-1], "TICKET A-1: MERGED (waiting-for-pipeline)")
+
+    def test_a_verdict_that_is_not_clean_opens_no_merge_request(self):
+        out, err, code = self.start(rounds=1, FAKE_FIRST_REVIEW_CLEAN="")
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.gitlab.calls, [])
+        self.assertNotIn("merges", self.run_status())
+
+    def test_a_commit_pushed_after_the_verdict_gets_no_auto_merge_and_fails_the_ticket_with_both_commits(self):
+        out, err, code = self.start(FAKE_PUSH_AFTER_VERDICT="1")
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual([m for m, _ in self.gitlab.requests()], ["POST"])
+        reviewed, pushed = self.reviewed(), git(self.bare, "rev-parse", "ticket/A-1")
+        self.assertNotEqual(reviewed, pushed)
+        st = self.run_status()
+        self.assertEqual(st["status"], "failed")
+        self.assertIn(reviewed[:12], st["note"])
+        self.assertIn(pushed[:12], st["note"])
+        self.assertEqual(git(self.bare, "rev-parse", "main"), git(self.app, "rev-parse", "main"))
+
+    def test_the_wait_asks_every_15_seconds_until_the_deadline_of_60_minutes_and_keeps_the_status(self):
+        out, err, code = self.start(("running",))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.sleeps, [15] * (60 * 60 // 15))
+        self.assertEqual(self.run_status()["status"], "waiting-for-merge")
+        self.assertIn("TICKET A-1: STILL WAITING (waiting-for-merge)", out)
+
+    def test_a_second_start_takes_up_the_wait_with_the_deadline_of_the_contract_and_starts_no_session(self):
+        out, err, code = self.start(("running",), minutes=1)
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.sleeps, [15] * 4)
+        sessions, calls = self.sessions(), len(self.gitlab.calls)
+        self.assertEqual(self.run_status()["status"], "waiting-for-merge")
+        out, err, code = self.start(("running", "merge"), again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.sessions(), sessions)
+        self.assertEqual({m for m, _ in self.gitlab.requests()[calls:]}, {"GET"})
+        self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+        self.assertEqual(git(self.app, "rev-parse", "main"), git(self.bare, "rev-parse", "main"))
+
+    def test_a_start_while_another_waits_for_the_merge_of_the_ticket_is_refused(self):
+        out, err, code = self.start(("running",), minutes=0)
+        self.assertEqual((code, self.run_status()["status"]), (3, "waiting-for-merge"), out + err)
+        waiting = ar.Lock(self.p, "merge-wait-A-1")
+        self.assertTrue(waiting.acquire(owner="A-1"))
+        self.addCleanup(waiting.release)
+        calls = len(self.gitlab.calls)
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("another `start` waits for its merge already", err)
+        self.assertEqual(len(self.gitlab.calls), calls)
+
+    def test_a_ticket_waiting_for_its_merge_holds_its_repo_against_another_start(self):
+        out, err, code = self.start(("running",), minutes=0)
+        self.assertEqual((code, self.run_status()["status"]), (3, "waiting-for-merge"), out + err)
+        with mock.patch.object(ar, "capacity", return_value=dict(CAP)):
+            free = run(ar.print_next, self.p, ar.load_contract(self.p), free=True)[0]
+        self.assertNotIn("A-2", free)
+        listed = run(ar.print_next, self.p, ar.load_contract(self.p))[0]
+        self.assertIn("waiting: A-1 waits for its merge request", listed)
+        calls = len(self.gitlab.calls)
+        out, err, code = self.start(again=True, ticket="A-2")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("Ticket A-1 waits for its merge request of app; run `start` for it first", err)
+        self.assertFalse(os.path.exists(os.path.join(self.p, ".agentic-run", "A-2", "status.json")))
+        self.assertEqual(len(self.gitlab.calls), calls)
+
+    def test_the_task_tells_the_worker_to_push_a_merge_request_repo_after_its_last_commit_every_round(self):
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Push: the worker, in every round after its last commit and before it stops, always with `python3 %s %s`: "
+                      "the script opens the merge request from ticket/A-1 on the remote and refuses it when its head is not "
+                      "the final commit" % (WRAPPER, os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")),
+                      read(os.path.join(self.run_dir, "prompts.txt")))
+        self.assertIn('when the line `Push:` says `always`', read(os.path.join(HERE, "..", "..", "..", "agents", "agentic-worker.md")))
+
+    def two_repos(self):
+        """app and lib with a ticket commit each on ticket/A-1 and a bare origin each, as `requested` lists them."""
+        lib = os.path.join(self.p, "lib")
+        self.origin(lib, os.path.join(self.root, "gitlab", "lib.git"))
+        requested = []
+        for name, path in (("app", self.app), ("lib", lib)):
+            git(path, "checkout", "-q", "-b", "ticket/A-1")
+            write(os.path.join(path, "built.txt"), name)
+            commit_all(path, "A-1: build")
+            requested.append((name, dict(self.repo, path=name, push_url="https://gitlab.example/grp/%s.git" % name), path))
+        os.makedirs(self.run_dir)
+        return requested, lib
+
+    def test_a_refused_auto_merge_cancels_the_auto_merge_already_set_and_names_each_merge_request(self):
+        requested, lib = self.two_repos()
+        calls = []
+
+        def gitlab(method, url, data):
+            name = url.split("grp%2F")[1].split("/")[0]
+            calls.append((method, name, url.rsplit("/", 1)[1]))
+            if method == "PUT" and name == "lib":
+                raise ar.MergeFailed("GitLab refused PUT %s: HTTP 405 Method Not Allowed" % url)
+            return {"iid": 1, "web_url": "https://gitlab.example/grp/%s/-/merge_requests/1" % name,
+                    "sha": git(dict(app=self.app, lib=lib)[name], "rev-parse", "HEAD")}
+
+        with mock.patch.object(ar, "gitlab_write", side_effect=gitlab):
+            with self.assertRaises(ar.MergeFailed) as failed:
+                ar.open_merge_requests(self.run_dir, requested, {"app": self.app, "lib": lib}, "main", "ticket/A-1", "A-1: x")
+        self.assertEqual(calls, [("POST", "app", "merge_requests"), ("POST", "lib", "merge_requests"), ("PUT", "app", "merge"),
+                                 ("PUT", "lib", "merge"), ("POST", "app", "cancel_auto_merge")])
+        self.assertIn("HTTP 405", str(failed.exception))
+        self.assertIn("app: auto-merge of https://gitlab.example/grp/app/-/merge_requests/1 cancelled", str(failed.exception))
+
+    def wait_with_lib_refused(self, app_answers):
+        """await_merges over app and lib, both armed: app answers what `app_answers(reviewed)` lists in turn, lib runs and its
+        branch pipeline fails at the second read. The note of the MergeFailed, the writes to GitLab and app's reviewed
+        commit."""
+        requested, lib = self.two_repos()
+        url = "https://gitlab.example/grp/%s/-/merge_requests/1"
+        reviewed = {name: git(path, "rev-parse", "HEAD") for name, _, path in requested}
+        ar.amend_status(self.run_dir, merges={name: {"reviewed": reviewed[name], "iid": 1, "url": url % name, "auto_merge": True}
+                                              for name in reviewed})
+        running = {"state": "opened", "merge_when_pipeline_succeeds": True, "head_pipeline": {"id": 9, "status": "running"}}
+        answers = {"app": [dict(running, web_url=url % "app", **a) for a in app_answers(reviewed["app"])],
+                   "lib": [dict(running, web_url=url % "lib"), dict(running, web_url=url % "lib", merge_when_pipeline_succeeds=False,
+                                                                     head_pipeline={"id": 9, "status": "failed"})]}
+        writes = []
+
+        def read(address):
+            name = address.split("grp%2F")[1].split("/")[0]
+            return answers[name].pop(0) if len(answers[name]) > 1 else answers[name][0]
+
+        def write_call(method, address, data):
+            writes.append((method, address.split("grp%2F")[1].split("/")[0], address.rsplit("/", 1)[1]))
+            return {}
+
+        with mock.patch.object(ar, "gitlab_get", side_effect=read), mock.patch.object(ar, "gitlab_write", side_effect=write_call), \
+                mock.patch.object(ar, "POLL_SECONDS", 0), self.assertRaises(ar.MergeFailed) as failed:
+            run(ar.await_merges, {}, self.run_dir, requested, "main")
+        return str(failed.exception), writes, reviewed["app"]
+
+    def test_a_refusal_in_the_wait_cancels_the_auto_merge_of_the_merge_requests_still_open(self):
+        note, writes, _ = self.wait_with_lib_refused(lambda reviewed: [{}])
+        self.assertIn("lib: https://gitlab.example/grp/lib/-/merge_requests/1 not merged: branch pipeline 9 failed", note)
+        self.assertEqual(writes, [("POST", "app", "cancel_auto_merge")])
+        self.assertIn("app: auto-merge of https://gitlab.example/grp/app/-/merge_requests/1 cancelled", note)
+
+    def test_a_refusal_in_the_wait_records_and_names_the_merge_request_gitlab_merged_already(self):
+        def merged(reviewed):
+            git(self.app, "push", "-q", "origin", reviewed + ":refs/heads/main")
+            return [{"state": "merged", "merge_when_pipeline_succeeds": False, "sha": reviewed}]
+
+        note, writes, reviewed = self.wait_with_lib_refused(merged)
+        self.assertEqual(writes, [])
+        self.assertIn("app: https://gitlab.example/grp/app/-/merge_requests/1 merged %s before the ticket failed" % reviewed[:12], note)
+        self.assertEqual(self.run_status()["merges"]["app"]["merged"], reviewed)
+
+    def test_a_merge_request_whose_auto_merge_gitlab_took_back_ends_failed_and_does_not_wait(self):
+        out, err, code = self.start(("running", "auto-merge-dropped"))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.run_status()["status"], "failed")
+        self.assertIn("https://gitlab.example/grp/app/-/merge_requests/1 not merged: GitLab took auto-merge back",
+                      self.run_status()["note"])
+        self.assertEqual(self.sleeps, [ar.POLL_SECONDS])
+
+    def test_a_merge_request_gitlab_merges_at_once_instead_of_setting_auto_merge_ends_merged(self):
+        out, err, code = self.start(("at-once", "merge"))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.run_status()["merges"]["app"]["auto_merge"], False)
+        self.assertEqual(out.splitlines()[-1], "TICKET A-1: MERGED (waiting-for-pipeline)")
+
+    def test_a_merge_request_gitlab_is_merging_is_waited_for(self):
+        out, err, code = self.start(("running", "locked", "merge"))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.run_status()["merges"]["app"]["auto_merge"], True)
+        self.assertEqual(self.sleeps, [ar.POLL_SECONDS] * 2)
+
+    def test_a_merge_request_with_a_merge_error_ends_failed_with_gitlabs_reason(self):
+        out, err, code = self.start(("merge-error",))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.run_status()["status"], "failed")
+        self.assertIn("merge_requests/1 not merged; Merge request is not mergeable", self.run_status()["note"])
+
+    def test_a_merged_commit_the_remote_default_branch_does_not_hold_fails_with_both_named(self):
+        out, err, code = self.start(("merged-elsewhere",))
+        self.assertEqual(code, 3, out + err)
+        st = self.run_status()
+        reviewed = st["merges"]["app"]["reviewed"]
+        self.assertEqual((st["status"], st["merges"]["app"]["merged"]), ("failed", reviewed))
+        self.assertIn("app: GitLab reports %s merged, origin/main does not hold it" % reviewed[:12], st["note"])
+        self.assertNotIn("## Result", read(self.path))
+
+    def compare_with_origin(self, url, on_sleep=None, retry_minutes=0):
+        """compare_merged for app merged as reviewed, with app's origin at `url` and fetches tried again for
+        `retry_minutes`: its lines, the seconds it took and the sleeps between the fetches."""
+        git(self.app, "remote", "set-url", "origin", url)
+        reviewed = git(self.app, "rev-parse", "HEAD")
+        os.makedirs(self.run_dir)
+        ar.amend_status(self.run_dir, merges={"app": {"reviewed": reviewed, "iid": 1, "url": "u", "auto_merge": True}})
+        merged = {"state": "merged", "sha": reviewed, "web_url": "https://gitlab.example/grp/app/-/merge_requests/1"}
+        began = time.time()
+        with mock.patch.object(ar, "gitlab_get", return_value=merged), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), mock.patch.object(ar, "GITLAB_RETRY_MINUTES", retry_minutes), \
+                mock.patch.object(ar, "time", wraps=time) as clock:
+            clock.sleep.side_effect = on_sleep or (lambda _: None)
+            lines = ar.compare_merged(self.run_dir, [("app", self.repo, self.app)], "main")
+        return lines, time.time() - began, reviewed, [c.args[0] for c in clock.sleep.call_args_list]
+
+    def test_a_fetch_that_fails_after_the_merge_leaves_the_default_branch_unread_and_says_so(self):
+        lines, _, reviewed, _ = self.compare_with_origin(os.path.join(self.root, "gone.git"))
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("app: fetch of origin/main failed: ", lines[0])
+        self.assertIn("whether it holds %s is unread" % reviewed[:12], lines[0])
+        self.assertNotIn("does not hold", lines[0])
+
+    def test_a_fetch_that_fails_once_after_the_merge_is_tried_again_and_reads_the_default_branch(self):
+        origin = git(self.app, "remote", "get-url", "origin")
+        lines, _, _, sleeps = self.compare_with_origin(
+            os.path.join(self.root, "gone.git"), lambda _: git(self.app, "remote", "set-url", "origin", origin), 10)
+        self.assertEqual(lines, [])
+        self.assertEqual(sleeps, [ar.POLL_SECONDS])
+
+    def test_a_fetch_that_does_not_return_ends_at_its_timeout_in_the_comparison_and_in_following_the_default_branch(self):
+        hang = {"GIT_SSH_COMMAND": 'sh -c "sleep 60" --'}
+        with mock.patch.dict(os.environ, hang), mock.patch.object(ar, "FETCH_SECONDS", 1):
+            lines, seconds, _, _ = self.compare_with_origin("ssh://gitlab.example/grp/app.git")
+            began = time.time()
+            with mock.patch.object(ar, "GITLAB_RETRY_MINUTES", 0), contextlib.redirect_stderr(io.StringIO()):
+                behind = ar.follow_default_branch("app", self.app, "main")
+            follow_seconds = time.time() - began
+        self.assertIn("no answer within 1 s", lines[0])
+        self.assertIn("no answer within 1 s", behind)
+        self.assertLess(seconds + follow_seconds, 20)
+
+    def test_a_repo_without_a_commit_of_its_own_gets_no_merge_request_and_counts_as_merged(self):
+        lib = os.path.join(self.p, "lib")
+        self.origin(lib, os.path.join(self.root, "gitlab", "lib.git"))
+        self.contract(repos={"app": self.repo, "lib": dict(self.repo, path="lib", push_url="https://gitlab.example/grp/lib.git")})
+        self.ticket("A-1", other_repos="[lib]")
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Merge request lib: no commit of its own, nothing to merge", out)
+        self.assertNotIn("grp%2Flib", " ".join(p for _, p in self.gitlab.requests()))
+        st = self.run_status()
+        self.assertEqual((st["status"], st["commit"].split()[1]), ("waiting-for-pipeline", git(lib, "rev-parse", "--short", "main")))
+        self.assertEqual(list(st["merges"]), ["app"])
+
+    def test_a_failed_branch_pipeline_ends_the_ticket_failed_with_the_merge_request_and_the_reason(self):
+        out, err, code = self.start(("running", "pipeline-failed"))
+        self.assertEqual(code, 3, out + err)
+        note = self.run_status()["note"]
+        self.assertEqual(self.run_status()["status"], "failed")
+        self.assertIn("https://gitlab.example/grp/app/-/merge_requests/1", note)
+        self.assertIn("pipeline 9 failed https://gitlab.example/grp/app/-/pipelines/9", note)
+
+    def test_a_closed_merge_request_ends_the_ticket_failed_with_its_address(self):
+        out, err, code = self.start(("closed",))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.run_status()["status"], "failed")
+        self.assertIn("https://gitlab.example/grp/app/-/merge_requests/1 closed", self.run_status()["note"])
+
+    def test_a_branch_behind_the_default_branch_ends_failed_and_says_so(self):
+        out, err, code = self.start(("behind",))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.run_status()["status"], "failed")
+        self.assertIn("behind main", self.run_status()["note"])
+
+    def test_a_merged_commit_that_is_not_the_reviewed_one_fails_with_both_commits_and_no_result(self):
+        out, err, code = self.start(("later-push",))
+        self.assertEqual(code, 3, out + err)
+        reviewed, merged = self.gitlab.calls[1]["body"]["sha"], git(self.bare, "rev-parse", "main")
+        self.assertNotEqual(reviewed, merged)
+        st = self.run_status()
+        self.assertEqual((st["status"], st["merges"]["app"]), ("failed", dict(st["merges"]["app"], reviewed=reviewed, merged=merged)))
+        self.assertIn(reviewed[:12], st["note"])
+        self.assertIn(merged[:12], st["note"])
+        self.assertNotIn("## Result", read(self.path))
+        self.assertEqual(self.gitlab.requests()[-1], ("GET", MERGE_REQUESTS + "/1"))
+
+    def test_a_promotion_on_the_default_branch_after_the_merge_is_no_difference(self):
+        out, err, code = self.start(("promote",))
+        self.assertEqual(code, 0, out + err)
+        reviewed = self.gitlab.calls[1]["body"]["sha"]
+        self.assertNotEqual(git(self.bare, "rev-parse", "main"), reviewed)
+        st = self.run_status()
+        self.assertEqual((st["status"], st["merges"]["app"]["merged"]), ("waiting-for-pipeline", reviewed))
+        self.assertEqual(git(self.app, "rev-parse", "main"), git(self.bare, "rev-parse", "main"))
+
+    def test_a_local_default_branch_that_cannot_be_fast_forwarded_ends_with_exit_4_and_names_the_repo(self):
+        out, err, code = self.start(FAKE_COMMIT_ON_MAIN_CHECKOUT=self.app)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("app", err)
+        self.assertIn("fast-forward", err)
+
+    def test_nobody_pushes_the_default_branch_of_a_merge_request_repo(self):
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(read(self.pushed).split(), ["refs/heads/ticket/A-1"])
+        self.assertEqual(git(self.bare, "rev-parse", "main"), self.gitlab.calls[1]["body"]["sha"])
+        self.assertFalse([c for c in map(json.loads, read(self.curl_calls).splitlines()) if "push" in c["argv"]])
+
+    def test_every_call_takes_the_token_on_standard_input_and_it_stands_nowhere_else(self):
+        out, err, code = self.start(("running", "merge"))
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.gitlab.calls)
+        for c in self.gitlab.calls:
+            self.assertEqual(c["headers"].get("PRIVATE-TOKEN"), TOKEN, c["path"])
+        curls = [json.loads(l) for l in read(self.curl_calls).splitlines()]
+        self.assertEqual(len(curls), len(self.gitlab.calls))
+        for c in curls:
+            self.assertIn("@-", c["argv"])
+            self.assertNotIn(TOKEN, " ".join(c["argv"]))
+            self.assertFalse([k for k, v in c["env"].items() if TOKEN in v])
+        self.assertNotIn(TOKEN, out + err)
+        keychain = os.path.join(self.root, "bin", "security")
+        for root, _, names in os.walk(self.root):
+            for name in names:
+                if os.path.join(root, name) != keychain:
+                    with open(os.path.join(root, name), "rb") as f:
+                        self.assertNotIn(TOKEN.encode(), f.read(), os.path.join(root, name))
+
+    def test_the_fake_answers_in_the_shape_of_the_documented_merge_request(self):
+        out, err, code = self.start()
+        sample = json.loads(read(RECORDED_GITLAB_ANSWERS))
+        self.assertLessEqual(set(self.gitlab.mr), set(sample["merge_request"]))
+        self.assertLessEqual(set(self.gitlab.mr["head_pipeline"]), set(sample["merge_request"]["head_pipeline"]))
+        self.assertIn("docs.gitlab.com/api/merge_requests", sample["merge_request_source"])
+
+    def test_the_contract_refuses_a_merge_way_it_does_not_know_and_a_wait_that_is_no_number(self):
+        self.assertEqual(run(self.contract, repos={"app": dict(self.repo, merge="requests")})[2], 4)
+        for bad in ("60", True, -1):
+            self.assertEqual(run(self.contract, repos={"app": self.repo}, merge_minutes=bad)[2], 4, bad)
+
+    def test_the_format_names_the_key_and_the_status(self):
+        text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
+        self.assertIn('"merge": "request"', text)
+        self.assertIn("waiting-for-merge", text)
+        self.assertIn("waiting-for-merge", ar.STATUSES)
+
+
 class Lanes(Case):
     """A ticket of a repo without cluster runs beside the one ticket of the platform lane that holds k3d."""
 
@@ -2895,6 +3508,26 @@ class Report(Case):
         self.assertEqual(out[-1], "Changelog: 4 entries, 1 functional waiting for the owner, in docs/workflow/changelog.md")
         self.assertIn("Tickets: 5 (blocked=1, done=2, open=2)", out)
         self.assertIn("Fix tickets: 3", out)
+
+    def test_report_names_reviewed_and_merged_commit_of_each_merge_request_and_counts_the_tickets_where_they_differ(self):
+        self.contract()
+        self.ticket("A-1", result_line())
+        self.status("A-1", status="done", merges={"app": {"reviewed": "a" * 40, "merged": "a" * 40}})
+        self.ticket("A-2")
+        self.status("A-2", status="failed", merges={"app": {"reviewed": "b" * 40, "merged": "c" * 40}})
+        self.ticket("A-3")
+        self.status("A-3", status="waiting-for-merge", merges={"app": {"reviewed": "d" * 40}})
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0].splitlines()
+        self.assertEqual([l for l in out if l.startswith(("Merged", "  merge request"))], [
+            "  merge request A-1 app (done): reviewed %s, merged %s" % ("a" * 12, "a" * 12),
+            "  merge request A-2 app (failed): reviewed %s, merged %s" % ("b" * 12, "c" * 12),
+            "Merged is not reviewed: 1 of 2 tickets"])
+
+    def test_report_without_merge_requests_prints_no_line_of_them(self):
+        self.contract()
+        self.ticket("A-1", result_line())
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        self.assertNotIn("merge request", out.lower())
 
     def test_a_quoted_and_an_unquoted_fix_title_count_two(self):
         self.contract()

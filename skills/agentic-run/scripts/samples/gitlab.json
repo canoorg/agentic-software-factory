@@ -63,5 +63,37 @@
    "stdout": "\n000",
    "exit": 7
   }
+ },
+ "merge_request_source": "Merge requests API | GitLab Docs, https://docs.gitlab.com/api/merge_requests/, read on 2026-12-08 for MAN-47: the example response of 'Retrieve a merge request' (GET projects/:id/merge_requests/:merge_request_iid), trimmed to the keys named here and head_pipeline to its first keys. The page names no field for the commit of a fast-forward merge; merge_commit_sha 'Returns null until merged'. Merge a merge request (PUT .../merge): auto_merge 'If true, the merge request merges when checks pass', sha 'If present, this SHA must match the HEAD of the source branch', failures 405 'The merge request cannot merge', 409 'SHA does not match HEAD of source branch', 422 'Branch cannot be merged'. Cancel auto merge (POST .../cancel_auto_merge, introduced in 19.5, replacing the deprecated cancel_merge_when_pipeline_succeeds): 201 returns the merge request, 409 'Can't cancel the automatic merge'. merge_when_pipeline_succeeds: 'If true, the merge request is set to auto-merge'; detailed_merge_status conflict 'Conflicts exist between the source and target branches', need_rebase 'The merge request must be rebased'. Not a recorded answer: the throwaway project of MAN-50 records one.",
+ "merge_request": {
+  "id": 155016530,
+  "iid": 133,
+  "project_id": 15513260,
+  "title": "Manual job rules",
+  "state": "opened",
+  "source_branch": "manual-job-rules",
+  "target_branch": "main",
+  "merge_user": null,
+  "merged_at": null,
+  "merge_when_pipeline_succeeds": false,
+  "detailed_merge_status": "mergeable",
+  "merge_error": null,
+  "sha": "e82eb4a098e32c796079ca3915e07487fc4db24c",
+  "merge_commit_sha": null,
+  "squash_commit_sha": null,
+  "squash": false,
+  "should_remove_source_branch": null,
+  "force_remove_source_branch": true,
+  "web_url": "https://gitlab.com/marcel.amirault/test-project/-/merge_requests/133",
+  "head_pipeline": {
+   "id": 538317940,
+   "iid": 1877,
+   "project_id": 15513260,
+   "sha": "1604b0c46c395822e4e9478777f8e54ac99fe5b9",
+   "ref": "refs/merge-requests/133/merge",
+   "status": "failed",
+   "source": "merge_request_event",
+   "web_url": "https://gitlab.com/marcel.amirault/test-project/-/pipelines/538317940"
+  }
  }
 }
