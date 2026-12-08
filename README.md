@@ -86,6 +86,8 @@ python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
 
 The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.
 
+Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs both files on the committed state in a container of the runner's Ubuntu release, because the runner's Python differs from the Mac's and a test can be green on one and red on the other.
+
 ## GitLab token
 
 The token lives in the Keychain entry named in `gitlab_token.py` and nowhere else; every script hands it to `curl` on standard input. Store it yourself: `security add-generic-password -a "$USER" -s GITLAB_TOKEN -w` (it prompts for the value).

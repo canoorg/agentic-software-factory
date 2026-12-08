@@ -68,6 +68,21 @@ def commit_all(repo, message="init"):
     git(repo, "commit", "-q", "-m", message)
 
 
+class Overlay:
+    """A module as the script under test sees it: what is named in `replaced` is the stand-in, the rest the real one."""
+
+    def __init__(self, module, **replaced):
+        self.module, self.replaced = module, replaced
+
+    def __getattr__(self, name):
+        return self.replaced[name] if name in self.replaced else getattr(self.module, name)
+
+
+def for_script_only(name, **replaced):
+    """Replaces what the script under test reaches as `ar.<name>` and nothing else in the process."""
+    return mock.patch.object(ar, name, Overlay(getattr(ar, name), **replaced))
+
+
 def run(fn, *args, **kw):
     """Call fn, return (stdout, stderr, exit code or None)."""
     out, err, code = io.StringIO(), io.StringIO(), None
@@ -744,8 +759,8 @@ class Small(Case):
         c = self.contract()
         self.ticket("A-1")
         fail = subprocess.CompletedProcess([], 1, "", "")
-        with mock.patch.object(ar.subprocess, "run", return_value=fail), \
-                mock.patch.object(ar.os, "getloadavg", return_value=(1.0, 1.0, 1.0)):
+        with for_script_only("subprocess", run=mock.Mock(return_value=fail)), \
+                for_script_only("os", getloadavg=mock.Mock(return_value=(1.0, 1.0, 1.0))):
             cap = ar.capacity(self.p, c)
             out = run(ar.cmd_capacity, argparse.Namespace(project=self.p))[0]
         self.assertEqual((cap["software"], cap["platform"], cap["docker_gib_free"], cap["running"]), (0, 1, 0.0, {}))
@@ -2137,7 +2152,8 @@ class Start(Case):
 
     def test_a_pause_on_a_usage_limit_is_a_line_with_its_role_and_its_minutes(self):
         limit = json.loads(read(CLAUDE_SESSIONS))["usage_limit"]["result"]
-        with mock.patch.object(ar, "limit_wait", return_value=7380), mock.patch.object(ar.time, "sleep") as sleep:
+        sleep = mock.Mock()
+        with mock.patch.object(ar, "limit_wait", return_value=7380), for_script_only("time", sleep=sleep):
             out, err, code = self.start("limit", FAKE_LIMIT=limit)
         self.assertEqual(code, 5, out + err)
         sleep.assert_called_once_with(7380)
@@ -2365,6 +2381,16 @@ def job(name, status, started="2026-11-15T10:00:00Z", finished="2026-11-15T10:01
     return {"id": jid, "name": name, "status": status, "started_at": started, "finished_at": finished}
 
 
+class RunnerImage(unittest.TestCase):
+    def test_the_image_of_test_as_runner_and_the_runs_on_of_the_workflow_name_the_same_ubuntu_release(self):
+        script = read(os.path.join(HERE, "test-as-runner.sh"))
+        workflow = read(os.path.join(HERE, "..", "..", "..", ".github", "workflows", "tests.yml"))
+        image = re.search(r"^IMAGE=ubuntu:(\d+\.\d+)@sha256:[0-9a-f]{64}$", script, re.M)
+        runs_on = re.search(r"^\s*runs-on: ubuntu-(\d+\.\d+)$", workflow, re.M)
+        self.assertTrue(image and runs_on, "image or runs-on not found")
+        self.assertEqual(image.group(1), runs_on.group(1))
+
+
 class PipelineGate(Case):
     """`gate` with a fake GitLab (curl) and a fake Keychain (security) on PATH."""
 
@@ -2417,16 +2443,21 @@ class PipelineGate(Case):
     def command(self, fn, args, minutes=None):
         """Run a command against the fake GitLab; sleeping moves a fake clock instead of the time."""
         clock = [1e9]
+        sleep = mock.Mock(side_effect=lambda s: clock.__setitem__(0, clock[0] + s))
         patches = [mock.patch.dict(os.environ, self.env), mock.patch.object(ar, "POLL_SECONDS", 7),
-                   mock.patch.object(ar.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)),
-                   mock.patch.object(ar.time, "time", side_effect=lambda: clock[0])]
+                   for_script_only("time", sleep=sleep, time=lambda: clock[0])]
         if minutes is not None:
             patches.append(mock.patch.object(ar, "GATE_MINUTES", minutes))
         with contextlib.ExitStack() as stack:
-            mocks = [stack.enter_context(p) for p in patches]
+            for p in patches:
+                stack.enter_context(p)
             out, err, code = run(fn, args)
-        self.sleeps = [c.args for c in mocks[2].call_args_list]
+        self.sleeps = [c.args for c in sleep.call_args_list]
         return out, err, code
+
+    def test_the_stand_in_clock_leaves_the_date_of_today_alone(self):
+        out, err, code = self.command(lambda _: print(datetime.date.today().isoformat()), None)
+        self.assertEqual(out.strip(), TODAY, err)
 
     def gate(self, app, lib, app_jobs=(), minutes=None):
         self.gitlab_answers(app, lib, app_jobs)
@@ -2743,8 +2774,8 @@ class Lanes(Case):
 
     def take(self, tid):
         fail = subprocess.CompletedProcess([], 1, "", "")
-        with mock.patch.object(ar.subprocess, "run", return_value=fail), \
-                mock.patch.object(ar.os, "getloadavg", return_value=(1.0, 1.0, 1.0)):
+        with for_script_only("subprocess", run=mock.Mock(return_value=fail)), \
+                for_script_only("os", getloadavg=mock.Mock(return_value=(1.0, 1.0, 1.0))):
             taken = []
             out, err, code = run(lambda: taken.extend(ar.take_locks(self.p, self.c, self.ts[tid], False)))
         for lock in taken:
@@ -2920,7 +2951,11 @@ class MasterCommands(Case):
         env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_ID"}
         if session:
             env["AGENTIC_RUN_ID"] = "A-1"
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", ["agentic-run.py", *argv]):
+        class GivenArguments(argparse.ArgumentParser):
+            def parse_args(self, args=None, namespace=None):
+                return super().parse_args(list(argv), namespace)
+
+        with mock.patch.dict(os.environ, env, clear=True), for_script_only("argparse", ArgumentParser=GivenArguments):
             return run(ar.main)
 
     def lines(self):
@@ -3056,7 +3091,7 @@ class Records(Case):
         out, err, code = run(ar.append_record, os.path.join(blocker, "sub", "records.jsonl"), {"a": 1})
         self.assertEqual((out, code, err.count("\n")), ("", None, 1))
         self.assertIn("Record not written (records.jsonl)", err)
-        with mock.patch("builtins.open", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+        with mock.patch.object(ar, "open", side_effect=OSError(errno.ENOSPC, "No space left on device"), create=True):
             out, err, code = run(ar.append_record, target, {"c": 3})
         self.assertEqual((code, err.count("\n")), (None, 1))
         self.assertIn("No space left on device", err)
