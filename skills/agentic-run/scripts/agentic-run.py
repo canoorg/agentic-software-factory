@@ -78,6 +78,7 @@ GATE_MINUTES = 180
 MERGE_MINUTES = 60
 PIPELINE_APPEARS_SECONDS = 120
 FETCH_SECONDS = 120
+BORROWED = "agentic-borrowed-"
 GITLAB_RETRY_MINUTES = 10
 QUIET_MINUTES = 15
 MASTER = os.path.join(".agentic-run", "master.json")
@@ -1292,8 +1293,8 @@ def align_with_main(wt, main):
 
 
 def drop_worktree(path, wt, branch):
-    subprocess.run(["git", "-C", path, "worktree", "remove", "--force", wt], capture_output=True)
-    subprocess.run(["git", "-C", path, "branch", "-q", "-D", branch], capture_output=True)
+    subprocess.run(["git", "-C", path, "-c", "core.hooksPath=/dev/null", "worktree", "remove", "--force", wt], capture_output=True)
+    subprocess.run(["git", "-C", path, "-c", "core.hooksPath=/dev/null", "branch", "-q", "-D", branch], capture_output=True)
 
 
 def rebase_onto_main(wt, main):
@@ -2376,66 +2377,96 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
     name, cfg, _ = repo
     wt, main, branch = wt_of[name], c.get("main_branch", "main"), ticket_branch(t["id"])
     reviewed = recorded_merges(run)[name]["reviewed"]
-    failed = fetch_main(wt, main)
-    if failed:
-        raise MergeFailed("%s: fetch of origin/%s for the merge step failed: %s" % (name, main, failed))
-    if subprocess.run(["git", "-C", wt, "merge-base", "--is-ancestor", "origin/" + main, reviewed]).returncode == 0:
-        return True
-    if git(wt, "rev-parse", "HEAD") != reviewed:
-        raise MergeFailed("%s: the worktree holds %s, not the reviewed %s; no rebase" % (
-            name, git(wt, "rev-parse", "HEAD")[:12], reviewed[:12]))
-    base, held = git(wt, "rev-parse", "origin/" + main), default_head(gitlab_api(name, cfg), main)
-    if base != held:
-        raise MergeFailed("%s: origin/%s of the worktree is %s, GitLab's %s is %s; no rebase onto a base GitLab does not "
-                          "hold" % (name, main, base[:12], main, held[:12]))
-    how, failed = onto_held(wt, held, "%s: merge origin/%s" % (t["id"], main))
-    if not how:
-        raise MergeFailed("%s: rebase onto origin/%s and merge of it failed, git says: %s. The ticket branch keeps %s and "
-                          "a restart continues on it: merge origin/%s into the ticket branch, resolve, check, commit." % (
-                              name, main, failed, reviewed[:12], main))
-    how = "rebased" if how == "rebased" else "merged origin/" + main
-    head = git(wt, "rev-parse", "HEAD")
-    try:
-        with borrowed(wt) as clean:
-            if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", held, head]).returncode:
-                raise MergeFailed("%s: the rebased %s does not stand on GitLab's %s %s" % (name, head[:12], main, held[:12]))
-            unchanged = patch_id(clean, held, head) == patch_id(clean, held, reviewed)
-        if unchanged:
-            print("Merge step %s: %s, patch unchanged, verdicts kept" % (name, how), flush=True)
-        else:
-            print("Merge step %s: %s, patch changed, acceptance and review run again" % (name, how), flush=True)
-            problems = recheck(project, c, t, run, wt_of, rounds)
-            if problems:
-                raise MergeFailed("%s: after the rebase onto origin/%s the check is not clean: %s" % (
-                    name, main, "; ".join(problems)))
-        push_with_lease(name, cfg, wt, branch, head, reviewed)
-    except (MergeFailed, SessionAborted):
-        subprocess.run(["git", "-C", wt, "reset", "-q", "--hard", reviewed], check=True,
-                       env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
-        raise
+    with borrowed(wt) as clean:
+        failed = fetch_main(clean, cfg, main, reviewed) or keep_main(clean, wt, main)
+        if failed:
+            raise MergeFailed("%s: fetch of origin/%s for the merge step failed: %s" % (name, main, failed))
+        base = git(clean, "rev-parse", "refs/remotes/origin/" + main)
+        if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", base, reviewed]).returncode == 0:
+            return True
+        if git(wt, "rev-parse", "HEAD") != reviewed:
+            raise MergeFailed("%s: the worktree holds %s, not the reviewed %s; no rebase" % (
+                name, git(wt, "rev-parse", "HEAD")[:12], reviewed[:12]))
+        held = default_head(gitlab_api(name, cfg), main)
+        if base != held:
+            raise MergeFailed("%s: origin/%s fetched from push_url is %s, GitLab's %s is %s; no rebase onto a base GitLab "
+                              "does not hold" % (name, main, base[:12], main, held[:12]))
+        how, head = onto_held(clean, reviewed, held, "%s: merge origin/%s" % (t["id"], main), identity(wt))
+        if not how:
+            raise MergeFailed("%s: rebase onto origin/%s and merge of it failed, git says: %s. The ticket branch keeps %s "
+                              "and a restart continues on it: merge origin/%s into the ticket branch, resolve, check, "
+                              "commit." % (name, main, head, reviewed[:12], main))
+        how = "rebased" if how == "rebased" else "merged origin/" + main
+        if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", held, head]).returncode:
+            raise MergeFailed("%s: the rebased %s does not stand on GitLab's %s %s" % (name, head[:12], main, held[:12]))
+        unchanged = patch_id(clean, held, head) == patch_id(clean, held, reviewed)
+        failed = move_checkout(clean, wt, branch, head)
+        if failed:
+            raise MergeFailed("%s: the worktree cannot take the %s head %s and keeps %s, git says: %s" % (
+                name, how, head[:12], reviewed[:12], failed))
+        try:
+            if unchanged:
+                print("Merge step %s: %s, patch unchanged, verdicts kept" % (name, how), flush=True)
+            else:
+                print("Merge step %s: %s, patch changed, acceptance and review run again" % (name, how), flush=True)
+                problems = recheck(project, c, t, run, wt_of, rounds)
+                if problems:
+                    raise MergeFailed("%s: after the rebase onto origin/%s the check is not clean: %s" % (
+                        name, main, "; ".join(problems)))
+            push_with_lease(name, cfg, wt, branch, head, reviewed)
+        except (MergeFailed, SessionAborted) as e:
+            failed = move_checkout(clean, wt, branch, reviewed)
+            if failed:
+                raise MergeFailed("%s; the worktree stays at %s, its return to %s failed: %s" % (
+                    e, head[:12], reviewed[:12], failed)) from e
+            raise
     note_merge(run, name, reviewed=head, rebased_from=reviewed)
     return True
 
 
-def onto_held(wt, held, message):
-    """Brings the head of the worktree onto `held`, without hooks and replace refs: rebased, or, when the rebase conflicts,
-    `held` merged into it, which keeps a resolution an earlier merge of the default branch holds (a rebase drops that
-    merge commit and replays the conflict). ('rebased' or 'merged', ''), or ('', the end of git's output of the merge)
-    when both fail, and then the worktree is as before."""
-    if not plain_git(wt, "rebase", "-q", held).returncode:
-        return "rebased", ""
-    subprocess.run(["git", "-C", wt, "rebase", "--abort"], capture_output=True)
-    merged = plain_git(wt, "merge", "-q", "-m", message, held)
-    if not merged.returncode:
-        return "merged", ""
-    subprocess.run(["git", "-C", wt, "merge", "--abort"], capture_output=True)
-    return "", " ".join((merged.stdout + merged.stderr).split())[-300:]
+def onto_held(clean, start, held, message, env):
+    """Brings `start` onto `held` in a worktree of the borrowed repo `clean`, committing as `env` names: rebased, or, when
+    the rebase conflicts, `held` merged into it, which keeps a resolution an earlier merge of the default branch holds (a
+    rebase drops that merge commit and replays the conflict). ('rebased' or 'merged', the new head), or ('', the end of
+    git's output) when both fail."""
+    work = os.path.join(clean, "work")
+    failed, _ = clean_git(clean, "worktree", "add", "-q", "--detach", work, start)
+    if failed:
+        return "", failed
+    if not clean_git(work, "rebase", "-q", held, env=env)[0]:
+        return "rebased", git(work, "rev-parse", "HEAD")
+    clean_git(work, "rebase", "--abort")
+    failed, _ = clean_git(work, "merge", "-q", "-m", message, held, env=env)
+    return ("", failed) if failed else ("merged", git(work, "rev-parse", "HEAD"))
 
 
-def plain_git(wt, *args):
-    """A git call in a worktree without hooks and replace refs, which a session can set; the finished process."""
-    return subprocess.run(["git", "-C", wt, "-c", "core.hooksPath=/dev/null"] + list(args), capture_output=True, text=True,
-                          env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
+def clean_git(repo, *args, env=None, data="", seconds=None):
+    """The one way the merge step and the revert run git to make a commit, a worktree or a ref, or to reach a remote: in
+    `repo`, a repo `borrowed` made, a worktree or a view of one, so no setting of the project's repo or of its worktrees
+    is read; without hooks and replace refs, with `env` added and `data` as its input. A call to a remote names
+    `seconds` and ends after them, its process group killed, ssh included; a local call runs to its end, as a kill
+    would leave a checkout half written. The output goes to files, so no pipe a child still holds keeps the wait open.
+    ('' or why it failed: the end of git's output, or no answer within `seconds`; and its output). ValueError for a
+    repo `borrowed` did not make."""
+    if not any(part.startswith(BORROWED) for part in os.path.realpath(repo).split(os.sep)):
+        raise ValueError("%s is no repo borrowed made; git runs there with the settings of the repo" % repo)
+    with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as error:
+        given.write(data.encode())
+        given.seek(0)
+        proc = subprocess.Popen(["git", "-C", repo, "-c", "core.hooksPath=/dev/null"] + list(args), stdin=given,
+                                stdout=out, stderr=error, start_new_session=True,
+                                env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", **(env or {})))
+        try:
+            code = proc.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            return "no answer within %d s" % seconds, ""
+        out.seek(0)
+        error.seek(0)
+        text = out.read().decode(errors="replace")
+        failed = " ".join((text + error.read().decode(errors="replace")).split())[-300:] or "exit %d" % code if code else ""
+        return failed, text.strip()
 
 
 def patch_id(repo, base, head):
@@ -2447,16 +2478,82 @@ def patch_id(repo, base, head):
                           check=True).stdout.split()[:1]
 
 
+def common_dir(path):
+    """The git directory the checkouts of the repo of `path` share: its objects, refs and settings."""
+    return os.path.realpath(os.path.join(path, git(path, "rev-parse", "--git-common-dir")))
+
+
 @contextlib.contextmanager
-def borrowed(wt):
-    """An empty repo that borrows the objects of the worktree's repo: no setting, hook or replace ref of that repo,
-    which a session can change, plays a part in what is read from it or sent from it."""
-    objects = os.path.join(os.path.realpath(os.path.join(wt, git(wt, "rev-parse", "--git-common-dir"))), "objects")
-    with tempfile.TemporaryDirectory() as tmp:
-        git(tmp, "init", "-q", "--bare")
+def borrowed(path):
+    """An empty repo that borrows the objects of the repo of `path`: no setting, hook or replace ref of that repo, which a
+    session can change, plays a part in what is read from it, made in it or sent from it. Not even the refs of that repo
+    are listed, git would run `for-each-ref` there and read its settings; a fetch names the commit it starts from."""
+    objects = os.path.join(common_dir(path), "objects")
+    with tempfile.TemporaryDirectory(prefix=BORROWED) as tmp:
+        for args in (("init", "-q", "--bare", "--template="), ("config", "core.alternateRefsCommand", "true")):
+            failed, _ = clean_git(tmp, *args)
+            if failed:
+                die("No borrowed repo for %s: %s" % (path, failed))
         with open(os.path.join(tmp, "objects", "info", "alternates"), "w", encoding="utf-8") as f:
             f.write(objects + "\n")
         yield tmp
+
+
+def identity(path):
+    """The name and email the repo of `path` commits under, as the environment of a commit in a borrowed repo: two values
+    read, no setting that runs."""
+    name, email = (git(path, "config", key, check=False) for key in ("user.name", "user.email"))
+    return {k: v for k, v in (("GIT_AUTHOR_NAME", name), ("GIT_COMMITTER_NAME", name), ("GIT_AUTHOR_EMAIL", email),
+                              ("GIT_COMMITTER_EMAIL", email)) if v}
+
+
+def adopt(clean, path, sha):
+    """What the borrowed repo `clean` holds of `sha` and the repo of `path` lacks, written into that repo as a pack git
+    made in `clean`: '' or why not."""
+    counts = dict(line.split(": ") for line in git(clean, "count-objects", "-v").splitlines())
+    if counts["count"] == "0" and counts["in-pack"] == "0":
+        return ""
+    return clean_git(clean, "pack-objects", "-q", "--revs", "--local",
+                     os.path.join(common_dir(path), "objects", "pack", "pack"), data=sha + "\n")[0]
+
+
+def view(clean, path):
+    """A git directory in the borrowed repo `clean` that holds the refs of the repo of `path` and borrows its objects, but
+    none of its settings: where a ref of that repo is moved. Only moved, never deleted: a deletion would write the
+    packed-refs of the view, not of the repo. MergeFailed for refs in a reftable, which the view does not hold."""
+    common, at = common_dir(path), os.path.join(clean, "view")
+    if os.path.isdir(os.path.join(common, "reftable")):
+        raise MergeFailed("%s keeps its refs in a reftable; the script moves refs of the files backend only" % path)
+    if not os.path.isdir(at):
+        failed, _ = clean_git(clean, "init", "-q", "--bare", "--template=", at)
+        if failed:
+            raise MergeFailed("No view of the refs of %s: %s" % (path, failed))
+        with open(os.path.join(at, "objects", "info", "alternates"), "w", encoding="utf-8") as f:
+            f.write(os.path.join(common, "objects") + "\n")
+        shutil.rmtree(os.path.join(at, "refs"))
+        os.symlink(os.path.join(common, "refs"), os.path.join(at, "refs"))
+        if os.path.exists(os.path.join(common, "packed-refs")):
+            os.symlink(os.path.join(common, "packed-refs"), os.path.join(at, "packed-refs"))
+    return at
+
+
+def move_checkout(clean, path, branch, sha):
+    """Moves `branch`, checked out at `path`, to `sha` with the index and the files of that checkout, as `git reset --keep`
+    does: through the view, so no filter, fsmonitor or hook of the repo runs. '' or git's reason, and then nothing
+    moved."""
+    failed = adopt(clean, path, sha)
+    if failed:
+        return failed
+    at = view(clean, path)
+    failed, _ = clean_git(at, "symbolic-ref", "HEAD", "refs/heads/" + branch)
+    index = git(path, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    return failed or clean_git(at, "--work-tree=" + path, "reset", "-q", "--keep", sha, env={"GIT_INDEX_FILE": index})[0]
+
+
+def keep_main(clean, path, main):
+    """origin/<main> of the repo of `path` set to what the borrowed repo `clean` fetched: '' or why not."""
+    sha = git(clean, "rev-parse", "refs/remotes/origin/" + main)
+    return adopt(clean, path, sha) or clean_git(view(clean, path), "update-ref", "refs/remotes/origin/" + main, sha)[0]
 
 
 def recheck(project, c, t, run, wt_of, rounds):
@@ -2490,10 +2587,10 @@ def push_with_lease(name, cfg, wt, branch, sha, expected):
     lease or the remote refuses it."""
     ref = "refs/heads/" + branch
     with borrowed(wt) as tmp:
-        failed, _ = remote_git(tmp, "-c", "core.hooksPath=/dev/null", "push", "-q", "--force-with-lease=%s:%s" % (ref, expected),
-                               "--", cfg["push_url"], "%s:%s" % (sha, ref))
+        failed, _ = clean_git(tmp, "push", "-q", "--force-with-lease=%s:%s" % (ref, expected), "--", cfg["push_url"],
+                              "%s:%s" % (sha, ref), seconds=FETCH_SECONDS)
         if failed:
-            unread, listed = remote_git(tmp, "ls-remote", "--", cfg["push_url"], ref)
+            unread, listed = clean_git(tmp, "ls-remote", "--", cfg["push_url"], ref, seconds=FETCH_SECONDS)
             raise MergeFailed("%s: the push of the rebased %s to %s was refused, its lease expected %s, the remote holds %s: %s"
                               % (name, sha[:12], branch, expected[:12],
                                  "unread (%s)" % unread if unread else listed.split("\t")[0][:12] or "no branch", failed))
@@ -2624,7 +2721,7 @@ def compare_merged(run, requested, main):
             differ.append("%s: GitLab merged %s, the checkers judged %s (%s)" % (
                 name, merged[:12], reviewed[:12], mr.get("web_url")))
         else:
-            differ += filter(None, [remote_main_problem(name, path, main, merged, mr.get("web_url"))])
+            differ += filter(None, [remote_main_problem(name, cfg, path, main, merged, mr.get("web_url"))])
     return differ
 
 
@@ -2635,22 +2732,25 @@ def revert_branch(tid):
 
 @contextlib.contextmanager
 def revert_worktree(name, cfg, path, main, record, tid):
-    """The branch revert/<ID> in a worktree of its own beside the main checkout `path`, made from the default branch
-    fetched just now and only when GitLab holds it as its head, with every commit of the range the merge step recorded
-    (`base` to `merged`) reverted, the newest first, without hooks and replace refs; a commit that changes nothing has
-    nothing to revert and is left out. Yields the worktree and its head;
-    the worktree and the local branch are removed after. MergeFailed when the fetch fails, GitLab holds another head, the
-    head no longer holds the merged commit, the range holds a merge commit, or a revert conflicts (its files named)."""
+    """The revert of the merge of a ticket in a worktree of a borrowed repo of `path`, so no setting of the project's repo
+    runs or shapes it: made from the default branch fetched just now from push_url and only when GitLab holds it as its
+    head, with every commit of the range the merge step recorded (`base` to `merged`) reverted, the newest first, as the
+    repo commits; a commit that changes nothing has nothing to revert and is left out. Yields the worktree and its head
+    once its tree is the tree of `base` but where a later commit, between `merged` and the head of GitLab, changed a
+    path; removed after. MergeFailed when the fetch fails, GitLab holds another head, the head no longer holds the merged
+    commit, the range holds a merge commit, a revert conflicts (its files named) or a path differs from `base` that no
+    later commit explains (both trees named)."""
     if "base" not in record:
         raise MergeFailed("%s: no range was recorded at its merge (merged before MAN-49); revert it by hand" % name)
     base, merged = record["base"], record["merged"]
-    failed = fetch_main(path, main)
-    if failed:
-        raise MergeFailed("%s: fetch of origin/%s for the revert failed: %s" % (name, main, failed))
-    held = default_head(gitlab_api(name, cfg), main)
-    if git(path, "rev-parse", "origin/" + main) != held:
-        raise MergeFailed("%s: origin/%s of the main checkout is not GitLab's head %s; no revert on it" % (name, main, held[:12]))
     with borrowed(path) as clean:
+        failed = fetch_main(clean, cfg, main, merged)
+        if failed:
+            raise MergeFailed("%s: fetch of origin/%s for the revert failed: %s" % (name, main, failed))
+        held = default_head(gitlab_api(name, cfg), main)
+        if git(clean, "rev-parse", "refs/remotes/origin/" + main) != held:
+            raise MergeFailed("%s: origin/%s fetched from push_url is not GitLab's head %s; no revert on it" % (
+                name, main, held[:12]))
         if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", merged, held]).returncode or \
                 subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", base, merged]).returncode:
             raise MergeFailed("%s: GitLab's %s %s does not hold the range %s..%s" % (name, main, held[:12], base[:12], merged[:12]))
@@ -2658,23 +2758,32 @@ def revert_worktree(name, cfg, path, main, record, tid):
             raise MergeFailed("%s: the range %s..%s holds a merge commit; revert it by hand" % (name, base[:12], merged[:12]))
         commits = [sha for sha in git(clean, "rev-list", "%s..%s" % (base, merged)).split()
                    if subprocess.run(["git", "-C", clean, "diff-tree", "--quiet", sha + "^", sha]).returncode]
-    branch = revert_branch(tid)
-    with tempfile.TemporaryDirectory() as tmp:
-        wt = os.path.join(tmp, name)
-        made = plain_git(path, "worktree", "add", "-q", "-B", branch, wt, held)
-        if made.returncode:
-            raise MergeFailed("%s: no worktree for %s: %s" % (name, branch, " ".join(made.stderr.split())[-300:]))
-        try:
-            for sha in commits:
-                reverted = plain_git(wt, "revert", "--no-edit", sha)
-                if reverted.returncode:
-                    files = git(wt, "diff", "--name-only", "--diff-filter=U").split()
-                    raise MergeFailed("%s: the revert of %s %s; nothing is pushed" % (name, sha[:12], (
-                        "conflicts in " + ", ".join(files)) if files else "failed, git says: " + " ".join(
-                        (reverted.stdout + reverted.stderr).split())[-300:]))
-            yield wt, git(wt, "rev-parse", "HEAD")
-        finally:
-            drop_worktree(path, wt, branch)
+        work, env = os.path.join(clean, "work"), identity(path)
+        failed, _ = clean_git(clean, "worktree", "add", "-q", "--detach", work, held)
+        if failed:
+            raise MergeFailed("%s: no worktree for the revert: %s" % (name, failed))
+        for sha in commits:
+            failed, _ = clean_git(work, "revert", "--no-edit", sha, env=env)
+            if failed:
+                files = git(work, "diff", "--name-only", "--diff-filter=U").split()
+                raise MergeFailed("%s: the revert of %s %s; nothing is pushed" % (name, sha[:12], (
+                    "conflicts in " + ", ".join(files)) if files else "failed, git says: " + failed))
+        head = git(work, "rev-parse", "HEAD")
+        differ = unexplained(clean, record, held, head)
+        if differ:
+            raise MergeFailed("%s: the reverting head %s holds the tree %s, not the tree %s of %s before the merge, in %s, "
+                              "which no later commit changed; nothing is pushed" % (
+                                  name, head[:12], git(clean, "rev-parse", head + "^{tree}")[:12],
+                                  git(clean, "rev-parse", base + "^{tree}")[:12], base[:12], ", ".join(differ)))
+        yield work, head
+
+
+def unexplained(clean, record, held, head):
+    """The paths where the tree of `head`, the reverting head, is not the tree of `base` and no later commit, between
+    `merged` and `held`, changed them: read in the borrowed repo `clean`, where no setting of a session reaches."""
+    def changed(old, new):
+        return set(git(clean, "diff-tree", "-r", "-z", "--name-only", "--no-renames", old, new).split("\0")) - {""}
+    return sorted(changed(record["base"], head) - changed(record["merged"], held))
 
 
 def revert_merge(c, t, run, repo, reason, deadline):
@@ -2724,8 +2833,8 @@ def push_new_branch(name, cfg, wt, branch, sha):
     an empty repo that borrows the objects of the worktree, without hooks, ending after FETCH_SECONDS. MergeFailed with
     git's error when the remote refuses it."""
     with borrowed(wt) as tmp:
-        failed, _ = remote_git(tmp, "-c", "core.hooksPath=/dev/null", "push", "-q", "--", cfg["push_url"],
-                               "%s:refs/heads/%s" % (sha, branch))
+        failed, _ = clean_git(tmp, "push", "-q", "--", cfg["push_url"], "%s:refs/heads/%s" % (sha, branch),
+                              seconds=FETCH_SECONDS)
     if failed:
         raise MergeFailed("%s: the push of %s to %s was refused: %s" % (name, sha[:12], branch, failed))
 
@@ -2743,63 +2852,55 @@ def revert_unreviewed(c, t, run, repo):
         return "revert %s" % e
 
 
-def fetch_main(path, main):
-    """Fetches origin/<main> into the checkout: '' or why not. A fetch is idempotent: one that fails is tried again every
+def fetch_main(clean, cfg, main, known):
+    """Fetches the default branch into the borrowed repo `clean` as origin/<main>: from push_url, which the owner wrote
+    into the contract, not from the origin of a checkout, a setting a session can change; `known`, a commit, is where the
+    fetch starts when the borrowed objects hold it, else it starts from nothing. '' or why not. A fetch is idempotent: one that fails is tried again every
     POLL_SECONDS until GITLAB_RETRY_MINUTES have passed, and the last reason is returned."""
     deadline = time.time() + GITLAB_RETRY_MINUTES * 60
     while True:
-        failed = fetch_main_once(path, main)
+        failed = fetch_main_once(clean, cfg, main, known)
         if not failed or time.time() >= deadline:
             return failed
         print("Fetch of origin/%s failed, again in %d s: %s" % (main, POLL_SECONDS, failed), file=sys.stderr, flush=True)
         time.sleep(POLL_SECONDS)
 
 
-def fetch_main_once(path, main):
-    """One fetch of origin/<main>: '' or why not."""
-    return remote_git(path, "fetch", "-q", "origin", main)[0]
+def fetch_main_once(clean, cfg, main, known):
+    """One fetch of origin/<main> into the borrowed repo `clean`: '' or why not."""
+    held = not subprocess.run(["git", "-C", clean, "cat-file", "-e", known + "^{commit}"], capture_output=True).returncode
+    return clean_git(clean, "fetch", "-q", *["--negotiation-tip=" + known] * held, "--", cfg["push_url"],
+                     "refs/heads/%s:refs/remotes/origin/%s" % (main, main), seconds=FETCH_SECONDS)[0]
 
 
-def remote_git(path, *args):
-    """One git call that reaches a remote: ('' or why it failed, git's error or no answer within FETCH_SECONDS; and its
-    output). git sets no timeout of its own; its process group is killed at the deadline, ssh included, and its output
-    goes to files, so no pipe a child still holds keeps the wait open."""
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as error:
-        proc = subprocess.Popen(["git", "-C", path] + list(args), stdin=subprocess.DEVNULL, stdout=out, stderr=error,
-                                start_new_session=True)
-        try:
-            code = proc.wait(timeout=FETCH_SECONDS)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            return "no answer within %d s" % FETCH_SECONDS, ""
-        out.seek(0)
-        error.seek(0)
-        failed = " ".join(error.read().decode(errors="replace").split())[:300] or "exit %d" % code if code else ""
-        return failed, out.read().decode(errors="replace").strip()
-
-
-def remote_main_problem(name, path, main, sha, url):
+def remote_main_problem(name, cfg, path, main, sha, url):
     """'' when origin/<main>, fetched just now, holds the commit; else whether it was read and found missing or not read."""
-    failed = fetch_main(path, main)
-    if failed:
-        return "%s: fetch of origin/%s failed: %s; whether it holds %s is unread (%s)" % (name, main, failed, sha[:12], url)
-    if subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", sha, "origin/" + main], capture_output=True).returncode:
-        return "%s: GitLab reports %s merged, origin/%s does not hold it (%s)" % (name, sha[:12], main, url)
+    with borrowed(path) as clean:
+        failed = fetch_main(clean, cfg, main, sha)
+        if failed:
+            return "%s: fetch of origin/%s failed: %s; whether it holds %s is unread (%s)" % (name, main, failed, sha[:12], url)
+        if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", sha, "refs/remotes/origin/" + main],
+                          capture_output=True).returncode:
+            return "%s: GitLab reports %s merged, origin/%s does not hold it (%s)" % (name, sha[:12], main, url)
     return ""
 
 
-def follow_default_branch(name, path, main):
-    """Fetches the default branch GitLab merged into and fast-forwards the main checkout to it: the script pushes no
-    default branch of a merge-request repo. '' or what stops it."""
-    failed = fetch_main(path, main)
-    if failed:
-        return "Repo %s: fetch of origin/%s for the main checkout failed: %s; bring it there by hand" % (name, main, failed)
-    if git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False) != main or subprocess.run(
-            ["git", "-C", path, "merge", "--ff-only", "-q", "origin/" + main], capture_output=True).returncode:
-        return "Repo %s: `%s` of the main checkout cannot be fast-forwarded to origin/%s; bring it there by hand" % (
-            name, main, main)
-    return ""
+def follow_default_branch(name, cfg, path, main):
+    """Fetches the default branch GitLab merged into and fast-forwards the main checkout to it, both through a borrowed
+    repo, so no setting of the repo runs: the script pushes no default branch of a merge-request repo. '' or what stops
+    it."""
+    with borrowed(path) as clean:
+        old = git(path, "rev-parse", "HEAD")
+        failed = fetch_main(clean, cfg, main, old) or keep_main(clean, path, main)
+        if failed:
+            return "Repo %s: fetch of origin/%s for the main checkout failed: %s; bring it there by hand" % (name, main, failed)
+        new = git(clean, "rev-parse", "refs/remotes/origin/" + main)
+        if git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False) == main and not subprocess.run(
+                ["git", "-C", clean, "merge-base", "--is-ancestor", old, new]).returncode and \
+                not move_checkout(clean, path, main, new):
+            return ""
+    return "Repo %s: `%s` of the main checkout cannot be fast-forwarded to origin/%s; bring it there by hand" % (
+        name, main, main)
 
 
 def take_up_merge(project, c, t):
@@ -2834,7 +2935,7 @@ def take_up_merge(project, c, t):
         wait_for_reset(e.sessions, str(e))
         sys.exit(5)
     merges = recorded_merges(run)
-    behind = [p for p in (follow_default_branch(name, path, main) for name, _, path in requested
+    behind = [p for p in (follow_default_branch(name, cfg, path, main) for name, cfg, path in requested
                           if merges.get(name, {}).get("merged")) if p]
     for i, (name, cfg, path) in enumerate(repos):
         if problems:

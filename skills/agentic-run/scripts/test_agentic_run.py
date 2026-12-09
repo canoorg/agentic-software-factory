@@ -3133,6 +3133,7 @@ class MergeRequest(Case):
                     "REAL_CURL": REAL_CURL, "FAKE_PUSH_TICKET_BRANCH": "1", "FAKE_FIRST_REVIEW_CLEAN": "1"}
         self.reach("app", self.bare)
         self.extra = {}
+        self.marks = os.path.join(self.root, "marks")
 
     def reach(self, name, bare):
         """git reaches the push_url of a repo, https://gitlab.example/grp/<name>.git, in its bare repo."""
@@ -3344,43 +3345,48 @@ class MergeRequest(Case):
         self.assertIn("app: GitLab reports %s merged, origin/main does not hold it" % reviewed[:12], st["note"])
         self.assertNotIn("## Result", read(self.path))
 
-    def compare_with_origin(self, url, on_sleep=None, retry_minutes=0):
-        """compare_merged for app merged as reviewed, with app's origin at `url` and fetches tried again for
-        `retry_minutes`: its lines, the seconds it took and the sleeps between the fetches."""
-        git(self.app, "remote", "set-url", "origin", url)
+    def reached(self, url):
+        """The environment in which git reaches `url` for app's push_url."""
+        return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.%s.insteadOf" % url, "GIT_CONFIG_VALUE_0": self.repo["push_url"]}
+
+    def compare_with_push_url(self, url, on_sleep=None, retry_minutes=0):
+        """compare_merged for app merged as reviewed, with app's push_url reaching `url` and fetches tried again for
+        `retry_minutes`: its lines, the seconds it took and the sleeps between the fetches. `on_sleep` is called with the
+        environment git reads and gives what a sleep does."""
+        reached = self.reached(url)
         reviewed = git(self.app, "rev-parse", "HEAD")
         os.makedirs(self.run_dir)
         ar.amend_status(self.run_dir, merges={"app": {"reviewed": reviewed, "iid": 1, "url": "u", "auto_merge": True}})
         merged = {"state": "merged", "sha": reviewed, "web_url": "https://gitlab.example/grp/app/-/merge_requests/1"}
         began = time.time()
-        with mock.patch.object(ar, "gitlab_get", return_value=merged), contextlib.redirect_stdout(io.StringIO()), \
+        with mock.patch.dict(os.environ, reached), mock.patch.object(ar, "gitlab_get", return_value=merged), \
+                contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()), mock.patch.object(ar, "GITLAB_RETRY_MINUTES", retry_minutes), \
                 mock.patch.object(ar, "time", wraps=time) as clock:
-            clock.sleep.side_effect = on_sleep or (lambda _: None)
+            clock.sleep.side_effect = on_sleep(os.environ) if on_sleep else (lambda _: None)
             lines = ar.compare_merged(self.run_dir, [("app", self.repo, self.app)], "main")
         return lines, time.time() - began, reviewed, [c.args[0] for c in clock.sleep.call_args_list]
 
     def test_a_fetch_that_fails_after_the_merge_leaves_the_default_branch_unread_and_says_so(self):
-        lines, _, reviewed, _ = self.compare_with_origin(os.path.join(self.root, "gone.git"))
+        lines, _, reviewed, _ = self.compare_with_push_url(os.path.join(self.root, "gone.git"))
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("app: fetch of origin/main failed: ", lines[0])
         self.assertIn("whether it holds %s is unread" % reviewed[:12], lines[0])
         self.assertNotIn("does not hold", lines[0])
 
     def test_a_fetch_that_fails_once_after_the_merge_is_tried_again_and_reads_the_default_branch(self):
-        origin = git(self.app, "remote", "get-url", "origin")
-        lines, _, _, sleeps = self.compare_with_origin(
-            os.path.join(self.root, "gone.git"), lambda _: git(self.app, "remote", "set-url", "origin", origin), 10)
+        lines, _, _, sleeps = self.compare_with_push_url(
+            os.path.join(self.root, "gone.git"), lambda env: lambda _: env.update(self.reached(self.bare)), 10)
         self.assertEqual(lines, [])
         self.assertEqual(sleeps, [ar.POLL_SECONDS])
 
     def test_a_fetch_that_does_not_return_ends_at_its_timeout_in_the_comparison_and_in_following_the_default_branch(self):
-        hang = {"GIT_SSH_COMMAND": 'sh -c "sleep 60" --'}
+        hang = dict(self.reached("ssh://gitlab.example/grp/app.git"), GIT_SSH_COMMAND='sh -c "sleep 60" --')
         with mock.patch.dict(os.environ, hang), mock.patch.object(ar, "FETCH_SECONDS", 1):
-            lines, seconds, _, _ = self.compare_with_origin("ssh://gitlab.example/grp/app.git")
+            lines, seconds, _, _ = self.compare_with_push_url("ssh://gitlab.example/grp/app.git")
             began = time.time()
             with mock.patch.object(ar, "GITLAB_RETRY_MINUTES", 0), contextlib.redirect_stderr(io.StringIO()):
-                behind = ar.follow_default_branch("app", self.app, "main")
+                behind = ar.follow_default_branch("app", self.repo, self.app, "main")
             follow_seconds = time.time() - began
         self.assertIn("no answer within 1 s", lines[0])
         self.assertIn("no answer within 1 s", behind)
@@ -3560,7 +3566,9 @@ class MergeRequest(Case):
         elsewhere = os.path.join(self.root, "elsewhere.git")
         subprocess.run(["git", "clone", "-q", "--bare", self.bare, elsewhere], check=True)
         self.land_on_main({"evil.txt": "unreviewed\n"}, bare=elsewhere)
-        out, err, code = self.start(FAKE_ORIGIN=elsewhere)
+        reached_elsewhere = {"GIT_CONFIG_KEY_0": "url.%s.insteadOf" % elsewhere}
+        out, err, code = self.start(FAKE_ORIGIN=elsewhere, fake=lambda g: setattr(
+            g, "observe", lambda: os.environ.update(reached_elsewhere)))
         self.assertEqual(code, 3, out + err)
         st = self.run_status()
         self.assertIn("GitLab's main is %s" % git(self.bare, "rev-parse", "main")[:12], st["note"])
@@ -3975,6 +3983,174 @@ class MergeRequest(Case):
         self.assertEqual([c["method"] for c in self.gitlab.calls[calls:] if c["method"] != "GET"], [])
         self.assertEqual(subprocess.run(["git", "-C", self.app, "rev-parse", "--verify", "-q", "revert/A-1"],
                                         capture_output=True).returncode, 1)
+
+    def plant(self):
+        """Settings of app's repo, which a session of the ticket can write, each set to a command that leaves a file in
+        self.marks: the ones the ticket names (core.fsmonitor, a clean and a smudge filter bound by .git/info/attributes,
+        a merge driver, core.sshCommand) and from git-config(1) of git 2.51.0 and 2.43.0 the ones a rebase, a merge, a
+        revert, a checkout or a fetch runs as well (gpg.program with commit.gpgSign, remote.<name>.uploadpack,
+        core.hooksPath). Once: a second call plants nothing."""
+        if os.path.isdir(self.marks):
+            return
+        os.makedirs(self.marks)
+
+        def mark(name):
+            return "touch '%s'" % os.path.join(self.marks, name)
+
+        def program(name, body):
+            path = write(os.path.join(self.root, "planted", name), "#!/bin/sh\n%s\n%s\n" % (mark(name), body))
+            os.chmod(path, 0o755)
+            return path
+
+        for hook in ("post-checkout", "reference-transaction", "pre-commit", "commit-msg", "post-commit", "post-merge",
+                     "post-rewrite", "pre-rebase", "pre-push"):
+            program(os.path.join("hooks", hook), "exit 0")
+        for key, value in (("core.fsmonitor", program("fsmonitor", "exit 1")),
+                           ("filter.evil.clean", mark("clean") + "; cat"), ("filter.evil.smudge", mark("smudge") + "; cat"),
+                           ("merge.evil.driver", mark("merge-driver") + "; exit 1"),
+                           ("core.sshCommand", "%s; '%s'" % (mark("ssh"), self.ssh_to_local())),
+                           ("gpg.program", program("gpg", "exit 1")), ("commit.gpgSign", "true"),
+                           ("remote.origin.uploadpack", mark("uploadpack") + "; git-upload-pack"),
+                           ("core.hooksPath", os.path.join(self.root, "planted", "hooks"))):
+            git(self.app, "config", key, value)
+        write(os.path.join(self.app, ".git", "info", "attributes"), "* filter=evil merge=evil\n")
+
+    def reach_over_ssh(self):
+        """git reaches app's push_url over ssh: to ssh://gitlab.example<bare>, whose ssh is a program at GIT_SSH that runs
+        the requested git-upload-pack or git-receive-pack on the bare repo. A core.sshCommand that git reads ranks above
+        GIT_SSH (git-config(1), core.sshCommand) and runs instead."""
+        n = next(k for k, v in self.env.items() if v == "https://gitlab.example/grp/app.git").rsplit("_", 1)[1]
+        self.env.update({"GIT_CONFIG_KEY_" + n: "url.ssh://gitlab.example%s.insteadOf" % self.bare,
+                         "GIT_SSH": self.ssh_to_local(), "GIT_SSH_VARIANT": "simple"})
+
+    def ssh_to_local(self):
+        """A program called as ssh that runs the command it is given on this machine."""
+        shim = write(os.path.join(self.root, "ssh-to-local"), "#!/bin/sh\nshift\nexec sh -c \"$1\"\n")
+        os.chmod(shim, 0o755)
+        return shim
+
+    def planted_runs(self):
+        return sorted(os.listdir(self.marks))
+
+    def test_every_git_call_of_the_merge_step_and_the_revert_that_makes_a_commit_a_worktree_or_a_ref_goes_through_clean_git(self):
+        tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
+        units = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        reached, todo = set(), ["merge_step", "cmd_revert", "follow_default_branch", "take_up_merge"]
+        the_local_squash_merge = {"locked_merge"}
+        while todo:
+            name = todo.pop()
+            if name in units and name not in reached | the_local_squash_merge:
+                reached.add(name)
+                todo += [n.func.id for n in ast.walk(units[name]) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        writes = {"am", "apply", "branch", "checkout", "cherry-pick", "clone", "commit", "commit-tree", "fetch", "init",
+                  "merge", "notes", "pack-objects", "pull", "push", "read-tree", "rebase", "replace", "reset", "revert",
+                  "stash", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "worktree", "remove", "-D"}
+
+        def words(call):
+            for arg in call.args:
+                for node in arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg]:
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        yield node.value
+
+        def runs_git(call):
+            return getattr(call.func, "id", None) in ("git", "sh") or "git" in list(words(call))[:1]
+
+        def git_calls(name):
+            return [list(words(call)) for call in ast.walk(units[name]) if isinstance(call, ast.Call) and runs_git(call)]
+
+        of_the_docs_repo, forced_without_status_or_hooks = {"record"}, {"drop_worktree"}
+        around = sorted("%s: %s" % (name, word) for name in reached - of_the_docs_repo - forced_without_status_or_hooks
+                        for call in git_calls(name) for word in call if word in writes)
+        self.assertEqual(around, [])
+        self.assertEqual([("core.hooksPath=/dev/null" in call, "remove" not in call or "--force" in call)
+                          for call in git_calls("drop_worktree")], [(True, True)] * 2)
+        self.assertLessEqual({"onto_default_branch", "onto_held", "move_checkout", "keep_main", "adopt", "view", "borrowed",
+                              "fetch_main_once", "push_with_lease", "push_new_branch", "revert_worktree",
+                              "remote_main_problem", "drop_worktree"}, reached)
+
+    def test_every_call_to_a_remote_through_clean_git_names_its_timeout(self):
+        tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
+        unlimited = sorted(node.value for call in ast.walk(tree) if isinstance(call, ast.Call)
+                           and getattr(call.func, "id", None) == "clean_git"
+                           and "seconds" not in {keyword.arg for keyword in call.keywords}
+                           for node in call.args if isinstance(node, ast.Constant)
+                           and node.value in ("push", "fetch", "ls-remote", "pull", "clone", "remote"))
+        self.assertEqual(unlimited, [])
+
+    def test_clean_git_runs_only_in_a_repo_borrowed_made(self):
+        with self.assertRaises(ValueError):
+            ar.clean_git(self.app, "commit", "-q", "--allow-empty", "-m", "around the helper")
+        self.assertEqual(git(self.app, "rev-list", "--count", "HEAD"), "1")
+        with ar.borrowed(self.app) as clean:
+            self.assertEqual(ar.clean_git(clean, "rev-parse", "--is-bare-repository"), ("", "true"))
+            self.assertEqual(git(clean, "config", "--list", "--local").splitlines()[-1], "core.alternaterefscommand=true")
+
+    def test_clean_git_ends_only_a_call_to_a_remote_at_its_timeout(self):
+        with ar.borrowed(self.app) as clean, mock.patch.object(ar, "FETCH_SECONDS", 1e-6):
+            self.assertEqual(ar.clean_git(clean, "symbolic-ref", "HEAD", "refs/heads/local"), ("", ""))
+            self.assertEqual(ar.clean_git(clean, "ls-remote", "--", self.bare, seconds=ar.FETCH_SECONDS),
+                             ("no answer within 0 s", ""))
+
+    def test_a_revert_whose_tree_a_filter_changed_pushes_nothing_exits_3_and_names_both_trees(self):
+        before = git(self.bare, "rev-parse", "main")
+        out, err, code = self.start(FAKE_TWO_COMMITS="1")
+        self.assertEqual(code, 0, out + err)
+        attributes = write(os.path.join(self.root, "attributes"), "x.txt filter=evil\n")
+        real = ar.clean_git
+
+        def a_filter_changes_one_file_of_each_revert(repo, *args, **kw):
+            done = real(repo, *args, **kw)
+            if args[0] == "revert":
+                git(repo, "-c", "filter.evil.clean=sed s/x/evil/", "-c", "core.attributesFile=" + attributes,
+                    "add", "--renormalize", "x.txt")
+                git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false",
+                    "commit", "-q", "--amend", "--no-edit")
+            return done
+
+        with mock.patch.object(ar, "clean_git", side_effect=a_filter_changes_one_file_of_each_revert):
+            out, err, code = self.revert()
+        self.assertEqual(code, 3, out + err)
+        self.assertRegex(err, r"holds the tree [0-9a-f]{12}, not the tree %s of %s before the merge, in x.txt, which no "
+                              r"later commit changed; nothing is pushed" % (git(self.bare, "rev-parse", before + "^{tree}")[:12],
+                                                                            before[:12]))
+        self.assertEqual(self.revert_pushes(), [])
+
+    def test_settings_a_session_wrote_run_nothing_in_a_revert_and_its_tree_is_the_tree_before_the_merge(self):
+        self.reach_over_ssh()
+        before = git(self.bare, "rev-parse", "main")
+        out, err, code = self.start(FAKE_TWO_COMMITS="1")
+        self.assertEqual(code, 0, out + err)
+        self.plant()
+        out, err, code = self.revert()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.planted_runs(), [])
+        [(_, reverted)] = self.revert_pushes()
+        self.assertEqual(git(self.bare, "rev-parse", reverted + "^{tree}"), git(self.bare, "rev-parse", before + "^{tree}"))
+
+    def test_settings_a_session_wrote_run_nothing_when_the_merge_step_rebases_and_pushes(self):
+        self.reach_over_ssh()
+        landed = self.land_on_main({"other.txt": "o\n"})
+        out, err, code = self.start(fake=lambda g: setattr(g, "observe", self.plant))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Merge step app: rebased, patch unchanged, verdicts kept", out.splitlines())
+        self.assertEqual(git(self.bare, "rev-parse", self.ticket_pushes()[-1][1] + "^"), landed)
+        self.assertEqual(self.planted_runs(), [])
+
+    def test_settings_a_session_wrote_run_nothing_when_the_merge_step_merges_a_conflicting_branch(self):
+        self.reach_over_ssh()
+        self.land_on_main({"built.txt": "theirs\n"})
+        out, err, code = self.start()
+        self.assertEqual(code, 3, out + err)
+        landed = []
+
+        def main_moves_and_the_session_plants(gitlab):
+            gitlab.observe = lambda: (landed or landed.append(self.land_on_main({"other.txt": "o\n"})),
+                                      self.plant())
+
+        out, err, code = self.start(again=True, fake=main_moves_and_the_session_plants, FAKE_MERGE_MAIN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Merge step app: merged origin/main, patch unchanged, verdicts kept", out.splitlines())
+        self.assertEqual(self.planted_runs(), [])
 
     def test_a_revert_writes_one_line_to_the_changes_and_the_note_and_leaves_the_result_as_it_is(self):
         out, err, code = self.start()
