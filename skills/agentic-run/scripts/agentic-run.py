@@ -6,6 +6,7 @@
   start  <project> <ID> [--model X] [--no-merge]     Ralph loop for one ticket, then merge
   gate   <project> <ID>                              after the push: done when the pipeline of the pushed commit is green
   pipeline <project> <ID> [--trace JOB]              the newest pipeline of the pushed ticket branch per repo, its jobs
+  revert <project> <ID> --reason TEXT [--repo NAME] take the merge of a ticket back through a merge request revert/<ID>
   record <project> <ID> <status> [--note TEXT]       set a ticket's running state by hand
   result <project> [ID ...]                          rewrite the Result section of done tickets
   capacity <project>                                 free lanes right now (memory, load, running runs)
@@ -30,6 +31,8 @@ A repo with "merge": "request" in the contract is merged by GitLab through a mer
 commit; `start` on a ticket in waiting-for-merge takes up that wait and starts no session. The merge requests of a ticket
 go through the merge step one after the other (merge_order), each under the lock merge-<repo>; a branch behind the
 default branch is rebased there and pushed with a lease on the reviewed commit, the one forced push of the workflow.
+No merge step opens on a default branch whose newest pipeline failed (exit 4) but a fix ticket's and a revert's; a commit
+GitLab merged that is not the reviewed one is reverted by the script, which prints FIX TICKET NEEDED <ID>.
 Aborted means a session itself failed (usage limit, API, CLI). That says nothing about the ticket.
 Names from before the move to English (contract and header keys, statuses, run file names) stop the command
 with exit code 4; migrate_english.py converts a project.
@@ -73,6 +76,7 @@ SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance",
 POLL_SECONDS = 15
 GATE_MINUTES = 180
 MERGE_MINUTES = 60
+PIPELINE_APPEARS_SECONDS = 120
 FETCH_SECONDS = 120
 GITLAB_RETRY_MINUTES = 10
 QUIET_MINUTES = 15
@@ -136,16 +140,20 @@ LEGACY_FILES = ("akzeptanz.json", "ergebnis.json")
 
 
 class Refused(SystemExit):
-    """An exit that refuses before a run does anything; `start` records its cause and the names it holds."""
+    """An exit that refuses before a run does anything; `start` records its cause and the names it holds. Its text is the
+    message die() printed."""
 
-    def __init__(self, code, cause, named):
+    def __init__(self, code, cause, named, message):
         super().__init__(code)
-        self.cause, self.named = cause, list(named)
+        self.cause, self.named, self.message = cause, list(named), message
+
+    def __str__(self):
+        return self.message
 
 
 def die(msg, code=1, cause="", named=()):
     print("ERROR: " + msg, file=sys.stderr)
-    raise Refused(code, cause, named)
+    raise Refused(code, cause, named, msg)
 
 
 def stamp():
@@ -281,6 +289,10 @@ def load_contract(project):
             ("repos.%s.promoted_by" % name, cfg.get("promoted_by", [])) for name, cfg in c["repos"].items()]:
         if not isinstance(names, list) or not all(isinstance(n, str) and n in c["repos"] for n in names):
             die("Contract key '%s' must be a list of repo names of the contract" % key, 4)
+    for name, cfg in c["repos"].items():
+        for other in [n for n in cfg.get("promoted_by", []) if not requests_merge(c["repos"][n])]:
+            die("Repo %s is named in promoted_by of %s and does not carry \"merge\": \"request\": a promotion that follows "
+                "a push of the master is held by no merge lock" % (other, name), 4)
     c["lanes"] = dict(LANES, **c.get("lanes", {}))
     for name, cfg in c["repos"].items():
         if cfg.get("checklist") == "kern":
@@ -2091,15 +2103,21 @@ def merge_message(t, res):
     return "%s: %s" % (t["id"], re.sub(r"^%s\s*:\s*" % re.escape(t["id"]), "", text))
 
 
-def recorded_merges(run):
-    """The merge requests of a run as status.json holds them under `merges`, per repo: reviewed commit, iid, address,
-    merged commit."""
-    return (load_json(os.path.join(run, "status.json")) or {}).get("merges") or {}
+def recorded_merges(run, kind="merges"):
+    """The merge requests of a run as status.json holds them, per repo: under `merges` those of the ticket (reviewed
+    commit, iid, address, the default branch before the merge as `base`, merged commit), under `reverts` those of its
+    revert (the reverting commit as `sha`, iid, address, merged commit)."""
+    return (load_json(os.path.join(run, "status.json")) or {}).get(kind) or {}
 
 
-def note_merge(run, name, **fields):
-    merges = recorded_merges(run)
-    amend_status(run, merges=dict(merges, **{name: dict(merges.get(name, {}), **fields)}))
+def note_merge(run, name, kind="merges", **fields):
+    merges = recorded_merges(run, kind)
+    amend_status(run, **{kind: dict(merges, **{name: dict(merges.get(name, {}), **fields)})})
+
+
+def forget_auto_merge(run, name, kind):
+    merges = recorded_merges(run, kind)
+    amend_status(run, **{kind: dict(merges, **{name: {k: v for k, v in merges[name].items() if k != "auto_merge"}})})
 
 
 def merge_request_url(name, cfg, iid):
@@ -2157,38 +2175,109 @@ def shown_head(url, mr, sha, deadline):
     return mr
 
 
+class UnreviewedMerge(MergeFailed):
+    """GitLab merged another commit than the reviewed one; the text says what the script's revert of it did."""
+
+
 def merge_step(project, c, t, run, repo, wt_of, rounds):
-    """The merge step of one repo of the ticket: under its merge locks, after the promotions into it ended, the ticket
-    branch brought onto the default branch of the remote, auto-merge set on the reviewed commit, the merge awaited and
-    compared. True when merged (or nothing to merge), False when a wait reached the deadline of merge_minutes; MergeFailed
-    when GitLab does not merge it or the branch cannot be brought onto the default branch."""
+    """The merge step of one repo of the ticket: under its merge locks, on a default branch whose newest pipeline did not
+    fail (a fix ticket excepted), after the promotions into it ended, the ticket branch brought onto the default branch of
+    the remote, auto-merge set on the reviewed commit, the merge awaited and compared. True when merged (or nothing to
+    merge), False when a wait reached the deadline of merge_minutes, after auto-merge was cancelled; MergeFailed when
+    GitLab does not merge it or the branch cannot be brought onto the default branch, UnreviewedMerge when GitLab merged
+    another commit, which is then reverted; exit 4 on a red default branch, 3 when the cancel at the deadline is refused."""
     name, cfg, _ = repo
     record = recorded_merges(run).get(name)
-    if not record or record.get("merged"):
+    if not record or record.get("merged") == record["reviewed"]:
         return True
+    if record.get("merged"):
+        raise UnreviewedMerge(unreviewed_line(name, record, unended_revert(run, name)))
     main = c.get("main_branch", "main")
     deadline = time.time() + float(c.get("merge_minutes", MERGE_MINUTES)) * 60
     locks = merge_locks(project, c, name, t["id"], deadline, lambda waits: note_event(run, "waiting-for-lock", rounds, waits))
     if locks is None:
         return False
     try:
-        if "auto_merge" not in record and not (
-                promotions_ended(run, c, name, cfg, main, deadline)
-                and onto_default_branch(project, c, t, run, repo, wt_of, rounds)
-                and arm(run, name, cfg, deadline)):
-            return False
+        if "auto_merge" not in record:
+            if not promotions_ended(run, c, name, cfg, main, deadline):
+                return False
+            red = "" if is_fix(t) else red_default_branch(name, cfg, main, deadline)
+            if red is None:
+                return False
+            if red:
+                die("Merge step %s: the newest pipeline of %s, %s, failed; no merge step opens there until a revert or a "
+                    "fix ticket (title `Fix:`) merged" % (name, main, red), 4, "red-default-branch", [name])
+            if not (onto_default_branch(project, c, t, run, repo, wt_of, rounds) and arm(run, name, cfg, main, deadline)):
+                return False
         try:
             if not await_merge(run, name, cfg, main, deadline):
+                disarm_at_deadline(run, name, cfg, "merges")
                 return False
         except MergeFailed as e:
             raise MergeFailed("; ".join(filter(None, [str(e), disarmed(name, cfg, record["iid"])]))) from e
         problems = compare_merged(run, [repo], main)
+        record = recorded_merges(run)[name]
+        if record.get("merged") not in (None, record["reviewed"]):
+            raise UnreviewedMerge(unreviewed_line(name, record, revert_unreviewed(c, t, run, repo)))
         if problems:
             raise MergeFailed("; ".join(problems))
         return True
     finally:
         for lock in locks:
             lock.release()
+
+
+def unreviewed_line(name, record, revert):
+    return "%s: GitLab merged %s, the checkers judged %s; %s" % (name, record["merged"][:12], record["reviewed"][:12], revert)
+
+
+def unended_revert(run, name):
+    """What the revert of an unreviewed merge left when a command ended inside it, read from its record."""
+    done = recorded_merges(run, "reverts").get(name, {})
+    if done.get("merged"):
+        return "revert %s merged" % done.get("url")
+    return "the revert of the script did not end%s; take it back by hand" % (": " + done["url"] if done.get("url") else "")
+
+
+def red_default_branch(name, cfg, main, deadline):
+    """The newest pipeline of the default branch, once it ended, as `<id> <address>` when it failed; '' when it did not or
+    the branch has none; None at the deadline. Asked every POLL_SECONDS while it has not ended, and while it is not of the
+    head (GitLab creates the pipeline of a merge a moment after it), the latter no longer than PIPELINE_APPEARS_SECONDS:
+    a head GitLab runs no pipeline for (`[skip ci]`, workflow rules) gets none."""
+    api, first = gitlab_api(name, cfg), time.time()
+    while True:
+        found = gitlab_get("%s/pipelines?ref=%s&order_by=id&sort=desc&per_page=1" % (api, urllib.parse.quote(main, safe="")))
+        newest = found[0] if found else {}
+        if not newest:
+            return ""
+        ended = newest.get("status") in ENDED_PIPELINE
+        if ended and (newest.get("sha") == default_head(api, main) or time.time() - first >= PIPELINE_APPEARS_SECONDS):
+            return "%s %s" % (newest.get("id"), newest.get("web_url", "")) if newest.get("status") == "failed" else ""
+        if time.time() >= deadline:
+            return None
+        print("Merge step %s: waits for %s" % (name, "pipeline %s %s %s of %s" % (
+            newest.get("id"), newest.get("status"), newest.get("web_url", ""), main) if not ended else
+            "the pipeline of the head of %s" % main), flush=True)
+        time.sleep(POLL_SECONDS)
+
+
+def disarm_at_deadline(run, name, cfg, kind):
+    """A merge step that reaches its deadline takes back the auto-merge it set, before its merge locks end, so GitLab
+    merges nothing outside them; the record forgets it and the next `start` sets it again. A merge request GitLab merged
+    or merges right now keeps `auto_merge` in the record, so the next `start` awaits and compares it. What was done, as
+    one line. Exit 3 naming the merge request when GitLab refuses the cancel: it may still merge, and the record keeps
+    `auto_merge`."""
+    record = recorded_merges(run, kind)[name]
+    try:
+        cancelled = cancel_auto_merge(name, cfg, record["iid"])
+    except MergeFailed as e:
+        die("Merge step %s: at the deadline the cancel of auto-merge on %s was refused, it may still merge: %s" % (
+            name, record.get("url"), e), 3, "cancel-refused", [name])
+    state = "" if cancelled else gitlab_get(merge_request_url(name, cfg, record["iid"])).get("state")
+    if state in ("merged", "locked"):
+        return "GitLab shows it %s" % state
+    forget_auto_merge(run, name, kind)
+    return "auto-merge cancelled" if cancelled else "auto-merge was not set"
 
 
 def merge_locks(project, c, name, owner, deadline, waiting):
@@ -2215,8 +2304,9 @@ def merge_locks(project, c, name, owner, deadline, waiting):
 def promotions_ended(run, c, name, cfg, main, deadline):
     """True once no repo of `promoted_by` may still push a promotion (running_promotion); asked every POLL_SECONDS, False
     at the deadline."""
+    unpiped = {}
     while True:
-        running = running_promotion(run, c, cfg, main)
+        running = running_promotion(run, c, cfg, main, unpiped)
         if not running:
             return True
         if time.time() >= deadline:
@@ -2225,11 +2315,13 @@ def promotions_ended(run, c, name, cfg, main, deadline):
         time.sleep(POLL_SECONDS)
 
 
-def running_promotion(run, c, cfg, main):
+def running_promotion(run, c, cfg, main, unpiped):
     """The first repo of `promoted_by` that may still push a promotion, with why; '' when none. One may while a merge
     request of another run is set to auto-merge on it and GitLab has not merged it yet (a merge step that reached its
     deadline released its locks, not the merge request), while the newest pipeline of its default branch has not ended,
-    and while its head has no pipeline yet (a merge whose pipeline GitLab has still to create)."""
+    and while its head has no pipeline yet (a merge whose pipeline GitLab has still to create), but no longer than
+    PIPELINE_APPEARS_SECONDS from the first read of that head in `unpiped`: a head GitLab runs no pipeline for (`[skip
+    ci]`, workflow rules) gets none."""
     ref = urllib.parse.quote(main, safe="")
     for other in cfg.get("promoted_by", []):
         armed = armed_merge(run, other, c["repos"][other])
@@ -2238,22 +2330,25 @@ def running_promotion(run, c, cfg, main):
         api = gitlab_api(other, c["repos"][other])
         head = default_head(api, main)
         found = gitlab_get("%s/pipelines?ref=%s&sha=%s&order_by=id&sort=desc&per_page=1" % (api, ref, head))
-        if not found:
+        if not found and time.time() - unpiped.setdefault((other, head), time.time()) < PIPELINE_APPEARS_SECONDS:
             return "%s: no pipeline yet for %s of %s" % (other, head[:12], main)
+        if not found:
+            continue
         if found[0].get("status") not in ENDED_PIPELINE:
             return "%s: pipeline %s %s %s" % (other, found[0].get("id"), found[0].get("status"), found[0].get("web_url", ""))
     return ""
 
 
 def armed_merge(run, name, cfg):
-    """The address of a merge request of repo `name` that another run set to auto-merge and GitLab still may merge
-    (opened with auto-merge, or locked while it merges); '' when none."""
+    """The address of a merge request of repo `name`, of a ticket or of its revert, that another run set to auto-merge and
+    GitLab still may merge (opened with auto-merge, or locked while it merges); '' when none."""
     for _, st in other_runs(run):
-        record = (st.get("merges") or {}).get(name)
-        if isinstance(record, dict) and record.get("auto_merge") and not record.get("merged"):
-            mr = gitlab_get(merge_request_url(name, cfg, record["iid"]))
-            if mr.get("state") == "locked" or (mr.get("state") == "opened" and mr.get("merge_when_pipeline_succeeds")):
-                return mr.get("web_url") or str(record["iid"])
+        for kind in ("merges", "reverts"):
+            record = (st.get(kind) or {}).get(name)
+            if isinstance(record, dict) and record.get("auto_merge") and not record.get("merged"):
+                mr = gitlab_get(merge_request_url(name, cfg, record["iid"]))
+                if mr.get("state") == "locked" or (mr.get("state") == "opened" and mr.get("merge_when_pipeline_succeeds")):
+                    return mr.get("web_url") or str(record["iid"])
     return ""
 
 
@@ -2327,16 +2422,20 @@ def onto_held(wt, held, message):
     `held` merged into it, which keeps a resolution an earlier merge of the default branch holds (a rebase drops that
     merge commit and replays the conflict). ('rebased' or 'merged', ''), or ('', the end of git's output of the merge)
     when both fail, and then the worktree is as before."""
-    run_git = ["git", "-C", wt, "-c", "core.hooksPath=/dev/null"]
-    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")
-    if not subprocess.run(run_git + ["rebase", "-q", held], capture_output=True, env=env).returncode:
+    if not plain_git(wt, "rebase", "-q", held).returncode:
         return "rebased", ""
     subprocess.run(["git", "-C", wt, "rebase", "--abort"], capture_output=True)
-    merged = subprocess.run(run_git + ["merge", "-q", "-m", message, held], capture_output=True, text=True, env=env)
+    merged = plain_git(wt, "merge", "-q", "-m", message, held)
     if not merged.returncode:
         return "merged", ""
     subprocess.run(["git", "-C", wt, "merge", "--abort"], capture_output=True)
     return "", " ".join((merged.stdout + merged.stderr).split())[-300:]
+
+
+def plain_git(wt, *args):
+    """A git call in a worktree without hooks and replace refs, which a session can set; the finished process."""
+    return subprocess.run(["git", "-C", wt, "-c", "core.hooksPath=/dev/null"] + list(args), capture_output=True, text=True,
+                          env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
 
 
 def patch_id(repo, base, head):
@@ -2400,13 +2499,16 @@ def push_with_lease(name, cfg, wt, branch, sha, expected):
                                  "unread (%s)" % unread if unread else listed.split("\t")[0][:12] or "no branch", failed))
 
 
-def arm(run, name, cfg, deadline):
+def arm(run, name, cfg, main, deadline):
     """Sets auto-merge on the merge request of the repo, bound by `sha` to the reviewed commit, once GitLab shows that
-    commit as its head after a rebase. False when it does not show it by the deadline."""
+    commit as its head after a rebase, and records GitLab's head of the default branch as `base`: a fast-forward merges
+    only onto it, and the locks keep it from moving, so it is the default branch before the merge. False when GitLab does
+    not show the reviewed commit by the deadline."""
     record = recorded_merges(run)[name]
     url = merge_request_url(name, cfg, record["iid"])
     if "rebased_from" in record and shown_head(url, gitlab_get(url), record["reviewed"], deadline).get("sha") != record["reviewed"]:
         return False
+    note_merge(run, name, base=default_head(gitlab_api(name, cfg), main))
     answer = gitlab_write("PUT", url + "/merge", {"sha": record["reviewed"], "auto_merge": True})
     note_merge(run, name, auto_merge=bool(answer.get("merge_when_pipeline_succeeds")))
     print("Merge request %s: %s auto-merge on %s" % (name, record.get("url"), record["reviewed"][:12]))
@@ -2438,13 +2540,14 @@ def refused_merge(mr, record, main):
     return reason + ("; " + mr["merge_error"] if mr.get("merge_error") else "")
 
 
-def await_merge(run, name, cfg, main, deadline):
-    """Asks the merge request of the repo every POLL_SECONDS until GitLab merged it, at most until the deadline. True when
-    merged, False at the deadline; MergeFailed when GitLab does not merge it. A branch pipeline that failed while another
-    ticket was between its first and its last merge is run again once, and the wait goes on."""
-    url = merge_request_url(name, cfg, recorded_merges(run)[name]["iid"])
+def await_merge(run, name, cfg, main, deadline, kind="merges"):
+    """Asks the merge request of the repo (of the ticket, or of its revert by `kind`) every POLL_SECONDS until GitLab
+    merged it, at most until the deadline. True when merged, False at the deadline; MergeFailed when GitLab does not
+    merge it. A branch pipeline that failed while another ticket was between its first and its last merge is run again
+    once, and the wait goes on."""
+    url = merge_request_url(name, cfg, recorded_merges(run, kind)[name]["iid"])
     while True:
-        mr, record = gitlab_get(url), recorded_merges(run)[name]
+        mr, record = gitlab_get(url), recorded_merges(run, kind)[name]
         if mr.get("state") == "merged":
             return True
         refusal = refused_merge(mr, record, main)
@@ -2452,7 +2555,7 @@ def await_merge(run, name, cfg, main, deadline):
         other = "" if not refusal or "rerun" in record else failed_between_merges(run, pipeline)
         if other:
             gitlab_write("POST", "%s/pipelines/%s/retry" % (gitlab_api(name, cfg), pipeline["id"]), {})
-            note_merge(run, name, rerun=pipeline["id"])
+            note_merge(run, name, kind, rerun=pipeline["id"])
             print("Merge step %s: branch pipeline %s failed while %s was between its merges, run again" % (
                 name, pipeline["id"], other), flush=True)
         elif refusal:
@@ -2464,18 +2567,23 @@ def await_merge(run, name, cfg, main, deadline):
 
 def disarmed(name, cfg, iid):
     """Takes auto-merge back from the merge request of a ticket that fails after its merge step set it, so GitLab merges
-    nothing of it later (after a retried job) and no promoted repo waits for it; asked once, as no write is repeated.
-    The line that says whether it worked, short so the cut of the note keeps it; '' when the merge request is not set to
-    auto-merge."""
+    nothing of it later (after a retried job) and no promoted repo waits for it. The line that says whether it worked,
+    short so the cut of the note keeps it; '' when the merge request is not set to auto-merge."""
+    try:
+        return "auto-merge of !%s cancelled" % iid if cancel_auto_merge(name, cfg, iid) else ""
+    except MergeFailed as e:
+        return "auto-merge of !%s may still merge, its cancel failed: %s" % (iid, e)
+
+
+def cancel_auto_merge(name, cfg, iid):
+    """Cancels auto-merge on a merge request GitLab holds as opened and set to auto-merge; asked once, as no write is
+    repeated. True when cancelled, False when it was not set; MergeFailed when GitLab refuses the cancel."""
     url = merge_request_url(name, cfg, iid)
     mr = gitlab_get(url)
     if mr.get("state") != "opened" or not mr.get("merge_when_pipeline_succeeds"):
-        return ""
-    try:
-        gitlab_write("POST", url + "/cancel_auto_merge", {})
-        return "auto-merge of !%s cancelled" % iid
-    except MergeFailed as e:
-        return "auto-merge of !%s may still merge, its cancel failed: %s" % (iid, e)
+        return False
+    gitlab_write("POST", url + "/cancel_auto_merge", {})
+    return True
 
 
 def failed_between_merges(run, pipeline):
@@ -2518,6 +2626,121 @@ def compare_merged(run, requested, main):
         else:
             differ += filter(None, [remote_main_problem(name, path, main, merged, mr.get("web_url"))])
     return differ
+
+
+def revert_branch(tid):
+    """The branch that takes the merge of a ticket back, in every repo of it."""
+    return "revert/" + tid
+
+
+@contextlib.contextmanager
+def revert_worktree(name, cfg, path, main, record, tid):
+    """The branch revert/<ID> in a worktree of its own beside the main checkout `path`, made from the default branch
+    fetched just now and only when GitLab holds it as its head, with every commit of the range the merge step recorded
+    (`base` to `merged`) reverted, the newest first, without hooks and replace refs; a commit that changes nothing has
+    nothing to revert and is left out. Yields the worktree and its head;
+    the worktree and the local branch are removed after. MergeFailed when the fetch fails, GitLab holds another head, the
+    head no longer holds the merged commit, the range holds a merge commit, or a revert conflicts (its files named)."""
+    if "base" not in record:
+        raise MergeFailed("%s: no range was recorded at its merge (merged before MAN-49); revert it by hand" % name)
+    base, merged = record["base"], record["merged"]
+    failed = fetch_main(path, main)
+    if failed:
+        raise MergeFailed("%s: fetch of origin/%s for the revert failed: %s" % (name, main, failed))
+    held = default_head(gitlab_api(name, cfg), main)
+    if git(path, "rev-parse", "origin/" + main) != held:
+        raise MergeFailed("%s: origin/%s of the main checkout is not GitLab's head %s; no revert on it" % (name, main, held[:12]))
+    with borrowed(path) as clean:
+        if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", merged, held]).returncode or \
+                subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", base, merged]).returncode:
+            raise MergeFailed("%s: GitLab's %s %s does not hold the range %s..%s" % (name, main, held[:12], base[:12], merged[:12]))
+        if git(clean, "rev-list", "--merges", "%s..%s" % (base, merged)):
+            raise MergeFailed("%s: the range %s..%s holds a merge commit; revert it by hand" % (name, base[:12], merged[:12]))
+        commits = [sha for sha in git(clean, "rev-list", "%s..%s" % (base, merged)).split()
+                   if subprocess.run(["git", "-C", clean, "diff-tree", "--quiet", sha + "^", sha]).returncode]
+    branch = revert_branch(tid)
+    with tempfile.TemporaryDirectory() as tmp:
+        wt = os.path.join(tmp, name)
+        made = plain_git(path, "worktree", "add", "-q", "-B", branch, wt, held)
+        if made.returncode:
+            raise MergeFailed("%s: no worktree for %s: %s" % (name, branch, " ".join(made.stderr.split())[-300:]))
+        try:
+            for sha in commits:
+                reverted = plain_git(wt, "revert", "--no-edit", sha)
+                if reverted.returncode:
+                    files = git(wt, "diff", "--name-only", "--diff-filter=U").split()
+                    raise MergeFailed("%s: the revert of %s %s; nothing is pushed" % (name, sha[:12], (
+                        "conflicts in " + ", ".join(files)) if files else "failed, git says: " + " ".join(
+                        (reverted.stdout + reverted.stderr).split())[-300:]))
+            yield wt, git(wt, "rev-parse", "HEAD")
+        finally:
+            drop_worktree(path, wt, branch)
+
+
+def revert_merge(c, t, run, repo, reason, deadline):
+    """The revert of the merge of one repo, made under its merge locks, which the caller holds, once the promotions into
+    the repo ended: revert/<ID> pushed as a new branch, its merge request opened (no squash, the branch removed after the
+    merge) and set to auto-merge, both bound to the reverting commit, then awaited as a merge step awaits its merge. The
+    address once GitLab merged that commit; MergeFailed with what was done when a step fails or a GitLab read ends the
+    command, auto-merge taken back where it was set."""
+    name, cfg, path = repo
+    main, branch = c.get("main_branch", "main"), revert_branch(t["id"])
+    if not promotions_ended(run, c, name, cfg, main, deadline):
+        raise MergeFailed("%s: the promotions into %s did not end by the deadline; nothing is pushed" % (name, main))
+    with revert_worktree(name, cfg, path, main, recorded_merges(run)[name], t["id"]) as (wt, sha):
+        push_new_branch(name, cfg, wt, branch, sha)
+    note_merge(run, name, "reverts", sha=sha)
+    done = ["%s pushed at %s" % (branch, sha[:12])]
+    try:
+        mr = gitlab_write("POST", gitlab_api(name, cfg) + "/merge_requests", {
+            "source_branch": branch, "target_branch": main, "title": "Revert %s: %s" % (t["id"], reason), "squash": False,
+            "remove_source_branch": True})
+        url = mr.get("web_url")
+        note_merge(run, name, "reverts", iid=mr.get("iid"), url=url)
+        done.append("opened")
+        if mr.get("sha") != sha:
+            raise MergeFailed("%s: %s shows head %s; no auto-merge" % (name, url, str(mr.get("sha"))[:12]))
+        answer = gitlab_write("PUT", merge_request_url(name, cfg, mr.get("iid")) + "/merge", {"sha": sha, "auto_merge": True})
+        note_merge(run, name, "reverts", auto_merge=bool(answer.get("merge_when_pipeline_succeeds")))
+        done.append("auto-merge set")
+        try:
+            in_time = await_merge(run, name, cfg, main, deadline, "reverts")
+        except MergeFailed as e:
+            raise MergeFailed("; ".join(filter(None, [str(e), disarmed(name, cfg, mr.get("iid"))]))) from e
+        if not in_time:
+            raise MergeFailed("%s: %s not merged by the deadline, %s" % (name, url, disarm_at_deadline(run, name, cfg, "reverts")))
+        merged = str(merged_commit(gitlab_get(merge_request_url(name, cfg, mr.get("iid")))))
+        note_merge(run, name, "reverts", merged=merged)
+        if merged != sha:
+            raise MergeFailed("%s: %s merged %s, not the reverting %s" % (name, url, merged[:12], sha[:12]))
+    except (MergeFailed, Refused) as e:
+        raise MergeFailed("%s (done: %s)" % (e, ", ".join(done))) from e
+    print("Revert %s: %s merged %s" % (name, url, sha[:12]), flush=True)
+    return url
+
+
+def push_new_branch(name, cfg, wt, branch, sha):
+    """Pushes `sha` as the new branch `branch` to push_url, never forced, as the push wrapper pushes a ticket branch: from
+    an empty repo that borrows the objects of the worktree, without hooks, ending after FETCH_SECONDS. MergeFailed with
+    git's error when the remote refuses it."""
+    with borrowed(wt) as tmp:
+        failed, _ = remote_git(tmp, "-c", "core.hooksPath=/dev/null", "push", "-q", "--", cfg["push_url"],
+                               "%s:refs/heads/%s" % (sha, branch))
+    if failed:
+        raise MergeFailed("%s: the push of %s to %s was refused: %s" % (name, sha[:12], branch, failed))
+
+
+def revert_unreviewed(c, t, run, repo):
+    """The revert the merge step runs by itself when GitLab merged another commit than the reviewed one, under the merge
+    locks it holds and with a deadline of merge_minutes of its own, as `ar revert` gives each repo: the line of the note
+    that says what it did, also when a GitLab read ended it."""
+    record = recorded_merges(run)[repo[0]]
+    try:
+        url = revert_merge(c, t, run, repo, "GitLab merged %s, not the reviewed %s" % (
+            record["merged"][:12], record["reviewed"][:12]), time.time() + float(c.get("merge_minutes", MERGE_MINUTES)) * 60)
+        return "revert %s merged" % url
+    except (MergeFailed, Refused) as e:
+        return "revert %s" % e
 
 
 def fetch_main(path, main):
@@ -2592,7 +2815,7 @@ def take_up_merge(project, c, t):
     repos, rounds = ticket_repos(t, c, project), st.get("rounds", "–")
     requested = merge_sequence(c, [r for r in repos if requests_merge(r[1])])
     wt_of = {name: os.path.join(project, ".agentic-run", "wt", t["id"], name) for name, _, _ in repos}
-    commits, problems = st.get("commit", "").split(), []
+    commits, problems, unreviewed = st.get("commit", "").split(), [], False
     note_event(run, WAITING_MERGE, rounds, "merge")
     try:
         for repo in requested:
@@ -2602,7 +2825,8 @@ def take_up_merge(project, c, t):
                     t["id"], WAITING_MERGE, c.get("merge_minutes", MERGE_MINUTES)))
                 sys.exit(3)
     except MergeFailed as e:
-        problems = sequence_state(run, requested) + [str(e)]
+        unreviewed = isinstance(e, UnreviewedMerge)
+        problems = [str(e)] + sequence_state(run, requested) if unreviewed else sequence_state(run, requested) + [str(e)]
     except SessionAborted as e:
         close_run(project, c, t, run, WAITING_MERGE, st.get("model", "–"), rounds, commits, "Session aborted: %s" % e, [])
         note_event(run, WAITING_MERGE, rounds, "master")
@@ -2634,19 +2858,90 @@ def take_up_merge(project, c, t):
     print("TICKET %s: %s (%s)" % (t["id"], "NOT PASSED" if problems else "MERGED", status))
     for line in problems:
         print("Open: " + line)
+    if unreviewed:
+        print("FIX TICKET NEEDED %s" % t["id"])
     for line in behind:
         print("ERROR: " + line, file=sys.stderr)
     sys.exit(3 if problems else 4 if behind else 0)
 
 
 def sequence_state(run, requested):
-    """After a failure in the merge steps of a ticket of several merge requests, once one of them merged: which merged and
-    which did not. Nothing is reverted by itself."""
-    merges = recorded_merges(run)
+    """After a failure in the merge steps of a ticket of several merge requests, once one of them merged: which merged,
+    which did not, and which the script reverted (only an unreviewed merge is reverted by itself)."""
+    merges, reverts = recorded_merges(run), recorded_merges(run, "reverts")
     merged = ["%s (%s)" % (name, merges[name]["merged"][:12]) for name, _, _ in requested if merges.get(name, {}).get("merged")]
     unmerged = [name for name, _, _ in requested if name in merges and not merges[name].get("merged")]
-    return ["merged: %s; not merged: %s; nothing is reverted" % (", ".join(merged), ", ".join(unmerged))] if (
-        merged and unmerged) else []
+    reverted = [name for name, _, _ in requested if reverts.get(name, {}).get("merged")]
+    return ["merged: %s; not merged: %s; %s" % (", ".join(merged), ", ".join(unmerged), "reverted: " + ", ".join(reverted)
+                                                if reverted else "nothing is reverted")] if merged and unmerged else []
+
+
+def cmd_revert(a):
+    """Takes the merge of a ticket back in each merge-request repo of it (or the one --repo names), consumers before
+    producers: every range is tried first, so a conflict pushes nothing; then per repo under its merge locks, on a red
+    default branch too, revert_merge. One line `<date> · revert <addresses> · <reason>` goes to `## Changes` of the ticket
+    and to the note of its status, which stays; the Result stays as it is. Exit 0 merged, 3 for a conflict or a step that
+    failed, 4 when there is nothing recorded to revert."""
+    project = os.path.abspath(a.project)
+    c = load_contract(project)
+    t = load_tickets(project, c).get(a.ticket) or die("Ticket %s not found" % a.ticket, 4)
+    reason = " ".join(a.reason.split()) or die("--reason names why the merge is taken back", 4)
+    use_reads_log(project)
+    run = os.path.join(project, ".agentic-run", t["id"])
+    merges = recorded_merges(run)
+    repos = [r for r in ticket_repos(t, c, project) if requests_merge(r[1]) and a.repo in (None, r[0])]
+    merged = [r for r in repos if merges.get(r[0], {}).get("merged")]
+    if not merged:
+        die("Ticket %s: no merge of %s recorded to revert" % (t["id"], a.repo or "a merge-request repo"), 4)
+    order = list(reversed(merge_sequence(c, merged)))
+    main = c.get("main_branch", "main")
+    try:
+        for name, cfg, path in order:
+            with revert_worktree(name, cfg, path, main, merges[name], t["id"]):
+                pass
+    except MergeFailed as e:
+        die(str(e), 3)
+    amend_status(run, reverts={})
+    failed = ""
+    for repo in order:
+        deadline = time.time() + float(c.get("merge_minutes", MERGE_MINUTES)) * 60
+        locks = merge_locks(project, c, repo[0], t["id"], deadline, lambda waits: print("Revert %s: waits for %s" % (
+            repo[0], waits), flush=True))
+        if locks is None:
+            failed = "%s: the merge locks were not free within merge_minutes" % repo[0]
+            break
+        try:
+            revert_merge(c, t, run, repo, reason, deadline)
+        except MergeFailed as e:
+            failed = str(e)
+            break
+        finally:
+            for lock in locks:
+                lock.release()
+    opened = [m["url"] for _, m in sorted(recorded_merges(run, "reverts").items()) if m.get("url")]
+    if opened:
+        note_revert(project, c, t, run, "%s · revert %s · %s" % (datetime.date.today().isoformat(), " ".join(opened), reason))
+    if failed:
+        die("Revert of %s: %s" % (t["id"], failed), 3)
+    print("TICKET %s: REVERTED" % t["id"])
+    sys.exit(0)
+
+
+def note_revert(project, c, t, run, line):
+    """The line of a revert under `## Changes` of the ticket and as the note of its status, which stays; committed."""
+    with open(t["path"], encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r"^## Changes\n(.*?)(?=^## |^---\n\*|\Z)", text, re.S | re.M)
+    if m:
+        rest = text[m.end(1):]
+        text = text[:m.start(1)] + m.group(1).rstrip("\n") + "\n- " + line + ("\n\n" if rest else "\n") + rest
+    else:
+        at = re.search(r"^## Result\n|^---\n\*|\Z", text, re.M).start()
+        text = text[:at].rstrip("\n") + "\n\n## Changes\n\n- " + line + "\n" + ("\n" + text[at:] if text[at:] else "")
+    with open(t["path"], "w", encoding="utf-8") as f:
+        f.write(text)
+    status = (load_json(os.path.join(run, "status.json")) or {}).get("status") or status_of(read_state(project, c), t["id"])
+    record(project, c, t["id"], status, note=line, extra=[os.path.relpath(t["path"], project)])
 
 
 def cmd_gate(a):
@@ -3188,6 +3483,12 @@ def main():
     wd.add_argument("--task", help="the task the owner gave, with --session")
     wd.add_argument("--milestone", help="restrict the watchdog to these milestones, with --session")
     wd.set_defaults(fn=cmd_watchdog)
+    rv = sub.add_parser("revert")
+    rv.add_argument("project")
+    rv.add_argument("ticket")
+    rv.add_argument("--reason", required=True, help="why the merge is taken back; goes to ## Changes of the ticket")
+    rv.add_argument("--repo", help="only this merge-request repo of the ticket")
+    rv.set_defaults(fn=cmd_revert)
     w = sub.add_parser("result")
     w.add_argument("project")
     w.add_argument("tickets", nargs="*")
