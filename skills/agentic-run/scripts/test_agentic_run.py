@@ -806,6 +806,115 @@ class Check(Case):
         self.assertIn("MISSING   Repo app  Branch main, not clean", out.splitlines())
 
 
+class RepoNames(Case):
+    TODAY_REPOS = {"cloudmyself": (".", "core"), "myself-gateway": ("myself-gateway", "backend"),
+                   "myself-core-service": ("myself-core-service", "backend"),
+                   "myself-metrics-service": ("myself-metrics-service", "backend"),
+                   "myself-contracts": ("myself-contracts", "backend"), "myself-frontend": ("myself-frontend", "frontend"),
+                   "myself-infrastructure": ("myself-infrastructure", "infra"), "myself-gitops": ("myself-gitops", "infra"),
+                   "myself-ci": ("myself-ci", "core"), "agentic-software-factory": ("../agentic-software-factory", "core")}
+    RENAMED = {"myself-gateway": "myself-gateway-be", "myself-core-service": "myself-core-be",
+               "myself-metrics-service": "myself-metrics-be", "myself-frontend": "myself-fe"}
+
+    def check(self, repos):
+        """The rows about names and the exit code of `ar check` on a project whose repos all sit in clean Git repos."""
+        self.contract(repos={name: {"path": path, "checklist": checklist, **extra}
+                             for name, (path, checklist, extra) in repos.items()})
+        self.ticket("A-1")
+        folders = {os.path.normpath(os.path.join(self.p, path)) for path, _, _ in repos.values()} - {self.p}
+        for folder in folders:
+            init_repo(folder)
+            write(os.path.join(folder, "f.txt"), "x\n")
+            commit_all(folder)
+        init_repo(self.p)
+        write(os.path.join(self.p, ".gitignore"), ".agentic-run/\n" + "".join(
+            os.path.relpath(f, self.p) + "/\n" for f in folders if f.startswith(self.p + os.sep)))
+        commit_all(self.p)
+        home = os.path.join(self.root, "home")
+        for agent in ar.AGENTS:
+            write(os.path.join(home, ".claude", "agents", agent + ".md"), "x")
+        with mock.patch.object(ar, "HOME", home), mock.patch.object(ar, "capacity", return_value=dict(CAP)), \
+                for_script_only("shutil", which=lambda tool: "/bin/" + tool):
+            out, err, code = run(ar.cmd_check, argparse.Namespace(project=self.p))
+        return [l for l in out.splitlines() if l.split()[1:2] == ["Name"]], code
+
+    def single(self, name, checklist, **extra):
+        return self.check({name: (".", checklist, extra)})
+
+    def test_a_name_with_the_ending_of_its_checklist_is_ok_and_one_without_is_missing(self):
+        for checklist, good, bad, ending in (("backend", "shop-be", "shop-service", "-be or -api"),
+                                             ("frontend", "shop-fe", "shop-site", "-fe or -api"),
+                                             ("e2e", "shop-at", "shop-tests", "-at")):
+            self.assertEqual(self.single(good, checklist), (["OK        Name " + good], 0), checklist)
+            rows, code = self.single(bad, checklist)
+            self.assertEqual((rows, code), (["MISSING   Name %s  expected ending %s" % (bad, ending)], 4), checklist)
+
+    def test_an_api_module_passes_for_backend_and_frontend(self):
+        for checklist in ("backend", "frontend"):
+            self.assertEqual(self.single("shop-api", checklist), (["OK        Name shop-api"], 0))
+
+    def test_an_e2e_repo_ending_in_api_fails(self):
+        self.assertEqual(self.single("shop-api", "e2e"), (["MISSING   Name shop-api  expected ending -at"], 4))
+
+    def test_a_repo_whose_checklist_asks_for_no_ending_has_no_name_row_whatever_its_name(self):
+        for checklist in ("core", "infra", "db", "manifests", "pipeline"):
+            self.assertEqual(self.single("any-Name_1", checklist), ([], 0), checklist)
+
+    def test_an_unknown_checklist_value_is_missing(self):
+        for checklist in ("Backend", "fronted", "e2e ", "mobile"):
+            rows, code = self.single("shop-be", checklist)
+            self.assertEqual((rows, code), (["MISSING   Name shop-be  unknown checklist " + checklist], 4), checklist)
+
+    def test_an_exception_with_a_reason_is_exempt(self):
+        rows, code = self.single("shop-service", "backend", name_exception="renamed in the sitting")
+        self.assertEqual((rows, code), (["EXEMPT    Name shop-service  renamed in the sitting"], 0))
+
+    def test_an_empty_exception_is_stale(self):
+        for empty in ("", "  ", None):
+            rows, code = self.single("shop-service", "backend", name_exception=empty)
+            self.assertEqual((rows, code), (["MISSING   Name shop-service  stale or empty exception"], 4), repr(empty))
+
+    def test_an_exception_on_a_name_that_carries_its_ending_is_stale(self):
+        rows, code = self.single("shop-be", "backend", name_exception="renamed")
+        self.assertEqual((rows, code), (["MISSING   Name shop-be  stale or empty exception"], 4))
+
+    def test_an_exception_on_a_checklist_without_an_ending_is_stale(self):
+        rows, code = self.single("shop", "infra", name_exception="renamed")
+        self.assertEqual((rows, code), (["MISSING   Name shop  stale or empty exception"], 4))
+
+    def contract_of(self, rename=(), exempt=()):
+        return {self.RENAMED.get(name, name) if name in rename else name:
+                (path, checklist, {"name_exception": "later"} if name in exempt else {})
+                for name, (path, checklist) in self.TODAY_REPOS.items()}
+
+    def test_the_ten_repos_of_today_show_five_missing(self):
+        rows, code = self.check(self.contract_of())
+        self.assertEqual(code, 4)
+        self.assertEqual(sorted(l.split()[2] for l in rows if l.startswith("MISSING")),
+                         ["myself-contracts", "myself-core-service", "myself-frontend", "myself-gateway",
+                          "myself-metrics-service"])
+        self.assertEqual(len(rows), 5)
+
+    def test_the_ten_repos_of_today_with_an_exception_on_the_five_are_exempt(self):
+        five = ("myself-gateway", "myself-core-service", "myself-metrics-service", "myself-frontend", "myself-contracts")
+        rows, code = self.check(self.contract_of(exempt=five))
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(l.split()[2] for l in rows if l.startswith("EXEMPT")), sorted(five))
+        self.assertEqual(len(rows), 5)
+
+    def test_the_names_of_the_rename_with_an_exception_on_the_contracts_repo_show_no_missing(self):
+        rows, code = self.check(self.contract_of(rename=self.RENAMED, exempt=("myself-contracts",)))
+        self.assertEqual(code, 0)
+        self.assertEqual([l for l in rows if l.startswith("MISSING")], [])
+        self.assertEqual(sorted(l.split()[0] for l in rows), ["EXEMPT"] + ["OK"] * 4)
+
+    def test_the_format_document_names_the_key_and_the_endings(self):
+        text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
+        for word in ("name_exception", "-be", "-fe", "-at", "-api"):
+            self.assertIn(word, text)
+        self.assertIn("ar check", read(os.path.join(HERE, "..", "checklists", "core.md")))
+
+
 class Merge(Case):
     def setUp(self):
         super().setUp()

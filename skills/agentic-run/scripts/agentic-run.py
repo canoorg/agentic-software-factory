@@ -991,6 +991,27 @@ def cmd_watchdog(a):
         print(watchdog(project, load_contract(project), task))
 
 
+NAME_ENDINGS = {"backend": ("-be", "-api"), "frontend": ("-fe", "-api"), "e2e": ("-at",)}
+NO_ENDING_CHECKLISTS = ("core", "infra", "db", "manifests", "pipeline")
+
+
+def name_row(name, checklist, cfg):
+    """The row about the name of a repo as (status, hint), or None where its checklist asks for no ending and no
+    exception is set. The status is True, False or "EXEMPT". A checklist that is neither listed with an ending nor
+    known to ask for none is a row of its own that fails."""
+    if checklist not in NAME_ENDINGS and checklist not in NO_ENDING_CHECKLISTS:
+        return False, "unknown checklist " + str(checklist)
+    endings = NAME_ENDINGS.get(checklist)
+    reason = cfg.get("name_exception")
+    if "name_exception" not in cfg:
+        if endings is None:
+            return None
+        return (True, "") if name.endswith(endings) else (False, "expected ending " + " or ".join(endings))
+    if endings is None or name.endswith(endings) or not filled_text(reason):
+        return False, "stale or empty exception"
+    return "EXEMPT", reason
+
+
 def cmd_check(a):
     """Readiness of a project for the workflow. Starts services that are down when the contract says how."""
     project = os.path.abspath(a.project)
@@ -1009,6 +1030,9 @@ def cmd_check(a):
     refuse_forbidden(c, *[d.get(k) for d in c.get("services", []) for k in ("check", "start")])
     main = c.get("main_branch", "main")
     for name, cfg in c["repos"].items():
+        named = name_row(name, cfg.get("checklist", "core"), cfg)
+        if named:
+            row(named[0], "Name " + name, named[1])
         path = os.path.normpath(os.path.join(project, cfg.get("path", ".")))
         if not os.path.exists(os.path.join(path, ".git")):
             row(False, "Repo " + name, "no Git repo at " + path)

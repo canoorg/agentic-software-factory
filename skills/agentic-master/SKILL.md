@@ -14,8 +14,8 @@ Do exactly this, in this order:
 
    `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py check .`
 
-   The command checks workflow files, contract file, tickets, repos, tools and services. Services that are not running it starts itself when the contract file says how. At the end it shows the state and the tickets that can start.
-2. **What is missing.** If `MISSING` appears anywhere, do not try to repair or install it by your own means. Tell the owner, per point, the command or the click that is missing. A repo that is not on the main branch or is not clean belongs to an aborted ticket: name the ticket from the line `Stuck`.
+   The command checks workflow files, contract file, tickets, repos, repo names, tools and services. Services that are not running it starts itself when the contract file says how. At the end it shows the state and the tickets that can start.
+2. **What is missing.** If `MISSING` appears anywhere, do not try to repair or install it by your own means. Tell the owner, per point, the command or the click that is missing. A `MISSING Name` row is not for the owner: answer it with a rename ticket or a `name_exception` with its reason (see `agentic-ticket-format.md`). A repo that is not on the main branch or is not clean belongs to an aborted ticket: name the ticket from the line `Stuck`.
 3. **Load the role.** Read `~/.claude/skills/agentic-run/SKILL.md` once. It holds the procedure, the decision rules and the rules for your context. They apply to this session.
 4. **Open questions and the changelog.** Read the headings of the owner inbox; the contract file `.claude/agentic-run.json` names the path under `decisions`. Beside it lies `changelog.md`, if it exists: count its entries marked **functional**; only those wait for the owner.
 5. **Report and wait.** Report in at most 12 lines: ready or not, state in numbers, the next tickets that can start, open questions to the owner, number of functional changelog entries that wait for him. Then you wait for the task. You start no ticket before the owner names tickets, a milestone or a count.

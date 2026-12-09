@@ -5,3 +5,4 @@
 - **The scope was listed and finished.** Every caller, test, fixture, configuration, export and document the change reaches is changed, and nothing outside that is. A defect is fixed in the shared code at its cause, not in one caller; the reviewer greps the callers.
 - **The smallest way.** Code that this codebase, the standard library, the platform or an installed dependency already provides is a finding; so is a new dependency for a few lines.
 - **The result names its gap.** The `summary` of `result.json` ends with what was not checked and which risk remains; a summary without it is a finding.
+- **Repo names carry their ending.** A repo of the contract ends in `-be`, `-fe`, `-at` or `-api` by its checklist (see `agentic-ticket-format.md`); `ar check` checks it, and a `name_exception` needs its reason and a condition to end.
