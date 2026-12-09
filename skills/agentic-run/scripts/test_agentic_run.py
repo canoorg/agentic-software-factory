@@ -2615,6 +2615,14 @@ class Limits(unittest.TestCase):
                 self.assertEqual(measured["day"], "2026-12-09")
                 self.assertTrue(measured["measured"])
 
+    def test_the_limit_of_a_git_call_to_the_remote_is_60_and_every_kept_value_says_why(self):
+        self.assertEqual(ar.FETCH_SECONDS, 60)
+        self.assertEqual(ar.MEASURED_SECONDS["FETCH_SECONDS"]["kept"], 60)
+        for name, measured in ar.MEASURED_SECONDS.items():
+            if "kept" in measured:
+                with self.subTest(name=name):
+                    self.assertTrue(measured.get("why", "").strip())
+
     def test_the_step_of_the_limits_is_the_poll_of_the_waits_that_end_by_them(self):
         self.assertEqual(ar.LIMIT_STEP_SECONDS, ar.POLL_SECONDS)
 

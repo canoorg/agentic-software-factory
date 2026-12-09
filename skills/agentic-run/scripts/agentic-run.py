@@ -87,7 +87,10 @@ MEASURED_SECONDS = {
                "listed pipeline as one GitLab runs none for"},
     "FETCH_SECONDS": {
         "measured": "a push took 1.5 to 2 s, a fetch of the largest repo of the contract 1.1 s", "slowest": 2,
-        "day": "2026-12-09", "where": "canoorg/m6-sandbox"}}
+        "day": "2026-12-09", "where": "canoorg/m6-sandbox", "kept": 60,
+        "why": "five calls on one calm day show no tail, and a cut call costs a ticket ended in its merge step, a push of the "
+               "rebased ticket branch whose arrival is then open until the remote is read again, and a merge or a revert "
+               "left half done"}}
 
 
 def limit_seconds(name):
