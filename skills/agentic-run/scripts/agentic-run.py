@@ -636,10 +636,39 @@ def capacity(project, c):
             "load": round(load, 1), "cpus": cpus, "running": running}
 
 
+NOTE_CHARS = 200
+NOTE_KEPT = re.compile(r"https?://\S+|auto-merge of !\d+ (?:cancelled|may still merge, its cancel failed)")
+
+
+def shorten_note(note):
+    """The note of a status on one line, `|` as `/`. A note longer than NOTE_CHARS keeps every address and every line on
+    auto-merge of a merge request whole and cuts the free text around them (GitLab's answer, a reason) to what is left of
+    NOTE_CHARS, at least NOTE_CHARS // 5, each cut ending in `(cut)`: its length is bounded by the addresses, which are
+    bounded by the repos of the ticket."""
+    text = " ".join(note.replace("|", "/").split())
+    if len(text) <= NOTE_CHARS:
+        return text or "–"
+    cuts, ends = [], 0
+    for kept in NOTE_KEPT.finditer(text):
+        cuts += [(text[ends:kept.start()], False), (kept.group(), True)]
+        ends = kept.end()
+    cuts.append((text[ends:], False))
+    room = max(NOTE_CHARS - sum(len(t) for t, whole in cuts if whole), NOTE_CHARS // 5)
+    parts = []
+    for part, whole in cuts:
+        if whole or not re.search(r"\w", part) or len(part) <= room:
+            parts.append(part)
+            room = max(room - (0 if whole else len(part)), 0)
+        else:
+            parts.append(part[:room].rstrip() + " (cut)" + (" " if part.endswith(" ") else ""))
+            room = 0
+    return " ".join("".join(parts).split())
+
+
 def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), usd=None, minutes=None):
     """Write the ticket's running state to .agentic-run/<ID>/status.json; commit the inbox and extra files on main.
     Model, rounds and commit not given keep what the status file holds."""
-    note = " ".join(note.replace("|", "/").split())[:200] or "–"
+    note = shorten_note(note)
     run = os.path.join(project, ".agentic-run", tid)
     os.makedirs(run, exist_ok=True)
     old = load_json(os.path.join(run, "status.json")) or {}
@@ -2116,6 +2145,20 @@ def note_merge(run, name, kind="merges", **fields):
     amend_status(run, **{kind: dict(merges, **{name: dict(merges.get(name, {}), **fields)})})
 
 
+def begin_revert_record(run, name, sha):
+    """A fresh record of the revert of repo `name`, bound to the merge it reverts (`of`): what an earlier revert of the
+    ticket left there (address, merged commit) is not the state of this one."""
+    reverts = recorded_merges(run, "reverts")
+    amend_status(run, reverts=dict(reverts, **{name: {"sha": sha, "of": recorded_merges(run)[name].get("merged")}}))
+
+
+def taken_back(run):
+    """The repos whose current merge a revert has merged: the record of a revert counts only for the merge it names."""
+    merges = recorded_merges(run)
+    return {name: r for name, r in recorded_merges(run, "reverts").items()
+            if r.get("merged") and r.get("merged") == r.get("sha") and r.get("of") == merges.get(name, {}).get("merged")}
+
+
 def forget_auto_merge(run, name, kind):
     merges = recorded_merges(run, kind)
     amend_status(run, **{kind: dict(merges, **{name: {k: v for k, v in merges[name].items() if k != "auto_merge"}})})
@@ -2233,11 +2276,13 @@ def unreviewed_line(name, record, revert):
 
 
 def unended_revert(run, name):
-    """What the revert of an unreviewed merge left when a command ended inside it, read from its record."""
+    """What the revert of an unreviewed merge left when a command ended inside it, read from its record; a record of an
+    earlier merge is not read."""
     done = recorded_merges(run, "reverts").get(name, {})
-    if done.get("merged"):
+    if name in taken_back(run):
         return "revert %s merged" % done.get("url")
-    return "the revert of the script did not end%s; take it back by hand" % (": " + done["url"] if done.get("url") else "")
+    started = done.get("of") == recorded_merges(run).get(name, {}).get("merged")
+    return "the revert of the script did not end%s; take it back by hand" % (": " + done["url"] if started and done.get("url") else "")
 
 
 def red_default_branch(name, cfg, main, deadline):
@@ -2725,6 +2770,27 @@ def compare_merged(run, requested, main):
     return differ
 
 
+PIPELINE_MARKERS = ("full-proof", "gate-proof", "full-chain", "cloud-smoke", "cloud-measure")
+
+
+def revert_message(sha, subject):
+    """The message of the commit that reverts `sha`: git's own, with the subject quoted without the brackets of a marker
+    a pipeline rule matches (`[full-proof]` is quoted as `full-proof`), so the revert starts no job of its own."""
+    bracketed = re.compile(r"\[(%s)\]" % "|".join(map(re.escape, PIPELINE_MARKERS)), re.I)
+    quoted = subject
+    while bracketed.search(quoted):
+        quoted = bracketed.sub(r"\1", quoted)
+    return 'Revert "%s"\n\nThis reverts commit %s.\n' % (quoted, sha)
+
+
+def revert_commit(work, sha, env):
+    """Reverts `sha` in the worktree `work` of a borrowed repo as one commit whose message `revert_message` writes: ''
+    or why it failed (the end of git's output)."""
+    failed, _ = clean_git(work, "revert", "--no-edit", sha, env=env)
+    return failed or clean_git(work, "commit", "--amend", "-q", "-m", revert_message(sha, git(work, "log", "-1", "--format=%s", sha)),
+                               env=env)[0]
+
+
 def revert_branch(tid):
     """The branch that takes the merge of a ticket back, in every repo of it."""
     return "revert/" + tid
@@ -2737,9 +2803,11 @@ def revert_worktree(name, cfg, path, main, record, tid):
     head, with every commit of the range the merge step recorded (`base` to `merged`) reverted, the newest first, as the
     repo commits; a commit that changes nothing has nothing to revert and is left out. Yields the worktree and its head
     once its tree is the tree of `base` but where a later commit, between `merged` and the head of GitLab, changed a
-    path; removed after. MergeFailed when the fetch fails, GitLab holds another head, the head no longer holds the merged
-    commit, the range holds a merge commit, a revert conflicts (its files named) or a path differs from `base` that no
-    later commit explains (both trees named)."""
+    path, and whether the branch of the revert stands on push_url already: then it yields the commit that branch holds,
+    taken up when it holds what the revert makes (the same tree on the same base); removed after. MergeFailed when the
+    fetch fails, GitLab holds another head, the head no longer holds the merged commit, the range holds a merge commit, a
+    revert conflicts (its files named), a path differs from `base` that no later commit explains (both trees named) or
+    the branch holds anything else (both commits named)."""
     if "base" not in record:
         raise MergeFailed("%s: no range was recorded at its merge (merged before MAN-49); revert it by hand" % name)
     base, merged = record["base"], record["merged"]
@@ -2763,7 +2831,7 @@ def revert_worktree(name, cfg, path, main, record, tid):
         if failed:
             raise MergeFailed("%s: no worktree for the revert: %s" % (name, failed))
         for sha in commits:
-            failed, _ = clean_git(work, "revert", "--no-edit", sha, env=env)
+            failed = revert_commit(work, sha, env)
             if failed:
                 files = git(work, "diff", "--name-only", "--diff-filter=U").split()
                 raise MergeFailed("%s: the revert of %s %s; nothing is pushed" % (name, sha[:12], (
@@ -2775,7 +2843,37 @@ def revert_worktree(name, cfg, path, main, record, tid):
                               "which no later commit changed; nothing is pushed" % (
                                   name, head[:12], git(clean, "rev-parse", head + "^{tree}")[:12],
                                   git(clean, "rev-parse", base + "^{tree}")[:12], base[:12], ", ".join(differ)))
-        yield work, head
+        standing = standing_revert(name, cfg, clean, revert_branch(tid), held, head)
+        yield work, standing or head, bool(standing)
+
+
+def standing_revert(name, cfg, clean, branch, held, head):
+    """The commit the branch of the revert holds on push_url, read now, when it holds exactly the reverting commits the
+    command made in `clean` (`head` on `held`): the same commits one by one, each with the same tree and message, on
+    `held`. '' when the remote has no such branch. MergeFailed when it cannot be read or holds anything else, naming both commits; the branch is never
+    deleted."""
+    ref = "refs/heads/" + branch
+    failed, listed = clean_git(clean, "ls-remote", "--", cfg["push_url"], ref, seconds=FETCH_SECONDS)
+    if failed:
+        raise MergeFailed("%s: the read of %s on the remote failed: %s; nothing is pushed" % (name, branch, failed))
+    if not listed:
+        return ""
+    failed, _ = clean_git(clean, "fetch", "-q", "--", cfg["push_url"], "%s:refs/remotes/origin/%s" % (ref, branch),
+                          seconds=FETCH_SECONDS)
+    if failed:
+        raise MergeFailed("%s: the fetch of %s failed: %s; nothing is pushed" % (name, branch, failed))
+    there = git(clean, "rev-parse", "refs/remotes/origin/" + branch)
+    same_base = not subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", held, there]).returncode
+
+    def commits(tip):
+        return git(clean, "log", "--reverse", "--format=%T%n%B%x00", "%s..%s" % (held, tip))
+
+    if not same_base or git(clean, "rev-list", "--count", "--merges", "%s..%s" % (held, there)) != "0" or \
+            commits(there) != commits(head):
+        raise MergeFailed("%s: %s on the remote holds %s, not what the command would make: would make %s on %s; nothing is "
+                          "pushed and nothing is deleted, remove the branch by hand if it is no longer wanted" % (
+                              name, branch, there[:12], head[:12], held[:12]))
+    return there
 
 
 def unexplained(clean, record, held, head):
@@ -2796,17 +2894,18 @@ def revert_merge(c, t, run, repo, reason, deadline):
     main, branch = c.get("main_branch", "main"), revert_branch(t["id"])
     if not promotions_ended(run, c, name, cfg, main, deadline):
         raise MergeFailed("%s: the promotions into %s did not end by the deadline; nothing is pushed" % (name, main))
-    with revert_worktree(name, cfg, path, main, recorded_merges(run)[name], t["id"]) as (wt, sha):
-        push_new_branch(name, cfg, wt, branch, sha)
-    note_merge(run, name, "reverts", sha=sha)
-    done = ["%s pushed at %s" % (branch, sha[:12])]
+    with revert_worktree(name, cfg, path, main, recorded_merges(run)[name], t["id"]) as (wt, sha, standing):
+        if not standing:
+            push_new_branch(name, cfg, wt, branch, sha)
+    begin_revert_record(run, name, sha)
+    done = ["%s %s at %s" % (branch, "taken up" if standing else "pushed", sha[:12])]
     try:
-        mr = gitlab_write("POST", gitlab_api(name, cfg) + "/merge_requests", {
+        mr, opened = open_revert_request(name, cfg, branch, main, {
             "source_branch": branch, "target_branch": main, "title": "Revert %s: %s" % (t["id"], reason), "squash": False,
             "remove_source_branch": True})
         url = mr.get("web_url")
         note_merge(run, name, "reverts", iid=mr.get("iid"), url=url)
-        done.append("opened")
+        done.append("opened" if opened else "merge request taken up")
         if mr.get("sha") != sha:
             raise MergeFailed("%s: %s shows head %s; no auto-merge" % (name, url, str(mr.get("sha"))[:12]))
         answer = gitlab_write("PUT", merge_request_url(name, cfg, mr.get("iid")) + "/merge", {"sha": sha, "auto_merge": True})
@@ -2826,6 +2925,16 @@ def revert_merge(c, t, run, repo, reason, deadline):
         raise MergeFailed("%s (done: %s)" % (e, ", ".join(done))) from e
     print("Revert %s: %s merged %s" % (name, url, sha[:12]), flush=True)
     return url
+
+
+def open_revert_request(name, cfg, branch, main, body):
+    """The merge request of the revert that stands open from `branch` to `main`, as a stopped revert left it, and False;
+    else a new one and True."""
+    listed = gitlab_get(gitlab_api(name, cfg) + "/merge_requests?" + urllib.parse.urlencode(
+        {"source_branch": branch, "target_branch": main, "state": "opened"}))
+    if listed:
+        return listed[0], False
+    return gitlab_write("POST", gitlab_api(name, cfg) + "/merge_requests", body), True
 
 
 def push_new_branch(name, cfg, wt, branch, sha):
@@ -2969,10 +3078,10 @@ def take_up_merge(project, c, t):
 def sequence_state(run, requested):
     """After a failure in the merge steps of a ticket of several merge requests, once one of them merged: which merged,
     which did not, and which the script reverted (only an unreviewed merge is reverted by itself)."""
-    merges, reverts = recorded_merges(run), recorded_merges(run, "reverts")
+    merges = recorded_merges(run)
     merged = ["%s (%s)" % (name, merges[name]["merged"][:12]) for name, _, _ in requested if merges.get(name, {}).get("merged")]
     unmerged = [name for name, _, _ in requested if name in merges and not merges[name].get("merged")]
-    reverted = [name for name, _, _ in requested if reverts.get(name, {}).get("merged")]
+    reverted = [name for name, _, _ in requested if name in taken_back(run)]
     return ["merged: %s; not merged: %s; %s" % (", ".join(merged), ", ".join(unmerged), "reverted: " + ", ".join(reverted)
                                                 if reverted else "nothing is reverted")] if merged and unmerged else []
 
@@ -2994,7 +3103,10 @@ def cmd_revert(a):
     merged = [r for r in repos if merges.get(r[0], {}).get("merged")]
     if not merged:
         die("Ticket %s: no merge of %s recorded to revert" % (t["id"], a.repo or "a merge-request repo"), 4)
-    order = list(reversed(merge_sequence(c, merged)))
+    taken = taken_back(run)
+    order = [r for r in reversed(merge_sequence(c, merged)) if r[0] not in taken]
+    if not order:
+        die("Ticket %s: the merge is taken back already in %s" % (t["id"], ", ".join(sorted(taken))), 4)
     main = c.get("main_branch", "main")
     try:
         for name, cfg, path in order:
@@ -3002,7 +3114,7 @@ def cmd_revert(a):
                 pass
     except MergeFailed as e:
         die(str(e), 3)
-    amend_status(run, reverts={})
+    amend_status(run, reverts=taken)
     failed = ""
     for repo in order:
         deadline = time.time() + float(c.get("merge_minutes", MERGE_MINUTES)) * 60

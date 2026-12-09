@@ -1579,7 +1579,7 @@ elif agent == "agentic-worker":
         if os.environ.get("FAKE_APPEND"):
             open(os.environ["FAKE_APPEND"], "a").write("worker\n")
         git("add", "-A")
-        git("commit", "-q", "-m", "A-1: build")
+        git("commit", "-q", "-m", os.environ.get("FAKE_SUBJECT", "A-1: build"))
     if os.environ.get("FAKE_TWO_COMMITS") and not os.path.exists("second.txt"):
         open("second.txt", "w").write("y\n")
         git("add", "second.txt")
@@ -2988,6 +2988,10 @@ class FakeProject:
         mr = self.mrs.get(int(m.group(1))) if m and m.group(1) else None
         if method == "POST" and path == "/merge_requests":
             return self.open(body)
+        if method == "GET" and path == "/merge_requests":
+            return 200, [mr for mr in self.mrs.values() if all(
+                mr[key] == query[param][0] for key, param in (("source_branch", "source_branch"), ("target_branch", "target_branch"), ("state", "state"))
+                if param in query)]
         if method == "POST" and mr and m.group(2) == "/cancel_auto_merge":
             return self.cancel(mr)
         if method == "PUT" and mr and m.group(2) == "/merge":
@@ -4216,6 +4220,20 @@ class MergeRequest(Case):
         self.assertIn("FIX TICKET NEEDED A-1", out.splitlines())
         self.assertEqual(len(self.calls_of("PUT")), puts)
 
+    def test_a_start_after_an_unreviewed_merge_does_not_read_the_revert_of_an_earlier_merge_as_its_own(self):
+        with mock.patch.object(ar, "revert_merge", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.start(("later-push",))
+        earlier = "e" * 40
+        ar.amend_status(self.run_dir, reverts={"app": {"sha": earlier, "of": "d" * 40, "merged": earlier,
+                                                       "url": "https://gitlab.example/grp/app/-/merge_requests/9"}})
+        ar.Lock(self.p, "merge-wait-A-1").release()
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 3, out + err)
+        note = self.run_status()["note"]
+        self.assertIn("did not end", note)
+        self.assertNotIn("merge_requests/9", note)
+
     def test_the_revert_the_script_runs_by_itself_has_a_deadline_of_its_own_after_a_merge_just_before_the_deadline(self):
         before = git(self.bare, "rev-parse", "main")
         out, err, code = self.start(("running", "running", "running", "later-push", "running", "running", "merge"), minutes=1)
@@ -4256,6 +4274,217 @@ class MergeRequest(Case):
         self.assertEqual(code, 3, out + err)
         self.assertIn("https://gitlab.example/grp/app/-/merge_requests/2", err)
         self.assertIn("revert https://gitlab.example/grp/app/-/merge_requests/2", read(self.path))
+
+    def stopped_revert(self):
+        """A revert that stopped half way: revert/A-1 and its merge request stand on the remote, auto-merge taken back; the
+        reverting commit it pushed."""
+        out, err, code = self.start(FAKE_TWO_COMMITS="1")
+        self.assertEqual(code, 0, out + err)
+        out, err, code = self.revert(plan=("pipeline-failed",))
+        self.assertEqual(code, 3, out + err)
+        [(_, first)] = self.revert_pushes()
+        return first
+
+    def writes_since(self, calls):
+        return [(c["method"], c["path"], c["body"]) for c in self.gitlab.calls[calls:] if c["method"] != "GET"]
+
+    def test_a_second_revert_takes_up_the_branch_the_first_left_and_opens_the_merge_request_it_lacks(self):
+        first = self.stopped_revert()
+        self.gitlab.mr["state"] = "closed"
+        calls = len(self.gitlab.calls)
+        out, err, code = self.revert()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([sha for _, sha in self.revert_pushes()], [first])
+        self.assertEqual([(m, p) for m, p, _ in self.writes_since(calls)], [("POST", MERGE_REQUESTS), ("PUT", MERGE_REQUESTS + "/3/merge")])
+        self.assertEqual(self.writes_since(calls)[1][2], {"sha": first, "auto_merge": True})
+        self.assertEqual(git(self.bare, "rev-parse", "main"), first)
+        self.assertIn("TICKET A-1: REVERTED", out)
+
+    def test_a_second_revert_goes_on_with_the_merge_request_that_is_open_and_opens_none(self):
+        first = self.stopped_revert()
+        calls = len(self.gitlab.calls)
+        out, err, code = self.revert()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([sha for _, sha in self.revert_pushes()], [first])
+        self.assertEqual([(m, p) for m, p, _ in self.writes_since(calls)], [("PUT", MERGE_REQUESTS + "/2/merge")])
+        self.assertEqual(git(self.bare, "rev-parse", "main"), first)
+        self.assertEqual(self.run_status()["reverts"]["app"]["iid"], 2)
+
+    def test_a_second_revert_of_two_repos_skips_the_repo_whose_revert_merged_and_takes_up_the_one_that_was_refused(self):
+        self.contract(repos=self.more_repos("lib"))
+        self.ticket("A-1", other_repos="[lib]")
+        out, err, code = self.start(FAKE_ALL_REPOS="1")
+        self.assertEqual(code, 0, out + err)
+        out, err, code = self.revert(fake=lambda g: setattr(g.projects["app"], "plan", ["pipeline-failed"]))
+        self.assertEqual(code, 3, out + err)
+        lib_reverted = self.run_status()["reverts"]["lib"]["merged"]
+        self.assertEqual(git(self.extra["lib"], "rev-parse", "main"), lib_reverted)
+        calls = len(self.gitlab.calls)
+        out, err, code = self.revert(fake=lambda g: setattr(g.projects["app"], "plan", ["merge"]))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual({self.gitlab.project_of(c) for c in self.gitlab.calls[calls:] if c["method"] != "GET"}, {"app"})
+        self.assertEqual(git(self.extra["lib"], "rev-parse", "main"), lib_reverted)
+        self.assertEqual(self.run_status()["reverts"]["lib"]["merged"], lib_reverted)
+        self.assertEqual(self.run_status()["reverts"]["app"]["merged"], git(self.bare, "rev-parse", "main"))
+        out, err, code = self.revert()
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("taken back already in app, lib", out + err)
+
+    def test_a_revert_of_an_earlier_merge_does_not_count_for_the_merge_a_restart_made_and_the_next_revert_takes_that_one_back(self):
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        out, err, code = self.revert()
+        self.assertEqual(code, 0, out + err)
+        status = self.run_status()
+        first_revert = status["reverts"]["app"]["merged"]
+        self.assertEqual(status["reverts"]["app"]["of"], status["merges"]["app"]["merged"])
+        restarted = dict(status["merges"]["app"], base=status["merges"]["app"]["merged"], merged=first_revert)
+        self.status("A-1", **dict(status, merges={"app": restarted}))
+        out, err, code = self.revert()
+        self.assertEqual(code, 0, out + err)
+        self.assertNotEqual(git(self.bare, "rev-parse", "main"), first_revert)
+        self.assertEqual(self.run_status()["reverts"]["app"]["of"], first_revert)
+
+    def test_a_branch_revert_slash_id_that_holds_anything_else_ends_with_exit_3_names_both_commits_and_deletes_nothing(self):
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        other = self.land_on_branch("revert/A-1", {"other.txt": "o\n"})
+        calls = len(self.gitlab.calls)
+        out, err, code = self.revert()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn(other[:12], err)
+        self.assertRegex(err, r"would make [0-9a-f]{12}")
+        self.assertEqual(git(self.bare, "rev-parse", "revert/A-1"), other)
+        self.assertEqual(self.writes_since(calls), [])
+        self.assertEqual([sha for _, sha in self.revert_pushes()], [other])
+
+    def test_a_branch_with_the_tree_of_the_revert_but_another_message_is_not_taken_up(self):
+        before = git(self.bare, "rev-parse", "main")
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        marked = git(self.bare, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit-tree",
+                     before + "^{tree}", "-p", "main", "-m", "Revert [full-proof] the build")
+        git(self.bare, "update-ref", "refs/heads/revert/A-1", marked)
+        calls = len(self.gitlab.calls)
+        out, err, code = self.revert()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn(marked[:12], err)
+        self.assertEqual(self.writes_since(calls), [])
+        self.assertEqual(git(self.bare, "rev-parse", "revert/A-1"), marked)
+
+    def land_on_branch(self, branch, files):
+        """A commit of someone else on `branch` of the remote, on top of its default branch; its sha."""
+        clone = tempfile.mkdtemp(dir=self.root)
+        subprocess.run(["git", "clone", "-q", self.bare, clone], check=True, capture_output=True)
+        for k, v in (("user.email", "other@example.invalid"), ("user.name", "other")):
+            git(clone, "config", k, v)
+        for name, text in files.items():
+            write(os.path.join(clone, name), text)
+        commit_all(clone, "someone else")
+        git(clone, "push", "-q", "origin", "HEAD:refs/heads/" + branch)
+        return git(clone, "rev-parse", "HEAD")
+
+    def test_no_code_path_of_the_revert_deletes_a_ref_on_the_remote_and_no_push_of_a_revert_does(self):
+        tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
+        units = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        reached, todo = set(), ["cmd_revert", "revert_unreviewed"]
+        while todo:
+            name = todo.pop()
+            if name in units and name not in reached:
+                reached.add(name)
+                todo += [n.func.id for n in ast.walk(units[name]) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        words = {node.value for name in reached for node in ast.walk(units[name])
+                 if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        self.assertLessEqual({"revert_merge", "push_new_branch", "revert_worktree"}, reached)
+        self.assertEqual(sorted(w for w in words if w in ("--delete", "-d", "-D", "--prune", "--mirror", "prune")
+                                or re.match(r"^\+?:\S*(refs/|%s)", w)), [])
+        self.stopped_revert()
+        self.revert()
+        pushes = [line.split() for line in read(self.pushes).splitlines()]
+        self.assertTrue(pushes)
+        self.assertEqual([p for p in pushes if p[1] == "0" * 40], [])
+
+    def test_a_revert_of_a_commit_with_a_marker_of_a_pipeline_carries_none_of_them_in_brackets(self):
+        for marker in ar.PIPELINE_MARKERS:
+            with self.subTest(marker=marker):
+                subject = "A-1: build [%s] again" % marker
+                commit = git(self.bare, "rev-parse", "main")
+                with ar.borrowed(self.app) as clean:
+                    work = os.path.join(clean, "work")
+                    self.assertEqual(ar.clean_git(clean, "worktree", "add", "-q", "--detach", work, commit)[0], "")
+                    write(os.path.join(work, marker), "x\n")
+                    git(work, "add", marker)
+                    git(work, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", subject)
+                    marked = git(work, "rev-parse", "HEAD")
+                    failed = ar.revert_commit(work, marked, {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e.invalid",
+                                                             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e.invalid"})
+                    self.assertEqual(failed, "")
+                    message = git(work, "log", "-1", "--format=%B")
+                self.assertEqual(sorted(ar.PIPELINE_MARKERS), sorted(["full-proof", "gate-proof", "full-chain", "cloud-smoke", "cloud-measure"]))
+                self.assertNotIn("[", message)
+                self.assertIn("This reverts commit %s." % marked, message)
+                self.assertIn('Revert "A-1: build %s again"' % marker, message)
+
+    def test_a_revert_the_command_makes_names_the_reverted_commit_and_quotes_its_subject_without_the_brackets_of_a_marker(self):
+        out, err, code = self.start(FAKE_SUBJECT="A-1: build [cloud-measure]")
+        self.assertEqual(code, 0, out + err)
+        merged = self.run_status()["merges"]["app"]["merged"]
+        out, err, code = self.revert()
+        self.assertEqual(code, 0, out + err)
+        [(_, reverted)] = self.revert_pushes()
+        message = git(self.bare, "log", "-1", "--format=%B", reverted)
+        self.assertEqual(message.strip(), 'Revert "A-1: build cloud-measure"\n\nThis reverts commit %s.' % merged)
+
+    def test_a_marker_in_doubled_brackets_is_quoted_without_any_bracket(self):
+        for subject in ("A-1: [[full-proof]]", "A-1: [[[Gate-Proof]]] and [cloud-smoke]"):
+            with self.subTest(subject=subject):
+                self.assertNotIn("[", ar.revert_message("abc", subject))
+
+    def long_addresses(self, gitlab):
+        for name, project in gitlab.projects.items():
+            project.web = "https://gitlab.com/canberk-group/cloudmyself/myself-%s-be" % name
+
+    def test_the_note_of_a_revert_of_three_repos_keeps_all_three_addresses_and_says_that_it_cut_the_free_text(self):
+        self.contract(repos=self.more_repos("lib", "web"))
+        self.ticket("A-1", other_repos="[lib, web]")
+        out, err, code = self.start(FAKE_ALL_REPOS="1", fake=self.long_addresses)
+        self.assertEqual(code, 0, out + err)
+        out, err, code = self.revert("the build broke the site " * 4)
+        self.assertEqual(code, 0, out + err)
+        status = self.run_status()
+        urls = [m["url"] for m in status["reverts"].values()]
+        self.assertEqual(len(urls), 3)
+        for url in urls:
+            self.assertIn(url, status["note"])
+        self.assertIn("(cut)", status["note"])
+
+    def test_the_note_of_a_merge_that_fails_after_auto_merge_keeps_the_line_of_a_cancel_gitlab_refused(self):
+        out, err, code = self.start(("merge-error",), fake=lambda g: (self.long_addresses(g),
+                                    setattr(g.projects["app"], "refuse_cancel", True)))
+        self.assertEqual(code, 3, out + err)
+        note = self.run_status()["note"]
+        self.assertIn("auto-merge of !1 may still merge, its cancel failed", note)
+        self.assertIn("https://gitlab.com/canberk-group/cloudmyself/myself-app-be/-/merge_requests/1", note)
+        self.assertIn("(cut)", note)
+
+    def test_a_note_cuts_the_free_text_of_an_answer_and_never_an_address_nor_the_line_of_a_failed_cancel(self):
+        urls = ["https://gitlab.com/canberk-group/cloudmyself/myself-%s-be/-/merge_requests/%d" % (n, i) for i, n in enumerate("abc")]
+        note = ar.shorten_note("app: %s %s auto-merge of !4 may still merge, its cancel failed: %s %s" % (
+            urls[0], urls[1], "z " * 400, urls[2]))
+        for part in urls + ["auto-merge of !4 may still merge, its cancel failed"]:
+            self.assertIn(part, note)
+        self.assertIn("(cut)", note)
+        self.assertLess(len(note), ar.NOTE_CHARS + sum(map(len, urls)) + 100)
+        after_a_cut = ar.shorten_note("app: %s %s %s %s" % ("reason words " * 30, urls[0], urls[1], "gitlab answer text " * 100))
+        self.assertLess(len(after_a_cut), ar.NOTE_CHARS + len(urls[0]) + len(urls[1]) + 100)
+        self.assertEqual(ar.shorten_note("short | note"), "short / note")
+        self.assertEqual(ar.shorten_note(""), "–")
+
+    def test_the_format_says_what_a_second_revert_does(self):
+        text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
+        for words in ("takes up", "exactly the reverting commits", "the same tree on the same base", "`PIPELINE_MARKERS`",
+                      "never deletes a branch of the remote"):
+            self.assertIn(words, text)
 
     def test_a_revert_waits_for_a_promotion_into_the_repo_that_runs_when_it_starts(self):
         self.contract(repos=self.more_repos("svc", app={"promoted_by": ["svc"]}))
