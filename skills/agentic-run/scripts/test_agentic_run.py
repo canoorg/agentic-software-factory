@@ -2488,7 +2488,7 @@ print(os.environ["FAKE_TOKEN"])
 RECORDED_GITLAB_ANSWERS = os.path.join(HERE, "samples", "gitlab.json")
 CLAUDE_SESSIONS = os.path.join(HERE, "samples", "claude-session.json")
 FAKE_CURL = r"""#!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, sys, urllib.parse
 sample = json.load(open(os.environ["FAKE_SAMPLE"]))["answers"]
 fake = os.path.dirname(os.environ["FAKE_GITLAB"])
 with open(os.environ["FAKE_CALLS"], "a") as f:
@@ -2523,7 +2523,9 @@ if m.group(2):
 if m.group(3):
     body(gitlab[project]["traces"][m.group(3)])
 answers = gitlab[project]["pipelines"]
-body(json.dumps(answers[min(count(project.replace("/", "_")), len(answers) - 1)]))
+listed = answers[min(count(project.replace("/", "_")), len(answers) - 1)]
+ref = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("ref")
+body(json.dumps([p for p in listed if not ref or "ref" not in p or [p["ref"]] == ref]))
 """
 
 
@@ -2543,6 +2545,78 @@ class RunnerImage(unittest.TestCase):
         runs_on = re.search(r"^\s*runs-on: ubuntu-(\d+\.\d+)$", workflow, re.M)
         self.assertTrue(image and runs_on, "image or runs-on not found")
         self.assertEqual(image.group(1), runs_on.group(1))
+
+
+SANDBOX_ANSWERS = ("merge_request_opened", "merge_request_auto_merge_set", "merge_request_after_green",
+                   "merge_request_after_red", "merge_request_without_pipeline", "cancel_refused",
+                   "protected_branch_push_no_one", "protected_branch_push_maintainers")
+PLACEHOLDER_USER = {"username": "sandbox-user", "name": "Sandbox User"}
+TOKEN_SHAPE = re.compile(r"gl[a-z]{1,4}-[A-Za-z0-9_-]{16,}|PRIVATE-TOKEN|Bearer ")
+ADDRESS_SHAPE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def sample_problems(doc):
+    """What a recorded sample must not hold: a token, an e-mail address, a person (a user of GitLab other than the
+    placeholder)."""
+    found = ["token %s" % m for m in TOKEN_SHAPE.findall(json.dumps(doc, ensure_ascii=False))]
+    found += ["address %s" % m for m in ADDRESS_SHAPE.findall(json.dumps(doc, ensure_ascii=False))]
+
+    def persons(x):
+        if isinstance(x, dict):
+            if "username" in x and any(x.get(k) != v for k, v in PLACEHOLDER_USER.items()):
+                found.append("person %s" % x.get("username"))
+            for v in x.values():
+                persons(v)
+        elif isinstance(x, list):
+            for v in x:
+                persons(v)
+
+    persons(doc)
+    return found
+
+
+class SandboxAnswers(unittest.TestCase):
+    def test_the_samples_of_the_sitting_name_their_day_and_place_and_hold_no_token_address_or_person(self):
+        doc = json.loads(read(RECORDED_GITLAB_ANSWERS))
+        self.assertEqual(sorted(doc["sandbox_answers"]), sorted(SANDBOX_ANSWERS))
+        for name, entry in doc["sandbox_answers"].items():
+            self.assertEqual(entry["recorded"], SANDBOX_SAMPLE, name)
+        self.assertEqual(sample_problems(doc), [])
+
+    def test_a_sample_that_holds_a_token_an_address_or_a_person_is_found(self):
+        user = {"id": 5, "username": "jdoe", "name": "Jane Doe"}
+        for dirty, kind in (({"note": "glpat-" + "a1" * 12}, "token"), ({"note": "PRIVATE-TOKEN: x"}, "token"),
+                            ({"note": "write to jane.doe@example.org"}, "address"),
+                            ({"author": user}, "person"), ({"list": [{"merge_user": dict(user, name="Sandbox User")}]}, "person")):
+            doc = json.loads(read(RECORDED_GITLAB_ANSWERS))
+            doc["sandbox_answers"]["merge_request_opened"]["answer"].update(dirty)
+            with self.subTest(dirty=dirty):
+                self.assertTrue(any(p.startswith(kind) for p in sample_problems(doc)), sample_problems(doc))
+
+    def test_the_cancel_gitlab_refused_in_the_sitting_is_a_409_with_its_message(self):
+        entry = json.loads(read(RECORDED_GITLAB_ANSWERS))["sandbox_answers"]["cancel_refused"]
+        self.assertEqual((entry["status"], entry["answer"]), (409, {"message": "Can't cancel the automatic merge"}))
+
+
+class Limits(unittest.TestCase):
+    def test_a_wait_is_1_25_times_the_slowest_measurement_rounded_up_to_the_poll_step_or_the_larger_value_kept_with_its_reason_and_has_its_day_and_place(self):
+        self.assertEqual(sorted(ar.MEASURED_SECONDS), ["FETCH_SECONDS", "PIPELINE_APPEARS_SECONDS"])
+        for name, measured in ar.MEASURED_SECONDS.items():
+            with self.subTest(name=name):
+                limit = getattr(ar, name)
+                self.assertGreaterEqual(limit, 1.25 * measured["slowest"])
+                if "kept" in measured:
+                    self.assertEqual(limit, measured["kept"])
+                    self.assertTrue(measured["why"])
+                else:
+                    self.assertLess(limit, 1.25 * measured["slowest"] + ar.LIMIT_STEP_SECONDS)
+                self.assertEqual(limit % ar.LIMIT_STEP_SECONDS, 0)
+                self.assertEqual(measured["where"], "canoorg/m6-sandbox")
+                self.assertEqual(measured["day"], "2026-12-09")
+                self.assertTrue(measured["measured"])
+
+    def test_the_step_of_the_limits_is_the_poll_of_the_waits_that_end_by_them(self):
+        self.assertEqual(ar.LIMIT_STEP_SECONDS, ar.POLL_SECONDS)
 
 
 class PipelineGate(Case):
@@ -2636,6 +2710,14 @@ class PipelineGate(Case):
         sha = git(self.p, "rev-parse", "HEAD~1")  # the bookkeeping commit of the gate came on top
         self.assertIn("sha=%s" % sha, self.pipeline_calls("grp%2Fapp")[0])
         self.assertEqual(git(self.p, "log", "-1", "--format=%s"), "agentic-run: A-1 done")
+
+    def test_a_commit_with_a_red_pipeline_of_the_ticket_branch_and_a_green_one_of_the_default_branch_is_green_at_the_gate(self):
+        branch = dict(pipeline("failed", 14)[0], ref="ticket/A-1")
+        default = dict(pipeline("success", 13)[0], ref="main")
+        out, err, code = self.gate([[branch, default]], [pipeline("success", 12)])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Pipeline gate app: pipeline 13 success", out)
+        self.assertTrue(all("&ref=main&" in call for call in self.pipeline_calls("grp%2Fapp")))
 
     def test_red_in_one_repo_names_the_repo_and_the_pipeline(self):
         out, err, code = self.gate([pipeline("success", 11)], [pipeline("failed", 77)])
@@ -2795,7 +2877,8 @@ class PipelineGate(Case):
         for repo in (self.p, os.path.join(self.p, "lib")):
             git(repo, "branch", "-f", "ticket/A-1", "HEAD")
             heads.append(git(repo, "rev-parse", "ticket/A-1"))
-        self.gitlab_answers(app, lib, app_jobs, traces)
+        on_branch = lambda answers: [[dict(p, ref=p.get("ref", "ticket/A-1")) for p in listed] for listed in answers]
+        self.gitlab_answers(on_branch(app), on_branch(lib), app_jobs, traces)
         out, err, code = self.command(ar.cmd_pipeline, argparse.Namespace(project=self.p, ticket="A-1", trace=trace))
         return out, err, code, heads
 
@@ -2809,6 +2892,21 @@ class PipelineGate(Case):
         self.assertIn("projects/grp%%2Fapp/pipelines?sha=%s&" % heads[0], self.pipeline_calls("grp%2Fapp")[0])
         self.assertIn("projects/grp%%2Flib/pipelines?sha=%s&" % heads[1], self.pipeline_calls("grp%2Flib")[0])
         self.assertEqual(self.state(), "waiting-for-pipeline")
+
+    def test_a_commit_with_a_green_pipeline_of_the_default_branch_and_a_red_one_of_the_ticket_branch_shows_the_red_one(self):
+        default = dict(pipeline("success", 23)[0], ref="main")
+        branch = dict(pipeline("failed", 22)[0], ref="ticket/A-1")
+        out, err, code, heads = self.pipeline_read([[default, branch]], [pipeline("success", 24)])
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("Pipeline app: pipeline 22 failed", out)
+
+    def test_a_head_pushed_under_a_round_name_shows_the_pipeline_of_that_ref_not_the_one_of_the_default_branch(self):
+        default = dict(pipeline("failed", 23)[0], ref="main")
+        pushed = dict(pipeline("success", 22)[0], ref="ticket/A-1-r2")
+        other = dict(pipeline("failed", 21)[0], ref="ticket/A-10")
+        out, err, code, heads = self.pipeline_read([[default, pushed, other]], [pipeline("success", 24)])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Pipeline app: pipeline 22 success", out)
 
     def test_pipeline_exits_3_for_a_red_a_running_and_a_missing_pipeline(self):
         for app, lib, line in (([pipeline("success", 21)], [pipeline("failed", 22)], "Pipeline lib: pipeline 22 failed"),
@@ -2945,13 +3043,19 @@ os.execv(os.environ["REAL_CURL"], ["curl"] + [a.replace("https://gitlab.example"
 """
 MERGE_REQUESTS = "/api/v4/projects/grp%2Fapp/merge_requests"
 BRANCHES = "/api/v4/projects/grp%2Fapp/repository/branches"
+SANDBOX_SAMPLE = "recorded on canoorg/m6-sandbox on 2026-12-09"
+
+
+def recorded(name):
+    """The answer of the sitting MAN-50 kept under `name` in samples/gitlab.json, a copy to change."""
+    return json.loads(read(RECORDED_GITLAB_ANSWERS))["sandbox_answers"][name]["answer"]
 RED_MAIN = "/api/v4/projects/grp%2Fapp/pipelines?ref=main&order_by=id&sort=desc&per_page=1"
 
 
 class FakeProject:
     """One project grp/<name> of FakeGitLab. Its git side is a bare repo; its merge requests by iid, each in the shape of
-    the documented example in samples/gitlab.json (merge_request); the pipelines of its default branch in the shape of
-    the recorded list (pipelines); the branch in the shape of the documented branch (branch). `plan` says what GitLab
+    the answers recorded on canoorg/m6-sandbox (samples/gitlab.json, sandbox_answers); the pipelines of its default branch
+    in the shape of the recorded list (pipelines); the branch in the shape of the documented branch (branch). `plan` says what GitLab
     does at each read of an armed merge request (one whose auto-merge PUT was answered), the last step stays: running
     (its pipeline runs), merge (fast-forward of the default branch; a branch that is not on top of the default branch is
     not merged: GitLab cancels auto-merge and asks for a rebase, as its auto-merge page says for fast-forward without
@@ -2965,9 +3069,14 @@ class FakeProject:
     read of a merge request whose source branch moved shows the new head with a new running pipeline, after `lag` more
     reads; a new commit takes auto-merge back. `default_pipelines` lists the status of the newest default-branch pipeline
     at each read, the last stays; None is a head without a pipeline yet (an empty list), a dict a pipeline with these
-    fields changed (`sha` of an older commit). A cancel of auto-merge answers as samples/gitlab.json names it: 201 with
-    the merge request, which then no longer merges, 409 when it is not set to auto-merge, or with `refuse_cancel` 403 for
-    a caller without the right to cancel. A read of a merge request in `failing_reads` answers 502; `web` is the address
+    fields changed (`sha` of an older commit); `ticket_pipeline` is the status of a pipeline of a ticket branch on the
+    same commit as the default branch head, as GitLab has one after a fast-forward merge, and the newer one. A cancel of
+    auto-merge answers as the sitting recorded it: 201 with the merge request, which then no longer merges, 409 when it is
+    not set to auto-merge, also when GitLab took it back by itself, which it does after a failed pipeline and after a branch
+    fell behind (`taking_back`; the merge request still reads as set until the cancel; that it reads as not set after the
+    409 is an assumption, the sitting recorded no read after it), 409 with `conflict_on_cancel` while it is still set,
+    409 with `merges_at_cancel` after GitLab merged it a moment before the cancel (a merged one keeps
+    `merge_when_pipeline_succeeds` true), or with `refuse_cancel` 403 for a caller without the right to cancel. A read of a merge request in `failing_reads` answers 502; `web` is the address
     of the project in the web_url of its merge requests."""
 
     def __init__(self, name, bare, plan):
@@ -2975,6 +3084,8 @@ class FakeProject:
         self.default_pipelines, self.lag, self.pipeline_id, self.released = [], 0, 8, threading.Event()
         self.failed_at, self.moves_after_open, self.refuse_retry = "2026-12-08T10:00:00.000Z", False, False
         self.refuse_cancel, self.failing_reads, self.web = False, set(), "https://gitlab.example/grp/" + name
+        self.taking_back, self.conflict_on_cancel, self.ticket_pipeline = set(), False, None
+        self.merges_at_cancel = False
 
     def head(self, branch):
         r = subprocess.run(["git", "-C", self.bare, "rev-parse", "--verify", "-q", "refs/heads/" + branch],
@@ -2986,10 +3097,10 @@ class FakeProject:
 
     def pipeline(self, sha, ref):
         self.pipeline_id += 1
-        return {"id": self.pipeline_id, "iid": 3, "project_id": 15513260, "sha": sha, "ref": ref, "status": "running",
-                "source": "merge_request_event", "created_at": "2026-12-08T09:00:00.000Z",
-                "updated_at": "2026-12-08T09:00:00.000Z", "finished_at": None,
-                "web_url": "https://gitlab.example/grp/%s/-/pipelines/%d" % (self.name, self.pipeline_id)}
+        return dict(recorded("merge_request_auto_merge_set")["head_pipeline"], id=self.pipeline_id, sha=sha, ref=ref,
+                    status="running", source="merge_request_event", created_at="2026-12-08T09:00:00.000Z",
+                    updated_at="2026-12-08T09:00:00.000Z", finished_at=None,
+                    web_url="https://gitlab.example/grp/%s/-/pipelines/%d" % (self.name, self.pipeline_id))
 
     def merge(self, mr, sha):
         if subprocess.run(["git", "-C", self.bare, "merge-base", "--is-ancestor", self.head("main"), sha]).returncode:
@@ -3024,11 +3135,14 @@ class FakeProject:
         if what == "locked":
             mr.update(state="locked", merge_when_pipeline_succeeds=False)
         elif what == "pipeline-failed":
-            mr.update(head_pipeline=dict(mr["head_pipeline"], status="failed", finished_at=self.failed_at))
+            mr.update(head_pipeline=dict(mr["head_pipeline"], status="failed", finished_at=self.failed_at),
+                      detailed_merge_status="ci_must_pass")
+            self.taking_back.add(mr["iid"])
         elif what == "closed":
             mr.update(state="closed", merge_when_pipeline_succeeds=False)
         elif what == "behind":
             mr.update(detailed_merge_status="need_rebase")
+            self.taking_back.add(mr["iid"])
         elif what == "auto-merge-dropped":
             late = self.on_top(self.head(mr["source_branch"]), "pushed after auto-merge")
             git(self.bare, "update-ref", "refs/heads/" + mr["source_branch"], late)
@@ -3050,14 +3164,12 @@ class FakeProject:
     def open(self, body):
         iid = len(self.mrs) + 1
         head = self.head(body["source_branch"])
-        self.mrs[iid] = {"id": 155016530 + iid, "iid": iid, "project_id": 15513260, "title": body["title"], "state": "opened",
-                         "source_branch": body["source_branch"], "target_branch": body["target_branch"], "merge_user": None,
-                         "merged_at": None, "merge_when_pipeline_succeeds": False, "detailed_merge_status": "checking",
-                         "merge_error": None, "sha": head, "merge_commit_sha": None, "squash_commit_sha": None,
-                         "squash": body.get("squash", False), "should_remove_source_branch": None,
-                         "force_remove_source_branch": body.get("remove_source_branch"),
-                         "web_url": "%s/-/merge_requests/%d" % (self.web, iid),
-                         "head_pipeline": self.pipeline(head, "refs/merge-requests/%d/head" % iid)}
+        self.mrs[iid] = dict(recorded("merge_request_opened"), id=155016530 + iid, iid=iid, title=body["title"],
+                             source_branch=body["source_branch"], target_branch=body["target_branch"], sha=head,
+                             detailed_merge_status="checking", squash=body.get("squash", False),
+                             force_remove_source_branch=body.get("remove_source_branch"),
+                             web_url="%s/-/merge_requests/%d" % (self.web, iid),
+                             head_pipeline=self.pipeline(head, "refs/merge-requests/%d/head" % iid))
         if self.moves_after_open:
             git(self.bare, "update-ref", "refs/heads/" + body["source_branch"], self.on_top(head, "pushed after the open"))
         return 201, self.mrs[iid]
@@ -3069,7 +3181,8 @@ class FakeProject:
         if self.plan[:1] == ["at-once"]:
             mr.update(detailed_merge_status="mergeable", head_pipeline=dict(mr["head_pipeline"], status="success"))
         else:
-            mr["merge_when_pipeline_succeeds"] = bool(body.get("auto_merge"))
+            mr.update(merge_when_pipeline_succeeds=bool(body.get("auto_merge")), detailed_merge_status="ci_still_running",
+                      merge_user=recorded("merge_request_auto_merge_set")["merge_user"])
         return 200, mr
 
     def retry(self, pipeline_id):
@@ -3084,11 +3197,36 @@ class FakeProject:
     def cancel(self, mr):
         if self.refuse_cancel:
             return 403, {"message": "403 Forbidden"}
-        if mr["state"] != "opened" or not mr["merge_when_pipeline_succeeds"]:
-            return 409, {"message": "Can't cancel the automatic merge"}
+        if mr["iid"] in self.taking_back:
+            self.armed.discard(mr["iid"])
+            mr["merge_when_pipeline_succeeds"] = False
+        if self.merges_at_cancel:
+            self.merge(mr, self.head(mr["source_branch"]))
+            return 409, recorded("cancel_refused")
+        if self.conflict_on_cancel or mr["state"] != "opened" or not mr["merge_when_pipeline_succeeds"]:
+            return 409, recorded("cancel_refused")
         self.armed.discard(mr["iid"])
         mr["merge_when_pipeline_succeeds"] = False
         return 201, mr
+
+    def listed_pipelines(self, query):
+        """The pipelines of the project that match the `ref` and `sha` of the query, the newest first: the one of the
+        default branch the plan says, and the one of a ticket branch on the same commit."""
+        head, listed = self.head("main"), []
+        if query.get("ref", ["main"]) == ["main"] and self.default_pipelines and query.get("sha", [head]) == [head]:
+            status = self.default_pipelines.pop(0) if len(self.default_pipelines) > 1 else self.default_pipelines[0]
+            if status is not None:
+                changed = status if isinstance(status, dict) else {"status": status}
+                listed.append(dict({"id": 3158462689, "iid": 35, "project_id": 88562204, "sha": head, "ref": "main",
+                                    "source": "push", "created_at": "2026-12-08T09:00:00.000Z",
+                                    "updated_at": "2026-12-08T09:30:00.000Z",
+                                    "web_url": "https://gitlab.example/grp/%s/-/pipelines/3158462689" % self.name,
+                                    "name": None}, **changed))
+        if self.ticket_pipeline and query.get("ref", ["ticket/OLD"]) == ["ticket/OLD"] and query.get("sha", [head]) == [head]:
+            listed.append(dict(recorded("merge_request_auto_merge_set")["head_pipeline"], id=3158462690, ref="ticket/OLD",
+                               sha=head, status=self.ticket_pipeline, source="push", finished_at=self.failed_at,
+                               web_url="https://gitlab.example/grp/%s/-/pipelines/3158462690" % self.name))
+        return sorted(listed, key=lambda p: -p["id"])
 
     def answer(self, method, path, body):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
@@ -3114,18 +3252,8 @@ class FakeProject:
             return 200, {"name": "main", "merged": False, "protected": True, "default": True, "can_push": True,
                          "web_url": "https://gitlab.example/grp/%s/-/tree/main" % self.name,
                          "commit": {"id": self.head("main"), "short_id": self.head("main")[:7], "title": "head"}}
-        if method == "GET" and path == "/pipelines" and query.get("ref") == ["main"]:
-            if not self.default_pipelines or query.get("sha", [self.head("main")]) != [self.head("main")]:
-                return 200, []
-            status = self.default_pipelines.pop(0) if len(self.default_pipelines) > 1 else self.default_pipelines[0]
-            if status is None:
-                return 200, []
-            changed = status if isinstance(status, dict) else {"status": status}
-            return 200, [dict({"id": 3158462689, "iid": 35, "project_id": 88562204, "sha": self.head("main"), "ref": "main",
-                               "source": "push", "created_at": "2026-12-08T09:00:00.000Z",
-                               "updated_at": "2026-12-08T09:30:00.000Z",
-                               "web_url": "https://gitlab.example/grp/%s/-/pipelines/3158462689" % self.name, "name": None},
-                              **changed)]
+        if method == "GET" and path == "/pipelines":
+            return 200, self.listed_pipelines(query)
         m = re.fullmatch(r"/pipelines/(\d+)/retry", path)
         if method == "POST" and m:
             return self.retry(int(m.group(1)))
@@ -3434,7 +3562,8 @@ class MergeRequest(Case):
     def test_a_merge_request_gitlab_merges_at_once_instead_of_setting_auto_merge_ends_merged(self):
         out, err, code = self.start(("at-once", "merge"))
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(self.run_status()["merges"]["app"]["auto_merge"], False)
+        self.assertEqual(self.run_status()["merges"]["app"]["auto_merge"], True)
+        self.assertEqual(self.run_status()["merges"]["app"]["at_once"], True)
         self.assertEqual(out.splitlines()[-1], "TICKET A-1: MERGED (waiting-for-pipeline)")
 
     def test_a_merge_request_gitlab_is_merging_is_waited_for(self):
@@ -3593,12 +3722,12 @@ class MergeRequest(Case):
                     with open(os.path.join(root, name), "rb") as f:
                         self.assertNotIn(TOKEN.encode(), f.read(), os.path.join(root, name))
 
-    def test_the_fake_answers_in_the_shape_of_the_documented_merge_request(self):
+    def test_the_fake_answers_in_the_shape_of_the_merge_request_gitlab_answered_in_the_sandbox(self):
         out, err, code = self.start()
-        sample = json.loads(read(RECORDED_GITLAB_ANSWERS))
-        self.assertLessEqual(set(self.gitlab.mr), set(sample["merge_request"]))
-        self.assertLessEqual(set(self.gitlab.mr["head_pipeline"]), set(sample["merge_request"]["head_pipeline"]))
-        self.assertIn("docs.gitlab.com/api/merge_requests", sample["merge_request_source"])
+        merged = recorded("merge_request_after_green")
+        self.assertLessEqual(set(self.gitlab.mr), set(merged))
+        self.assertLessEqual(set(self.gitlab.mr["head_pipeline"]), set(merged["head_pipeline"]))
+        self.assertIn("docs.gitlab.com/api/merge_requests", json.loads(read(RECORDED_GITLAB_ANSWERS))["merge_request_source"])
 
     def test_the_contract_refuses_a_merge_way_it_does_not_know_and_a_wait_that_is_no_number(self):
         self.assertEqual(run(self.contract, repos={"app": dict(self.repo, merge="requests")})[2], 4)
@@ -3951,13 +4080,13 @@ class MergeRequest(Case):
                          ["/api/v4/projects/grp%2Fapp/pipelines/9/retry", MERGE_REQUESTS + "/1/cancel_auto_merge"])
         note = self.run_status()["note"]
         self.assertIn("GitLab refused POST", note)
-        self.assertIn("auto-merge of !1 cancelled", note)
+        self.assertIn("auto-merge of !1 was taken back by GitLab", note)
 
     def test_a_ticket_that_fails_in_its_merge_step_cancels_its_auto_merge_so_no_promoted_repo_waits_for_it(self):
         out, err, code = self.start(("pipeline-failed",))
         self.assertEqual(code, 3, out + err)
         self.assertEqual([c["path"] for c in self.calls_of("POST")[1:]], [MERGE_REQUESTS + "/1/cancel_auto_merge"])
-        self.assertIn("auto-merge of !1 cancelled", self.run_status()["note"])
+        self.assertIn("auto-merge of !1 was taken back by GitLab", self.run_status()["note"])
         self.assertTrue(self.run_status()["merges"]["app"]["auto_merge"])
         with mock.patch.dict(os.environ, dict(self.env, FAKE_GITLAB_URL=self.gitlab.url)):
             self.assertEqual(ar.armed_merge(os.path.join(self.p, ".agentic-run", "B-1"), "app", self.repo), "")
@@ -4373,7 +4502,7 @@ class MergeRequest(Case):
         self.assertEqual([c["path"] for c in self.calls_of("POST") if c["path"].endswith("/cancel_auto_merge")],
                          [MERGE_REQUESTS + "/2/cancel_auto_merge"])
         self.assertFalse(self.gitlab.mr["merge_when_pipeline_succeeds"])
-        self.assertIn("auto-merge of !2 cancelled", err)
+        self.assertIn("auto-merge of !2 was taken back by GitLab", err)
 
     def test_a_refused_cancel_of_a_revert_at_its_deadline_still_writes_the_line_of_the_opened_merge_request(self):
         out, err, code = self.start()
@@ -4589,6 +4718,12 @@ class MergeRequest(Case):
         self.assertEqual(ar.shorten_note("short | note"), "short / note")
         self.assertEqual(ar.shorten_note(""), "–")
 
+    def test_a_note_keeps_the_line_of_an_auto_merge_gitlab_took_back_whole(self):
+        line = "auto-merge of !4 was taken back by GitLab"
+        note = ar.shorten_note("app: %s %s %s" % ("reason words " * 40, line, "gitlab answer text " * 40))
+        self.assertIn(line, note)
+        self.assertIn("(cut)", note)
+
     def test_the_format_says_what_a_second_revert_does(self):
         text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
         for words in ("takes up", "exactly the reverting commits", "the same tree on the same base", "`PIPELINE_MARKERS`",
@@ -4654,6 +4789,141 @@ class MergeRequest(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(len(self.calls_of("PUT")), 1)
         self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+
+    def cancels(self):
+        return [c for c in self.calls_of("POST") if c["path"].endswith("/cancel_auto_merge")]
+
+    def test_a_cancel_gitlab_answers_with_409_is_read_again_and_goes_on_when_the_merge_request_reads_as_not_set_an_assumption_of_the_fake(self):
+        out, err, code = self.start(("running", "pipeline-failed"))
+        self.assertEqual(code, 3, out + err)
+        note = self.run_status()["note"]
+        self.assertIn("auto-merge of !1 was taken back by GitLab", note)
+        self.assertNotIn("may still merge", note)
+        self.assertEqual(len(self.cancels()), 1)
+        calls = self.gitlab.requests()
+        after = calls.index(("POST", MERGE_REQUESTS + "/1/cancel_auto_merge")) + 1
+        self.assertEqual(calls[after], ("GET", MERGE_REQUESTS + "/1"))
+        self.assertFalse(self.gitlab.mr["merge_when_pipeline_succeeds"])
+
+    def test_a_cancel_gitlab_accepts_on_a_failed_ticket_is_named_cancelled_and_leaves_no_auto_merge(self):
+        out, err, code = self.start(("merge-error",))
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("auto-merge of !1 cancelled", self.run_status()["note"])
+        self.assertEqual(len(self.cancels()), 1)
+        self.assertFalse(self.gitlab.mr["merge_when_pipeline_succeeds"])
+
+    def test_a_409_on_the_cancel_of_a_merge_request_that_merged_a_moment_before_is_not_read_as_taken_back(self):
+        out, err, code = self.start(("merge-error",), fake=lambda g: setattr(g.projects["app"], "merges_at_cancel", True))
+        self.assertEqual(code, 3, out + err)
+        note = self.run_status()["note"]
+        self.assertIn("auto-merge of !1 may still merge, its cancel failed", note)
+        self.assertNotIn("taken back", note)
+        self.assertEqual(self.gitlab.mr["state"], "merged")
+
+    def test_a_409_on_the_cancel_while_the_merge_request_still_holds_auto_merge_keeps_the_refusal(self):
+        out, err, code = self.start(("merge-error",), fake=lambda g: setattr(g.projects["app"], "conflict_on_cancel", True))
+        self.assertEqual(code, 3, out + err)
+        note = self.run_status()["note"]
+        self.assertIn("auto-merge of !1 may still merge, its cancel failed", note)
+        self.assertEqual(len(self.cancels()), 1)
+        self.assertTrue(self.gitlab.mr["merge_when_pipeline_succeeds"])
+
+    def test_a_merge_step_at_its_deadline_goes_on_when_gitlab_took_auto_merge_back_before_the_cancel(self):
+        out, err, code = self.start(("running",), minutes=1, fake=lambda g: g.projects["app"].taking_back.add(1))
+        self.assertEqual(code, 3, out + err)
+        self.assertNotIn("was refused", err)
+        self.assertEqual(len(self.cancels()), 1)
+        self.assertNotIn("auto_merge", self.run_status()["merges"]["app"])
+        self.assertEqual(self.run_status()["status"], "waiting-for-merge")
+
+    def test_a_409_on_the_cancel_at_the_deadline_with_auto_merge_still_set_ends_with_exit_3_naming_the_merge_request(self):
+        out, err, code = self.start(("running",), minutes=1, fake=lambda g: setattr(g.projects["app"], "conflict_on_cancel", True))
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("cancel of auto-merge on https://gitlab.example/grp/app/-/merge_requests/1 was refused", err)
+        self.assertTrue(self.run_status()["merges"]["app"]["auto_merge"])
+
+    def test_a_revert_at_its_deadline_says_that_gitlab_had_taken_auto_merge_back(self):
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        self.contract(repos={"app": self.repo}, merge_minutes=1)
+        out, err, code = self.revert(plan=("running",), fake=lambda g: g.projects["app"].taking_back.add(2))
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("not merged by the deadline, auto-merge was taken back by GitLab", err)
+
+    def test_the_title_of_the_merge_request_of_a_revert_carries_no_marker_of_a_pipeline_in_brackets(self):
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        out, err, code = self.revert(reason="[full-proof] and [[Cloud-Smoke]] broke the site")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.gitlab.mr["title"], "Revert A-1: full-proof and Cloud-Smoke broke the site")
+
+    def merged_record(self, plan):
+        out, err, code = self.start(plan)
+        self.assertEqual(code, 0, out + err)
+        return self.run_status()["merges"]["app"]
+
+    def test_auto_merge_of_the_record_is_true_after_a_merge_that_waited_for_its_pipeline(self):
+        record = self.merged_record(("running", "merge"))
+        self.assertEqual((record["auto_merge"], record.get("at_once")), (True, False))
+
+    def test_auto_merge_of_the_record_is_true_after_a_merge_gitlab_made_at_once(self):
+        record = self.merged_record(("at-once", "merge"))
+        self.assertEqual((record["auto_merge"], record.get("at_once")), (True, True))
+
+    def test_the_format_says_what_auto_merge_and_at_once_of_a_merge_record_mean(self):
+        text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
+        for words in ("`auto_merge`", "`at_once`", "the script set auto-merge", "GitLab answered the PUT without it"):
+            self.assertIn(words, text)
+
+    def test_a_default_branch_head_with_a_red_pipeline_of_a_ticket_branch_and_a_green_one_of_its_own_does_not_hold_the_merge_step(self):
+        def two(gitlab):
+            gitlab.projects["app"].default_pipelines, gitlab.projects["app"].ticket_pipeline = ["success"], "failed"
+
+        out, err, code = self.start(fake=two)
+        self.assertEqual(code, 0, out + err)
+        asked = [c["path"] for c in self.gitlab.calls if "/pipelines?" in c["path"]]
+        self.assertTrue(asked)
+        self.assertTrue(all("ref=main" in path for path in asked), asked)
+
+    def test_a_promoter_head_with_a_running_pipeline_of_a_ticket_branch_and_an_ended_one_of_its_own_does_not_hold_the_merge_step(self):
+        self.contract(repos=self.more_repos("svc", app={"promoted_by": ["svc"]}))
+        self.ticket("A-1", other_repos="[]")
+
+        def two(gitlab):
+            gitlab.projects["svc"].default_pipelines, gitlab.projects["svc"].ticket_pipeline = ["success"], "running"
+
+        out, err, code = self.start(fake=two)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.sleeps, [])
+
+    def test_the_fake_answers_open_arm_red_and_cancel_as_the_sitting_recorded_them_and_the_read_after_the_409_as_assumed(self):
+        project = FakeProject("app", self.bare, ("pipeline-failed",))
+        git(self.app, "push", "-q", "origin", "main:refs/heads/ticket/A-1")
+        head = project.head("ticket/A-1")
+        status, opened = project.answer("POST", "/merge_requests", {"source_branch": "ticket/A-1", "target_branch": "main", "title": "t"})
+        self.assertEqual((status, set(opened)), (201, set(recorded("merge_request_opened"))))
+        status, armed = project.answer("PUT", "/merge_requests/1/merge", {"sha": head, "auto_merge": True})
+        sample = recorded("merge_request_auto_merge_set")
+        self.assertEqual((status, set(armed), set(armed["head_pipeline"])), (200, set(sample), set(sample["head_pipeline"])))
+        for field in ("state", "merge_when_pipeline_succeeds", "detailed_merge_status"):
+            self.assertEqual(armed[field], sample[field], field)
+        red = recorded("merge_request_after_red")
+        read_red = project.answer("GET", "/merge_requests/1", {})[1]
+        for field in ("state", "merge_when_pipeline_succeeds", "detailed_merge_status"):
+            self.assertEqual(read_red[field], red[field], field)
+        self.assertEqual(read_red["head_pipeline"]["status"], red["head_pipeline"]["status"])
+        refused = recorded("cancel_refused")
+        self.assertEqual(project.answer("POST", "/merge_requests/1/cancel_auto_merge", {}), (409, refused))
+        self.assertFalse(project.answer("GET", "/merge_requests/1", {})[1]["merge_when_pipeline_succeeds"])
+
+    def test_the_fake_keeps_auto_merge_set_on_a_merge_request_it_merged_as_gitlab_did(self):
+        project = FakeProject("app", self.bare, ("merge",))
+        git(self.app, "push", "-q", "origin", "main:refs/heads/ticket/A-1")
+        project.answer("POST", "/merge_requests", {"source_branch": "ticket/A-1", "target_branch": "main", "title": "t"})
+        project.answer("PUT", "/merge_requests/1/merge", {"sha": project.head("ticket/A-1"), "auto_merge": True})
+        merged, green = project.answer("GET", "/merge_requests/1", {})[1], recorded("merge_request_after_green")
+        for field in ("state", "merge_when_pipeline_succeeds", "detailed_merge_status"):
+            self.assertEqual(merged[field], green[field], field)
 
     def red_main(self, gitlab):
         gitlab.projects["app"].default_pipelines = ["failed"]
@@ -4730,7 +5000,8 @@ class MergeRequest(Case):
         text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
         for words in ("`ar revert <project> <ID> --reason", "`revert/<ID>`", "FIX TICKET NEEDED <ID>", "`Fix:`",
                       "a migration that ran", "a deleted volume claim", "state in Vault", "a destroy",
-                      "`PIPELINE_APPEARS_SECONDS`"):
+                      "`PIPELINE_APPEARS_SECONDS` (%d)" % ar.PIPELINE_APPEARS_SECONDS,
+                      "`FETCH_SECONDS`", "opened without auto-merge", "reads merged, locked or closed, stays the refusal"):
             self.assertIn(words, text)
 
 

@@ -46,6 +46,7 @@ import datetime
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -76,8 +77,29 @@ SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance",
 POLL_SECONDS = 15
 GATE_MINUTES = 180
 MERGE_MINUTES = 60
-PIPELINE_APPEARS_SECONDS = 120
-FETCH_SECONDS = 120
+LIMIT_STEP_SECONDS = POLL_SECONDS
+MEASURED_SECONDS = {
+    "PIPELINE_APPEARS_SECONDS": {
+        "measured": "a pipeline listed 1.7 to 3 s after the push of its branch, five pushes", "slowest": 3,
+        "day": "2026-12-09", "where": "canoorg/m6-sandbox", "kept": 120,
+        "why": "five pushes on one calm day show no tail, and a miss lets a merge through: after the limit the merge step "
+               "takes an older ended pipeline of the default branch as its verdict and counts a promoter head without a "
+               "listed pipeline as one GitLab runs none for"},
+    "FETCH_SECONDS": {
+        "measured": "a push took 1.5 to 2 s, a fetch of the largest repo of the contract 1.1 s", "slowest": 2,
+        "day": "2026-12-09", "where": "canoorg/m6-sandbox"}}
+
+
+def limit_seconds(name):
+    """The limit of a wait: 1.25 times the slowest measurement of MEASURED_SECONDS, rounded up to LIMIT_STEP_SECONDS; the
+    larger `kept` value of an entry when its `why` says why a short wait would let a wrong verdict through."""
+    measured = MEASURED_SECONDS[name]
+    return measured.get("kept", math.ceil(1.25 * measured["slowest"] / LIMIT_STEP_SECONDS) * LIMIT_STEP_SECONDS)
+
+
+PIPELINE_APPEARS_SECONDS = limit_seconds("PIPELINE_APPEARS_SECONDS")
+FETCH_SECONDS = limit_seconds("FETCH_SECONDS")
+CANCELLED, NOT_SET, TAKEN_BACK = "cancelled", "was not set", "was taken back by GitLab"
 BORROWED = "agentic-borrowed-"
 GITLAB_RETRY_MINUTES = 10
 QUIET_MINUTES = 15
@@ -637,7 +659,7 @@ def capacity(project, c):
 
 
 NOTE_CHARS = 200
-NOTE_KEPT = re.compile(r"https?://\S+|auto-merge of !\d+ (?:cancelled|may still merge, its cancel failed)")
+NOTE_KEPT = re.compile(r"https?://\S+|auto-merge of !\d+ (?:%s|may still merge, its cancel failed)" % "|".join(map(re.escape, (CANCELLED, TAKEN_BACK))))
 
 
 def shorten_note(note):
@@ -2045,6 +2067,14 @@ class MergeFailed(Exception):
     """GitLab does not merge the ticket, or merged what was not reviewed; the text is the note of the failed ticket."""
 
 
+class GitLabRefused(MergeFailed):
+    """A write GitLab answered with a status other than 2xx; `status` is that status."""
+
+    def __init__(self, text, status):
+        super().__init__(text)
+        self.status = status
+
+
 class SessionAborted(Exception):
     """A session of the merge step aborted, which says nothing about the ticket; the text is the session's message,
     `sessions` the Sessions it ran in."""
@@ -2063,8 +2093,8 @@ def gitlab_write(method, url, data):
             return json.loads(body)
         except ValueError:
             pass
-    raise MergeFailed("GitLab refused %s %s: %s" % (method, url, (r.stderr.strip() or "HTTP %s %s" % (
-        status, " ".join(body.split())))[:200]))
+    raise GitLabRefused("GitLab refused %s %s: %s" % (method, url, (r.stderr.strip() or "HTTP %s %s" % (
+        status, " ".join(body.split())))[:200]), status)
 
 
 def gitlab_hosts():
@@ -2169,6 +2199,12 @@ def note_merge(run, name, kind="merges", **fields):
     amend_status(run, **{kind: dict(merges, **{name: dict(merges.get(name, {}), **fields)})})
 
 
+def note_auto_merge(run, name, kind, answer):
+    """Records that the script set auto-merge on the merge request, from GitLab's answer to the PUT that did: always
+    `auto_merge`, and `at_once` when that answer shows no auto-merge held because the merge request could merge at once."""
+    note_merge(run, name, kind, auto_merge=True, at_once=not answer.get("merge_when_pipeline_succeeds"))
+
+
 def begin_revert_record(run, name, sha):
     """A fresh record of the revert of repo `name`, bound to the merge it reverts (`of`): what an earlier revert of the
     ticket left there (address, merged commit) is not the state of this one."""
@@ -2185,7 +2221,7 @@ def taken_back(run):
 
 def forget_auto_merge(run, name, kind):
     merges = recorded_merges(run, kind)
-    amend_status(run, **{kind: dict(merges, **{name: {k: v for k, v in merges[name].items() if k != "auto_merge"}})})
+    amend_status(run, **{kind: dict(merges, **{name: {k: v for k, v in merges[name].items() if k not in ("auto_merge", "at_once")}})})
 
 
 def merge_request_url(name, cfg, iid):
@@ -2343,11 +2379,11 @@ def disarm_at_deadline(run, name, cfg, kind):
     except MergeFailed as e:
         die("Merge step %s: at the deadline the cancel of auto-merge on %s was refused, it may still merge: %s" % (
             name, record.get("url"), e), 3, "cancel-refused", [name])
-    state = "" if cancelled else gitlab_get(merge_request_url(name, cfg, record["iid"])).get("state")
+    state = "" if cancelled == CANCELLED else gitlab_get(merge_request_url(name, cfg, record["iid"])).get("state")
     if state in ("merged", "locked"):
         return "GitLab shows it %s" % state
     forget_auto_merge(run, name, kind)
-    return "auto-merge cancelled" if cancelled else "auto-merge was not set"
+    return "auto-merge %s" % cancelled
 
 
 def merge_locks(project, c, name, owner, deadline, waiting):
@@ -2675,16 +2711,15 @@ def arm(run, name, cfg, main, deadline):
     if "rebased_from" in record and shown_head(url, gitlab_get(url), record["reviewed"], deadline).get("sha") != record["reviewed"]:
         return False
     note_merge(run, name, base=default_head(gitlab_api(name, cfg), main))
-    answer = gitlab_write("PUT", url + "/merge", {"sha": record["reviewed"], "auto_merge": True})
-    note_merge(run, name, auto_merge=bool(answer.get("merge_when_pipeline_succeeds")))
+    note_auto_merge(run, name, "merges", gitlab_write("PUT", url + "/merge", {"sha": record["reviewed"], "auto_merge": True}))
     print("Merge request %s: %s auto-merge on %s" % (name, record.get("url"), record["reviewed"][:12]))
     return True
 
 
 def refused_merge(mr, record, main):
     """Why GitLab will not merge a merge request that is not merged yet, or '' while it may still merge. Auto-merge counts
-    as taken back only where the answer to its PUT had set it: a merge request that could merge at once is merged in the
-    background without it, and a locked one is being merged."""
+    as taken back only where the answer to its PUT had set it (`at_once` false): a merge request that could merge at once
+    is merged in the background without it, and a locked one is being merged."""
     pipeline = mr.get("head_pipeline") or {}
     if mr.get("state") == "locked":
         return ""
@@ -2697,7 +2732,7 @@ def refused_merge(mr, record, main):
         reason = "not merged: the branch fell behind %s after its merge step brought it onto it" % main
     elif mr.get("detailed_merge_status") == "conflict":
         reason = "not merged: the branch conflicts with %s" % main
-    elif record.get("auto_merge") and not mr.get("merge_when_pipeline_succeeds"):
+    elif record.get("auto_merge") and not record.get("at_once") and not mr.get("merge_when_pipeline_succeeds"):
         reason = "not merged: GitLab took auto-merge back (detailed_merge_status %s)" % mr.get("detailed_merge_status")
     elif mr.get("merge_error"):
         reason = "not merged"
@@ -2736,20 +2771,35 @@ def disarmed(name, cfg, iid):
     nothing of it later (after a retried job) and no promoted repo waits for it. The line that says whether it worked,
     short so the cut of the note keeps it; '' when the merge request is not set to auto-merge."""
     try:
-        return "auto-merge of !%s cancelled" % iid if cancel_auto_merge(name, cfg, iid) else ""
+        outcome = cancel_auto_merge(name, cfg, iid)
+        return "" if outcome == NOT_SET else "auto-merge of !%s %s" % (iid, outcome)
     except MergeFailed as e:
         return "auto-merge of !%s may still merge, its cancel failed: %s" % (iid, e)
 
 
+def holds_auto_merge(mr):
+    """Whether GitLab holds the merge request as opened and set to auto-merge: one that merged keeps
+    `merge_when_pipeline_succeeds` true, so the state counts."""
+    return mr.get("state") == "opened" and bool(mr.get("merge_when_pipeline_succeeds"))
+
+
 def cancel_auto_merge(name, cfg, iid):
     """Cancels auto-merge on a merge request GitLab holds as opened and set to auto-merge; asked once, as no write is
-    repeated. True when cancelled, False when it was not set; MergeFailed when GitLab refuses the cancel."""
+    repeated. CANCELLED, NOT_SET when it was not set, TAKEN_BACK when GitLab answered the cancel with 409 and the merge
+    request read again is opened without auto-merge (GitLab takes it back by itself after a failed pipeline and after the
+    branch fell behind); MergeFailed when GitLab refuses the cancel, also with a 409 while the merge request still holds
+    auto-merge or is no longer opened (merged, locked, closed)."""
     url = merge_request_url(name, cfg, iid)
-    mr = gitlab_get(url)
-    if mr.get("state") != "opened" or not mr.get("merge_when_pipeline_succeeds"):
-        return False
-    gitlab_write("POST", url + "/cancel_auto_merge", {})
-    return True
+    if not holds_auto_merge(gitlab_get(url)):
+        return NOT_SET
+    try:
+        gitlab_write("POST", url + "/cancel_auto_merge", {})
+    except GitLabRefused as e:
+        reread = gitlab_get(url)
+        if e.status != "409" or reread.get("state") != "opened" or holds_auto_merge(reread):
+            raise
+        return TAKEN_BACK
+    return CANCELLED
 
 
 def failed_between_merges(run, pipeline):
@@ -2800,11 +2850,16 @@ PIPELINE_MARKERS = ("full-proof", "gate-proof", "full-chain", "cloud-smoke", "cl
 def revert_message(sha, subject):
     """The message of the commit that reverts `sha`: git's own, with the subject quoted without the brackets of a marker
     a pipeline rule matches (`[full-proof]` is quoted as `full-proof`), so the revert starts no job of its own."""
+    return 'Revert "%s"\n\nThis reverts commit %s.\n' % (without_marker_brackets(subject), sha)
+
+
+def without_marker_brackets(text):
+    """`text` with the brackets of every marker a pipeline rule matches taken off (`[full-proof]` is `full-proof`), so
+    what quotes it starts no job of its own."""
     bracketed = re.compile(r"\[(%s)\]" % "|".join(map(re.escape, PIPELINE_MARKERS)), re.I)
-    quoted = subject
-    while bracketed.search(quoted):
-        quoted = bracketed.sub(r"\1", quoted)
-    return 'Revert "%s"\n\nThis reverts commit %s.\n' % (quoted, sha)
+    while bracketed.search(text):
+        text = bracketed.sub(r"\1", text)
+    return text
 
 
 def revert_commit(work, sha, env):
@@ -2925,15 +2980,15 @@ def revert_merge(c, t, run, repo, reason, deadline):
     done = ["%s %s at %s" % (branch, "taken up" if standing else "pushed", sha[:12])]
     try:
         mr, opened = open_revert_request(name, cfg, branch, main, {
-            "source_branch": branch, "target_branch": main, "title": "Revert %s: %s" % (t["id"], reason), "squash": False,
+            "source_branch": branch, "target_branch": main, "title": "Revert %s: %s" % (t["id"], without_marker_brackets(reason)), "squash": False,
             "remove_source_branch": True})
         url = mr.get("web_url")
         note_merge(run, name, "reverts", iid=mr.get("iid"), url=url)
         done.append("opened" if opened else "merge request taken up")
         if mr.get("sha") != sha:
             raise MergeFailed("%s: %s shows head %s; no auto-merge" % (name, url, str(mr.get("sha"))[:12]))
-        answer = gitlab_write("PUT", merge_request_url(name, cfg, mr.get("iid")) + "/merge", {"sha": sha, "auto_merge": True})
-        note_merge(run, name, "reverts", auto_merge=bool(answer.get("merge_when_pipeline_succeeds")))
+        note_auto_merge(run, name, "reverts", gitlab_write(
+            "PUT", merge_request_url(name, cfg, mr.get("iid")) + "/merge", {"sha": sha, "auto_merge": True}))
         done.append("auto-merge set")
         try:
             in_time = await_merge(run, name, cfg, main, deadline, "reverts")
@@ -3260,7 +3315,8 @@ def cmd_pipeline(a):
         api = gitlab_api(name, cfg)
         head = git(path, "rev-parse", "--verify", "-q", branch, check=False) or die(
             "Repo %s has no branch %s" % (name, branch), 4)
-        found = gitlab_get("%s/pipelines?sha=%s&order_by=id&sort=desc&per_page=1" % (api, head))
+        found = [p for p in gitlab_get("%s/pipelines?sha=%s&order_by=id&sort=desc&per_page=100" % (api, head))
+                 if re.fullmatch(re.escape(branch) + r"(?:-r\d+)?", p.get("ref") or "")]
         if not found:
             print("Pipeline %s: no pipeline for %s" % (name, head[:12]))
             green, missing = False, True
