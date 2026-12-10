@@ -1693,6 +1693,13 @@ elif agent == "agentic-worker":
         open("second.txt", "w").write("y\n")
         git("add", "second.txt")
         git("commit", "-q", "-m", "A-1: second")
+    for name, path in re.findall(r"^- ([^:\s]+): (\S+), base commit", a[a.index("-p") + 1], re.M):
+        files = json.loads(os.environ.get("FAKE_COMMIT_FILES", "{}")).get(name, {})
+        for file, text in files.items():
+            open(os.path.join(path, file), "w").write(text)
+        if files:
+            git("-C", path, "add", "-A")
+            git("-C", path, "commit", "-q", "-m", "A-1: files")
     for other in (worktrees()[1:] if os.environ.get("FAKE_ALL_REPOS") else []):
         if not os.path.exists(os.path.join(other, "built.txt")):
             open(os.path.join(other, "built.txt"), "w").write(other + "\n")
@@ -3885,6 +3892,14 @@ class MergeRequest(Case):
         self.assertIn("waiting-for-merge", text)
         self.assertIn("waiting-for-merge", ar.STATUSES)
 
+    def test_the_format_and_the_skill_say_that_a_snapshot_dependency_gets_no_auto_merge_and_its_fixing_commit_is_checked_again(self):
+        for name in ("agentic-ticket-format.md", "SKILL.md"):
+            text = " ".join(read(os.path.join(HERE, "..", name)).split())
+            self.assertIn("snapshot dependency", text, name)
+            self.assertIn("no auto-merge", text, name)
+            self.assertIn("acceptance and review", text, name)
+            self.assertIn("(T7)", text, name)
+
     def more_repos(self, *names, **settings):
         """Repos beside app, each with a bare origin that its push_url reaches and a project of the fake GitLab; the
         contract entries of app and of them with the `settings` named per repo."""
@@ -4118,6 +4133,135 @@ class MergeRequest(Case):
                          [("web", []), ("lib", [("web", 1)]), ("app", [("lib", 1), ("web", 1)])])
         self.assertEqual(self.sleeps, [])
         self.assertEqual(set(self.run_status()["merges"]), {"app", "lib", "web"})
+
+    def pom(self, dependency="1.2.0", own="1.0.0", properties="", managed=False):
+        dependencies = "<dependencies><dependency><groupId>g</groupId><artifactId>a-api</artifactId><version>%s</version>" \
+                       "</dependency></dependencies>" % dependency
+        return ('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>g</groupId>'
+                '<artifactId>app</artifactId><version>%s</version><properties>%s</properties>%s</project>' % (
+                    own, properties, "<dependencyManagement>%s</dependencyManagement>" % dependencies if managed else dependencies))
+
+    def hold_case(self, files, repo="app"):
+        out, err, code = self.start(FAKE_COMMIT_FILES=json.dumps({repo: files}))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.calls_of("PUT", repo), [])
+        return out, err, self.run_status()
+
+    def assert_held(self, out, status, repo, file, dependency):
+        line = "%s: %s holds the snapshot dependency %s" % (repo, file, dependency)
+        self.assertIn(line, status["note"])
+        self.assertIn("Open: " + line, out)
+        self.assertEqual(status["status"], "failed")
+
+    def test_a_maven_dependency_with_a_snapshot_version_gets_no_auto_merge_and_the_ticket_fails_naming_repo_file_and_dependency(self):
+        out, err, status = self.hold_case({"pom.xml": self.pom("1.2.0-feature-SNAPSHOT")})
+        self.assert_held(out, status, "app", "pom.xml", "g:a-api 1.2.0-feature-SNAPSHOT")
+        self.assertIn("runs acceptance and review again", status["note"])
+
+    def test_a_maven_dependency_whose_version_is_a_property_with_a_snapshot_value_gets_no_auto_merge(self):
+        out, err, status = self.hold_case({"pom.xml": self.pom(
+            "${a.version}", properties="<a.version>${base}-SNAPSHOT</a.version><base>2.0.0</base>")})
+        self.assert_held(out, status, "app", "pom.xml", "g:a-api 2.0.0-SNAPSHOT")
+
+    def test_an_entry_of_dependency_management_with_a_snapshot_version_gets_no_auto_merge(self):
+        out, err, status = self.hold_case({"pom.xml": self.pom("3.0.0-SNAPSHOT", managed=True)})
+        self.assert_held(out, status, "app", "pom.xml", "g:a-api 3.0.0-SNAPSHOT")
+
+    def test_a_dependency_of_package_json_with_a_snapshot_version_gets_no_auto_merge(self):
+        out, err, status = self.hold_case({"package.json": json.dumps({"name": "web", "version": "1.0.0", "dependencies": {
+            "@grp/a-api": "1.2.0-feature-SNAPSHOT"}})})
+        self.assert_held(out, status, "app", "package.json", "@grp/a-api 1.2.0-feature-SNAPSHOT")
+
+    def test_an_entry_of_package_lock_json_alone_with_a_snapshot_version_gets_no_auto_merge(self):
+        lock = {"name": "web", "version": "1.0.0-SNAPSHOT", "lockfileVersion": 3, "packages": {
+            "": {"name": "web", "version": "1.0.0-SNAPSHOT", "dependencies": {"@grp/a-api": "^1.2.0"}},
+            "node_modules/@grp/a-api": {"version": "1.2.0-feature-SNAPSHOT"}}}
+        out, err, status = self.hold_case({"package.json": json.dumps({"name": "web", "dependencies": {"@grp/a-api": "^1.2.0"}}),
+                                           "package-lock.json": json.dumps(lock)})
+        self.assert_held(out, status, "app", "package-lock.json", "@grp/a-api 1.2.0-feature-SNAPSHOT")
+
+    def test_a_branch_whose_own_project_version_is_a_snapshot_and_whose_dependencies_are_fixed_gets_its_auto_merge(self):
+        lock = {"name": "web", "version": "1.0.0-SNAPSHOT", "lockfileVersion": 3, "packages": {
+            "": {"name": "web", "version": "1.0.0-SNAPSHOT"}, "node_modules/x": {"version": "1.2.0"}}}
+        out, err, code = self.start(FAKE_COMMIT_FILES=json.dumps({"app": {
+            "pom.xml": self.pom("1.2.0", own="1.0.0-SNAPSHOT"), "package-lock.json": json.dumps(lock)}}))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.calls_of("PUT")), 1)
+
+    def test_a_package_json_that_is_no_json_gets_no_auto_merge(self):
+        out, err, status = self.hold_case({"package.json": "{ not json"})
+        self.assertIn("app: package.json of", status["note"])
+        self.assertIn("cannot be parsed", status["note"])
+
+    def test_a_pom_names_a_snapshot_only_through_what_maven_resolves(self):
+        pom = ('<project><version>1.0-SNAPSHOT</version><properties><own>${project.version}</own></properties>'
+               '<!-- <dependency><artifactId>old</artifactId><version>1-SNAPSHOT</version></dependency> -->'
+               '<dependencies><dependency><artifactId>sibling</artifactId><version>${own}</version></dependency>'
+               '<dependency><artifactId>exact</artifactId><version>1.0-SNAPSHOT-fix</version></dependency></dependencies>'
+               '<build><plugins><plugin><artifactId>p</artifactId><version>2-SNAPSHOT</version></plugin></plugins></build></project>')
+        self.assertEqual(ar.snapshots_of_pom(pom), [])
+        loop = '<project><properties><a>${b}</a><b>${a}-SNAPSHOT</b></properties><dependencies><dependency><version>${a}</version></dependency></dependencies></project>'
+        doubling = "".join("<p%d>${p%d}${p%d}</p%d>" % (n, n + 1, n + 1, n) for n in range(40)) + "<p40>1-SNAPSHOT</p40>"
+        doubled = "<project><properties>%s</properties><dependencies><dependency><version>${p0}</version></dependency></dependencies></project>" % doubling
+        for unresolvable in (loop, doubled):
+            started = time.time()
+            with self.assertRaises(ValueError):
+                ar.snapshots_of_pom(unresolvable)
+            self.assertLess(time.time() - started, 2)
+
+    def pom_with(self, version, before=""):
+        return ("<project>%s<dependencies><dependency><groupId>g</groupId><artifactId>a-api</artifactId><version>%s</version>"
+                "</dependency></dependencies></project>" % (before, version))
+
+    def test_a_pom_reader_does_not_miss_a_snapshot_in_cdata(self):
+        with self.assertRaises(ValueError):
+            ar.snapshots_of_pom(self.pom_with("<![CDATA[1.0-SNAPSHOT]]>"))
+
+    def test_a_pom_reader_joins_a_version_that_a_comment_splits(self):
+        self.assertEqual(ar.snapshots_of_pom(self.pom_with("1.0-<!--x-->SNAPSHOT")), ["g:a-api 1.0-SNAPSHOT"])
+
+    def test_a_pom_reader_reads_the_dependencies_after_an_element_that_html_holds_as_raw_text(self):
+        for tag in ("textarea", "title", "script", "style"):
+            found = ar.snapshots_of_pom(self.pom_with("1.0-SNAPSHOT", before="<%s>x</%s>" % (tag, tag)))
+            self.assertEqual(found, ["g:a-api 1.0-SNAPSHOT"], tag)
+            unclosed = ar.snapshots_of_pom(self.pom_with("1.0-SNAPSHOT", before="<%s>" % tag))
+            self.assertEqual(unclosed, ["g:a-api 1.0-SNAPSHOT"], tag)
+
+    def test_a_pom_reader_holds_a_pom_with_an_element_html_would_read_as_raw_text_to_the_end(self):
+        for markup in ("<plaintext>true</plaintext>", "<plaintext>"):
+            before = "<build><plugins><plugin><configuration>%s</configuration></plugin></plugins></build>" % markup
+            with self.assertRaises(ValueError, msg=markup):
+                ar.snapshots_of_pom(self.pom_with("1.0-SNAPSHOT", before=before))
+
+    def test_a_pom_reader_reads_an_entity_and_a_line_break_in_a_version(self):
+        self.assertEqual(ar.snapshots_of_pom(self.pom_with("\n 1.0&#45;SNAPSHOT\n")), ["g:a-api 1.0-SNAPSHOT"])
+
+    def test_a_pom_version_with_a_placeholder_no_property_of_the_project_gives_is_not_judged_fixed(self):
+        for placeholder in ("${gone}", "${a-api.version}-x", "${a}"):
+            with self.assertRaises(ValueError, msg=placeholder):
+                ar.snapshots_of_pom(self.pom_with(placeholder, before="<properties><a>${missing}</a></properties>"))
+        self.assertEqual(ar.snapshots_of_pom(self.pom_with("${project.version}")), [])
+
+    def test_a_pom_whose_version_property_does_not_resolve_gets_no_auto_merge(self):
+        out, err, status = self.hold_case({"pom.xml": self.pom("${a}", properties="<a>${b}</a><b>${a}</b>")})
+        self.assertIn("app: pom.xml of", status["note"])
+        self.assertIn("does not resolve", status["note"])
+
+    def test_a_package_lock_whose_entries_are_no_objects_gets_no_auto_merge(self):
+        out, err, status = self.hold_case({"package-lock.json": json.dumps({"dependencies": {"x": "1.0.0"}})})
+        self.assertIn("package-lock.json of", status["note"])
+
+    def test_a_hold_leaves_the_repos_before_it_merged_and_the_repos_after_it_without_auto_merge(self):
+        self.contract(repos=self.more_repos("lib", "web"), merge_order=["web", "lib"])
+        self.ticket("A-1", other_repos="[lib, web]")
+        out, err, code = self.start(FAKE_ALL_REPOS="1", FAKE_COMMIT_FILES=json.dumps({"lib": {"pom.xml": self.pom("9.0.0-SNAPSHOT")}}))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual([(self.gitlab.project_of(c), c["merged"]) for c in self.gitlab.calls if c["method"] == "PUT"],
+                         [("web", [])])
+        st = self.run_status()
+        self.assert_held(out, st, "lib", "pom.xml", "g:a-api 9.0.0-SNAPSHOT")
+        self.assertIn("merged: web", st["note"])
+        self.assertIn("not merged: lib, app", st["note"])
 
     def test_a_later_repo_that_does_not_merge_fails_the_ticket_names_the_merged_and_the_unmerged_and_reverts_nothing(self):
         self.contract(repos=self.more_repos("lib"))

@@ -44,6 +44,7 @@ import contextlib
 import fcntl
 import datetime
 import glob
+from html.parser import HTMLParser
 import hashlib
 import json
 import math
@@ -2329,6 +2330,137 @@ class UnreviewedMerge(MergeFailed):
     """GitLab merged another commit than the reviewed one; the text says what the script's revert of it did."""
 
 
+NPM_DEPENDENCY_KEYS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+MAVEN_PLACEHOLDER = re.compile(r"\$\{([^}]+)\}")
+MAVEN_PROPERTY_LEVELS, MAVEN_VERSION_CHARS = 10, 256
+
+
+class PomReader(HTMLParser):
+    """The `properties` of the project and every `dependency` of a pom.xml, each with its child elements as text. Read by
+    html.parser, which lowercases names, so that no compiled XML parser is needed; a pom is not validated. Fails closed:
+    no element holds raw text (html.parser would otherwise swallow the content of script, style, textarea and title, and
+    a mode it enters on its own, as for plaintext, raises ValueError), the
+    text of an element is the sum of its pieces (a comment may split it), and CDATA raises ValueError."""
+
+    CDATA_CONTENT_ELEMENTS = ()
+    RCDATA_CONTENT_ELEMENTS = ()
+
+    def __init__(self):
+        super().__init__()
+        self.path, self.properties, self.dependencies = [], {}, []
+
+    def handle_starttag(self, tag, attrs):
+        self.path.append(tag)
+        if tag == "dependency":
+            self.dependencies.append({})
+
+    def handle_endtag(self, tag):
+        if tag in self.path:
+            while self.path.pop() != tag:
+                pass
+
+    def handle_data(self, data):
+        if len(self.path) > 1 and self.path[-2] == "dependency":
+            fields, key = self.dependencies[-1], self.path[-1]
+        elif len(self.path) == 3 and self.path[:2] == ["project", "properties"]:
+            fields, key = self.properties, self.path[-1]
+        else:
+            return
+        fields[key] = fields.get(key, "") + data
+
+    def set_cdata_mode(self, *args, **kwargs):
+        raise ValueError("the pom holds an element the reader would take as raw text up to the end of the file")
+
+    def unknown_decl(self, data):
+        raise ValueError("the pom holds a declaration the script does not read: <![%s]>" % data[:40])
+
+    def handle_comment(self, data):
+        if data.startswith("[CDATA["):
+            self.unknown_decl(data)
+
+
+def resolved_version(version, properties):
+    """A Maven version with its `${property}` placeholders replaced by the value the properties of the pom give, level by
+    level for at most MAVEN_PROPERTY_LEVELS levels and MAVEN_VERSION_CHARS characters. ValueError when a placeholder is
+    left other than ${project.version}, the own version of the project: a circle, a chain of doubling values, or a
+    property the script does not read (of a profile or a parent pom). Such a version cannot be judged."""
+    for _ in range(MAVEN_PROPERTY_LEVELS):
+        replaced = MAVEN_PLACEHOLDER.sub(lambda m: properties.get(m.group(1).lower(), m.group(0)), version)
+        if replaced == version or len(replaced) > MAVEN_VERSION_CHARS:
+            break
+        version = replaced
+    if any(m.group(1).lower() != "project.version" for m in MAVEN_PLACEHOLDER.finditer(version)):
+        raise ValueError("the version %s does not resolve to a value" % version[:MAVEN_VERSION_CHARS])
+    return version
+
+
+def snapshots_of_pom(text):
+    """`group:artifact version` of every dependency and every entry of dependencyManagement of a pom whose version, with
+    its properties resolved, ends in -SNAPSHOT; the own version of the project is none."""
+    pom = PomReader()
+    pom.feed(text)
+    pom.close()
+    properties = {name: value.strip() for name, value in pom.properties.items()}
+    found = []
+    for fields in pom.dependencies:
+        version = resolved_version(fields.get("version", "").strip(), properties)
+        if version.endswith("-SNAPSHOT"):
+            found.append("%s:%s %s" % (fields.get("groupid", "").strip(), fields.get("artifactid", "").strip(), version))
+    return found
+
+
+def snapshots_of_package_json(text):
+    """`name version` of every dependency of a package.json, of every kind, whose version holds SNAPSHOT."""
+    data = json.loads(text)
+    return ["%s %s" % (name, version) for key in NPM_DEPENDENCY_KEYS for name, version in (data.get(key) or {}).items()
+            if "SNAPSHOT" in str(version)]
+
+
+def locked_entries(dependencies):
+    for name, entry in dependencies.items():
+        yield name, entry.get("version", "")
+        yield from locked_entries(entry.get("dependencies") or {})
+
+
+def snapshots_of_package_lock(text):
+    """`name version` of every locked package of a package-lock.json, of both lockfile layouts, whose version holds
+    SNAPSHOT; the entry of the project itself is none."""
+    data = json.loads(text)
+    entries = [(key.rpartition("node_modules/")[2], entry.get("version", "")) for key, entry in (data.get("packages") or {}).items()
+               if "node_modules/" in key]
+    return list(dict.fromkeys("%s %s" % entry for entry in entries + list(locked_entries(data.get("dependencies") or {}))
+                              if "SNAPSHOT" in str(entry[1])))
+
+
+SNAPSHOT_READERS = {"pom.xml": snapshots_of_pom, "package.json": snapshots_of_package_json,
+                    "package-lock.json": snapshots_of_package_lock}
+
+
+def hold_for_snapshot(name, wt, reviewed):
+    """Raises MergeFailed naming repo, file and dependency when the pom.xml, package.json or package-lock.json at the root
+    of the reviewed commit holds a dependency on a snapshot (Maven: a version that ends in -SNAPSHOT, through a property
+    too; npm: a version that holds SNAPSHOT), or one of them cannot be read: such a branch gets no auto-merge, as it
+    would merge with its snapshot and only the pipeline of the default branch would fail. Reads the commit, not the
+    worktree."""
+    held = []
+    with borrowed(wt) as clean:
+        failed, listed = clean_git(clean, "ls-tree", "--name-only", reviewed, "--", *SNAPSHOT_READERS)
+        if failed:
+            raise MergeFailed("%s: the files of %s cannot be listed: %s; no auto-merge" % (name, reviewed[:12], failed))
+        for file in listed.split():
+            failed, text = clean_git(clean, "cat-file", "blob", "%s:%s" % (reviewed, file))
+            if failed:
+                raise MergeFailed("%s: %s of %s cannot be read: %s; no auto-merge" % (name, file, reviewed[:12], failed))
+            try:
+                held += ["%s: %s holds the snapshot dependency %s" % (name, file, dependency)
+                         for dependency in SNAPSHOT_READERS[file](text)]
+            except (ValueError, AttributeError, TypeError, RecursionError) as e:
+                raise MergeFailed("%s: %s of %s cannot be parsed: %s; no auto-merge" % (name, file, reviewed[:12], e)) from e
+    if held:
+        raise MergeFailed("; ".join(held) + "; no auto-merge on it or on a repo after it, the commit that moves it to the fixed "
+                          "version runs acceptance and review again")
+
+
 def merge_step(project, c, t, run, repo, wt_of, rounds):
     """The merge step of one repo of the ticket: under its merge locks, on a default branch whose newest pipeline did not
     fail (a fix ticket excepted), after the promotions into it ended, the ticket branch brought onto the default branch of
@@ -2342,6 +2474,8 @@ def merge_step(project, c, t, run, repo, wt_of, rounds):
         return True
     if record.get("merged"):
         raise UnreviewedMerge(unreviewed_line(name, record, unended_revert(run, name)))
+    if "auto_merge" not in record:
+        hold_for_snapshot(name, wt_of[name], record["reviewed"])
     main = c.get("main_branch", "main")
     deadline = time.time() + float(c.get("merge_minutes", MERGE_MINUTES)) * 60
     locks = merge_locks(project, c, name, t["id"], deadline, lambda waits: note_event(run, "waiting-for-lock", rounds, waits))
