@@ -165,6 +165,22 @@ Pipeline gate: a ticket is done only when the pipeline of its pushed commit is g
 
 Pipeline read: `ar pipeline <project> <ID> [--trace <job>]` prints, per repo of the ticket, the newest pipeline of the head of the ticket branch `ticket/<ID>` (the commit the worker pushed, under `ticket/<ID>` or `ticket/<ID>-r<N>`), one line per job with name and status, and with `--trace` the log of that job. It reads GitLab as the gate does (token, hosts, the repeated read) and changes nothing. Exit 0 when every pipeline is `success`, 3 otherwise (red, running, none), 4 without the ticket branch or when every repo has a pipeline and no job of them has the name given to `--trace` (while a pipeline is missing it stays 3). The task of every session names the command on its line `Pipeline of the pushed ticket branch:`, so a ticket carries no line with the token.
 
+## The GitLab token in a command
+
+A command of a ticket or a session that needs the GitLab token reads it from the Keychain and hands it to `curl` on standard input, in the same call, nothing else (`<project>` is the URL-encoded path of the GitLab project, such as `canoorg%2Fmyself-ci`). A ticket quotes this form and adds no line of its own about the token:
+
+```
+security find-generic-password -a "$USER" -s GITLAB_TOKEN -w | sed 's/^/PRIVATE-TOKEN: /' | curl -sf --max-time 30 -H @- "https://gitlab.com/api/v4/projects/<project>/pipelines?sha=$(git rev-parse HEAD)" | jq -e '.[0].status == "success"'
+```
+
+A loop that waits for a pipeline repeats the whole pipe in every pass and keeps the status, never the token, and ends green only when the pipeline is `success`:
+
+```
+for i in $(seq 40); do s=$(security find-generic-password -a "$USER" -s GITLAB_TOKEN -w | sed 's/^/PRIVATE-TOKEN: /' | curl -sf --max-time 30 -H @- "https://gitlab.com/api/v4/projects/<project>/pipelines/<id>" | jq -r .status); case "$s" in success|failed|canceled|skipped) break;; esac; sleep 15; done; [ "$s" = success ]
+```
+
+`guard.py` refuses, in every worker, acceptance and review session, a Keychain call for `GITLAB_TOKEN` behind any prefix (`timeout`, `script`, `env`, a variable assignment: a prefix may keep the output) even when piped, one with any option but `-a <user>`, `-s GITLAB_TOKEN` and `-w` (`-g` prints the token to standard error, a keychain path reads another store), and one whose output goes into a variable, a file (`>`, `tee`) or an argument (`-H "PRIVATE-TOKEN: …"`, a URL parameter, `--header` with a value), is printed, or reaches `curl` through any stage but that one `sed`; a `curl` of that pipe with an option other than plain flags (`-s -S -f -g -I`, not `-L`: a redirect would carry the header to another host), `-H`, `-m`/`--max-time`, `--connect-timeout`, `--retry`, `-w`, `-o`, `-X`, `-d` and `-A` (no proxy, config, resolve, libcurl, verbose or trace option; a value `@-` or `@/dev/…` only for the one `-H @-`, and no `@file` for `-w`: curl would read the pipe again and print it or send it as a body), or whose one URL is not `https` on a host of `gitlab_hosts` of the global defaults, or that has a command substitution in or after the `curl` stage other than `$(git rev-parse HEAD)` (or a hex revision; a name would be printed back as a word of its own) without an option and with nothing after the closing bracket but the rest of the same URL word, so a second URL cannot follow, not even one that a second substitution supplies, and a substitution cannot stand in the host, and no quote of the `curl` call stays open where a `|`, `;` or `&` ends it (the shell would read the words after it as more words of `curl`) (it inherits the pipe as standard input and could read the header into an argument); and a `curl` or `wget` call that names a private token in its own arguments, or runs verbose or with a trace. The message names the form above. A session starts with the variables of `SESSION_ENV` in `agentic-run.py` and the `LC_*` ones; every other variable of the caller (`GOOGLE_*`, `CLOUDSDK_*`, `FIREBASE_TOKEN`, `KUBECONFIG`, `SSH_AUTH_SOCK`) stays out.
+
 ## Owner inbox (`decisions`)
 
 Written by the master, only open questions to the owner. Decided entries are deleted, the decision lands where it applies (spec-results, a new ADR, `## Changes` of the ticket). The master's own decisions are one line under `## Changes` in the ticket and, when they have one of the five kinds, in the changelog.

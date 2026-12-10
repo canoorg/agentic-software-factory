@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """PreToolUse hook for workflow sessions: refuse shell commands that match the project's "forbidden" regexes.
 
-Only active when the contract lists patterns. Off by default. There is no allow-list: what is forbidden is
-forbidden for every session. A push goes through agentic-push-ticket.py, which is its own gate.
+The patterns of the contract are off by default. There is no allow-list: what is forbidden is
+forbidden for every session. The one fixed rule is the GitLab token: it may go through standard input into a
+header and nowhere else (see token_misuse). A push goes through agentic-push-ticket.py, which is its own gate.
 
 Permission deny rules proved unreliable here (a command-rewriting hook approves commands before the
 rules are consulted), so the check lives in a hook, which runs in every permission mode.
@@ -15,13 +16,15 @@ import re
 import shlex
 import sys
 
+from gitlab_token import KEYCHAIN_SERVICE
+
 SEGMENT = re.compile(r"\$\(|[|;&\n`]")  # a new command starts after | ; & newline, $( and a backtick
 
 
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 KEYWORDS = {"command", "builtin", "nohup", "time", "exec", "eval", "do", "then", "else", "elif", "if", "while",
             "until", "{", "(", "!"}
-OPTIONED = {"env", "xargs", "sudo"}  # wrappers with options of their own
+OPTIONED = {"env", "xargs", "sudo", "timeout", "gtimeout", "nice", "stdbuf", "caffeinate"}  # wrappers with options of their own
 
 
 def forms(segment):
@@ -59,20 +62,201 @@ def blocked(command, forbidden):
     Two variants of the command are checked and either may refuse: as received, and with line continuations
     joined (a backslash before a newline, itself not escaped). The join only adds a variant, so it can never
     remove a boundary: in `echo \\\\<newline>git push` the newline still starts a command."""
-    joined = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1 ", command)
+    joined = join_continuations(command)
     texts = []
     for variant in dict.fromkeys((command, joined)):
         texts += [variant] + [form for segment in SEGMENT.split(variant) for form in forms(segment.strip())]
     return next((p for p in forbidden for t in texts if re.search(p, t, re.M)), None)
 
 
+TOKEN_SPLIT = re.compile(r"(\$\(|<\(|[|;&\n`])")
+KEYCHAIN_CALL = re.compile(r"\bsecurity\b.*\bfind-generic-password\b.*\b%s\b" % re.escape(KEYCHAIN_SERVICE))
+KEYCHAIN_PROGRAM = re.compile(r"^security\b")
+SHELLS = {"bash", "sh", "zsh", "dash", "eval"}
+HEADER_STAGE = ["sed", "s/^/PRIVATE-TOKEN: /"]
+CURL_RESPONSE_TO_FILE = re.compile(r"\s\d?>{1,2}\s*[^\s|;&]+")
+TOKEN_ARGUMENT = re.compile(r"private[-_]token", re.I)
+URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*")
+HTTPS_HOST = re.compile(r"https://([A-Za-z0-9.-]+)(?::[0-9]+)?(?:[/?#]|$)")
+SUBSTITUTION_PLACEHOLDER = "@"
+CURL_FLAGS = set("sSfgI")
+CURL_LONG_FLAGS = {"--silent", "--show-error", "--fail", "--fail-with-body", "--globoff", "--compressed"}
+CURL_VALUE_OPTIONS = {"-H", "--header", "-m", "--max-time", "--connect-timeout", "--retry", "-w", "--write-out", "-o",
+                      "--output", "-X", "--request", "-d", "--data", "--data-raw", "-A", "--user-agent"}
+ALLOWED_TOKEN_FORM = ("agentic-run: the GitLab token may only go through standard input into a header, in the same "
+                      "call: security find-generic-password -a \"$USER\" -s GITLAB_TOKEN -w | sed 's/^/PRIVATE-TOKEN: /' "
+                      "| curl -sf --max-time 30 -H @- \"https://<gitlab host>/<path>\". Not into a variable, a file, "
+                      "an argument or the output; curl takes no proxy, config, resolve or trace option and only the "
+                      "GitLab host of the installation (a polling loop puts that whole pipe inside its loop). "
+                      "Do not work around it.")
+
+
+def join_continuations(command):
+    return re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1 ", command)
+
+
+def words(segment):
+    """The tokens of a segment, quotes dropped; the segment of an open quote loosely, its quote characters removed."""
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return [t.strip("\"'") for t in segment.split()]
+
+
+def program_of(segment):
+    """The segment as the command it runs, `rtk` dropped: no other wrapper, assignment or keyword hides what stands first."""
+    tokens = words(segment)
+    if tokens[:1] == ["rtk"]:
+        tokens = tokens[2:] if tokens[1:2] == ["proxy"] else tokens[1:]
+    return [os.path.basename(tokens[0])] + tokens[1:] if tokens else []
+
+
+def curl_value_reads_stdin(option, value, is_header):
+    """True when the value makes curl read the pipe a second time: `@-` or a device or proc path of standard input for any
+    option but the one header, and any `@file` for the write-out format, which prints it to the session log."""
+    if option in ("-w", "--write-out") and value.startswith("@"):
+        return True
+    return value.startswith(("@/dev/", "@/proc/")) or (value == "@-" and not is_header)
+
+
+def curl_takes_the_token_only_to(tokens, hosts):
+    """True when `tokens` is a curl call with `-H @-`, only plain options and one https URL on a GitLab host."""
+    urls, stdin_header, index = [], False, 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in CURL_VALUE_OPTIONS and index + 1 < len(tokens):
+            is_header = token in ("-H", "--header")
+            if curl_value_reads_stdin(token, tokens[index + 1], is_header):
+                return False
+            stdin_header = stdin_header or (is_header and tokens[index + 1] == "@-")
+            index += 2
+        elif re.fullmatch(r"-[A-Za-z]+", token) and set(token[1:]) <= CURL_FLAGS or token in CURL_LONG_FLAGS:
+            index += 1
+        elif token.startswith("-") or not token:
+            return False
+        else:
+            urls.append(token)
+            index += 1
+    host = HTTPS_HOST.match(urls[0]) if len(urls) == 1 and len(URL.findall(urls[0])) == 1 else None
+    return stdin_header and host is not None and host.group(1) in hosts
+
+
+REV_PARSE_SUBSTITUTION = re.compile(r"git\s+rev-parse\s+(?:HEAD|[0-9a-f]{7,40})\)([^\s\"'`$()<>\\]*\"?\s*)")
+
+
+def rest_of_rev_parse(segment):
+    """What follows the closing bracket of `$(git rev-parse HEAD)` in its segment (the rest of the word the substitution
+    stands in), or None when the segment is anything else. Only HEAD or a hex revision: any other name is printed back
+    by git as a word of its own, a host for curl."""
+    match = REV_PARSE_SUBSTITUTION.fullmatch(segment)
+    return match.group(1) if match else None
+
+
+def only_git_substitutions_follow(segments, delimiters, curl_index):
+    """True when every substitution opened in or after the curl stage is `$(git rev-parse HEAD)` closed in its own
+    segment: a substitution inherits the pipe as standard input, and git commands such as `stripspace`, `column`
+    or `-c alias.x=!cat` print it back into an argument of curl."""
+    for index in range(curl_index, len(delimiters)):
+        if delimiters[index] in ("`", "<(") or delimiters[index] == "$(" and rest_of_rev_parse(segments[index + 1]) is None:
+            return False
+    return True
+
+
+def curl_call(segments, delimiters, index):
+    """The curl stage as one text: its segment, then for each substitution that follows directly a placeholder and the
+    rest of the word, so that every word of the call, also one after a substitution, is held to the options and the URL."""
+    call = CURL_RESPONSE_TO_FILE.sub("", segments[index])
+    while delimiters[index:index + 1] == ["$("] and rest_of_rev_parse(segments[index + 1]) is not None:
+        call += SUBSTITUTION_PLACEHOLDER + rest_of_rev_parse(segments[index + 1])
+        index += 1
+    return call
+
+
+def quotes_are_closed(call):
+    """False when a quote of the curl stage is still open where the stage ends: the delimiter that split it stood inside
+    the quote, and the shell reads the words after it as more words of curl that no check has seen."""
+    try:
+        shlex.split(call)
+    except ValueError:
+        return False
+    return True
+
+
+def token_reaches_curl_by_stdin(segments, delimiters, start, hosts):
+    """True when the token of the Keychain call in segments[start] flows only through sed into `curl -H @-`."""
+    if re.search(r"[<>]", re.sub(r"\d?>\s*/dev/null", "", segments[start])):
+        return False
+    for index in range(start, len(segments) - 1):
+        if delimiters[index] != "|":
+            return False
+        stage = program_of(segments[index + 1])
+        if stage[:1] == ["curl"]:
+            call = curl_call(segments, delimiters, index + 1)
+            return (quotes_are_closed(call) and curl_takes_the_token_only_to(program_of(call), hosts)
+                    and only_git_substitutions_follow(segments, delimiters, index + 1))
+        if stage != HEADER_STAGE:
+            return False
+    return False
+
+
+def keychain_call_prints_only_to_stdout(program):
+    """True when the words are `security find-generic-password` with `-a <value>`, `-s GITLAB_TOKEN` and `-w` and no
+    other option: `-g` would print the token to standard error, a keychain path would read another store."""
+    rest, options = program[2:], []
+    while rest:
+        if rest[0] in ("-a", "-s") and len(rest) > 1 and not rest[1].startswith("-"):
+            options.append((rest[0], rest[1] == KEYCHAIN_SERVICE if rest[0] == "-s" else True))
+            rest = rest[2:]
+        elif rest[0] == "-w":
+            options.append(("-w", True))
+            rest = rest[1:]
+        else:
+            return False
+    return program[1:2] == ["find-generic-password"] and sorted(options) == [("-a", True), ("-s", True), ("-w", True)]
+
+
+def keychain_call_in(segment):
+    """True when any unquoted word of the segment can start the Keychain call, whatever wrapper stands before it.
+    A quoted mention stays one word and is no call."""
+    tokens = words(segment)
+    return any(KEYCHAIN_PROGRAM.match(call) and KEYCHAIN_CALL.search(call)
+               for call in (" ".join([os.path.basename(t.lstrip("({"))] + tokens[i + 1:]) for i, t in enumerate(tokens)))
+
+
+def token_misuse(command, hosts=("gitlab.com",)):
+    """True when the command puts the GitLab token anywhere but standard input: a Keychain call for GITLAB_TOKEN
+    that is not the program of its segment (no prefix, since a prefix may keep the output) or whose output is not piped
+    through sed straight into `curl -H @-` with only plain options and a GitLab host,
+    so a variable, a file, an argument, the output of the call, a shell that runs it from a string, or a curl that
+    carries a private token in its own arguments. Both variants of the command are held against it, as in blocked()."""
+    for variant in dict.fromkeys((command, join_continuations(command))):
+        parts = TOKEN_SPLIT.split(variant)
+        segments, delimiters = parts[0::2], parts[1::2]
+        for index, segment in enumerate(segments):
+            program = program_of(segment)
+            text = " ".join(program)
+            if keychain_call_in(segment):
+                plain = keychain_call_prints_only_to_stdout(program_of(re.sub(r"\d?>\s*/dev/null", "", segment)))
+                if program[:1] != ["security"] or not plain or not token_reaches_curl_by_stdin(segments, delimiters, index, hosts):
+                    return True
+            elif program[:1] and program[0] in SHELLS and KEYCHAIN_CALL.search(text):
+                return True
+            elif program[:1] in (["curl"], ["wget"]) and TOKEN_ARGUMENT.search(segment):
+                return True
+    return False
+
+
 def main():
     try:
         command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
         hit = blocked(command, json.loads(os.environ.get("AGENTIC_RUN_FORBIDDEN", "[]")))
+        misuse = token_misuse(command, json.loads(os.environ.get("AGENTIC_RUN_GITLAB_HOSTS", '["gitlab.com"]')))
     except Exception as e:  # unreadable hook input, list or pattern: refuse, an unchecked command must not run
         print("agentic-run: the guard could not check this command (%s: %s). Refused; report blocked if it stays."
               % (type(e).__name__, e), file=sys.stderr)
+        sys.exit(2)
+    if misuse:
+        print(ALLOWED_TOKEN_FORM, file=sys.stderr)
         sys.exit(2)
     if hit:
         print("agentic-run: command forbidden (pattern %s). Do not work around it. If the step is needed, "
@@ -87,7 +271,10 @@ if __name__ == "__main__":
         assert not blocked("git status && echo push", push) and not blocked("git push", [])
         assert blocked("terraform apply -auto-approve", [r"\bterraform\b[^|;&\n]*\bapply\b"])
         assert blocked("echo a\ngit push", [r"^git push"]) and not blocked("echo git push", [r"^git push"])  # re.M
-        defaults = os.path.join(os.path.expanduser("~"), ".claude", "agentic-run.defaults.json")
+        key = "security find-generic-password -a \"$USER\" -s GITLAB_TOKEN -w"
+        assert not token_misuse("%s | sed 's/^/PRIVATE-TOKEN: /' | curl -sf -H @- https://gitlab.com/x" % key)
+        assert token_misuse("T=$(%s)" % key) and token_misuse("%s > /tmp/t" % key) and token_misuse(key)
+        defaults = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "agentic-run.defaults.json")
         if os.path.isfile(defaults):  # the command-start alternatives of the default list
             with open(defaults, encoding="utf-8") as f:
                 default = json.load(f)["forbidden"]

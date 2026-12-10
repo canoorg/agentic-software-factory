@@ -121,6 +121,9 @@ AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
 KEEP_PLUGINS = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")  # the only way a session pushes
+SESSION_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "TZ", "LANG", "CLAUDE_CONFIG_DIR",
+               "JAVA_HOME", "DOCKER_HOST")
+SESSION_ENV_PREFIXES = ("LC_",)
 EFFORTS = ("S", "M", "L")
 FOUNDS = ("local", "branch", "default-branch", "smoke", "full-proof", "visitor")
 FOUND_REQUIRED_AFTER = "2026-12-08"
@@ -1195,10 +1198,8 @@ def session_settings(cfgs, c):
             key = name + ":" + os.path.basename(d)
             if os.path.isdir(d) and key not in wanted:
                 skills[key] = "off"
-    settings = {"enabledPlugins": plugins, "skillOverrides": skills}
-    if c.get("forbidden"):  # opt-in: a hook refuses shell commands that match these regexes
-        settings["hooks"] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": GUARD}]}]}
-    return settings
+    hooks = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": GUARD}]}]}
+    return {"enabledPlugins": plugins, "skillOverrides": skills, "hooks": hooks}
 
 
 def add_lines(path, wanted):
@@ -1267,6 +1268,10 @@ def gate(repos, rev, acc, project, c, wanted):
     return problems, findings, crit, failed
 
 
+def session_environment(environ):
+    return {k: v for k, v in environ.items() if k in SESSION_ENV or k.startswith(SESSION_ENV_PREFIXES)}
+
+
 class Sessions:
     """Starts claude sessions for one ticket and keeps a log of what each one used."""
 
@@ -1280,10 +1285,10 @@ class Sessions:
         if cwd != project:
             self.base += ["--add-dir", project]
         # Each session stands alone: drop everything that ties a child process to the calling session.
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE") or k == "CLAUDE_CONFIG_DIR"}
+        self.env = session_environment(os.environ)
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
+        self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)  # for agentic-push-ticket.py
-        self.env.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
         # shortcut: no --strict-mcp-config, it would also drop the MCP servers of plugins a repo asks for
         # (context7). MCP servers from the user config load as well, bring the flag back if that list grows.
         self.env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"  # claude.ai connectors stay out of ticket sessions

@@ -115,7 +115,7 @@
     "\\bkubectl\\b[^|;&\\n]*--context[= ]+(?!k3d-)",
     "\\bkubectl\\b[^|;&\\n]*\\bconfig\\b[^|;&\\n]*\\buse-context\\s+(?!k3d-)",
     "--kubeconfig(?:=|\\s+)(?!\\s)(?![\"']?(?:~|\\$HOME|\\$\\{HOME\\}|/Users/[^/\\s\"']+|/home/[^/\\s\"']+)/\\.config/k3d/kubeconfig-[\\w.-]+\\.yaml[\"']?(?:\\s|$|[;&|)`]))",
-    "(?:^|[\\s;&|(`])KUBECONFIG=(?![\"']?(?:~|\\$HOME|\\$\\{HOME\\}|/Users/[^/\\s\"']+|/home/[^/\\s\"']+)/\\.config/k3d/kubeconfig-[\\w.-]+\\.yaml[\"']?(?:\\s|$|[;&|)`]))",
+    "(?:^|[\\s;&|(`\"'])KUBECONFIG=(?![\"']?(?:~|\\$HOME|\\$\\{HOME\\}|/Users/[^/\\s\"']+|/home/[^/\\s\"']+)/\\.config/k3d/kubeconfig-[\\w.-]+\\.yaml[\"']?(?:\\s|$|[;&|)`]))",
     "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)terraform\\b(?:\\s+-chdir=\\S+)*\\s+(?:import|state)\\b",
     "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+|\\bnpx\\s+(?:-\\S+\\s+)*|\\bnpm\\s+(?:exec|x)\\s+(?:-\\S+\\s+)*(?:--\\s+)?)(?:firebase(?:-tools)?|gsutil)(?:@\\S*)?(?=\\s|$|[;&|)`'\\\"])",
     "\\.config/gcloud\\b",
