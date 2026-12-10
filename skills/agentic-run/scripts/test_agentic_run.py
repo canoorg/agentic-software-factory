@@ -1173,6 +1173,43 @@ class Proofs(Case):
         self.assertEqual(lint(importance="urgent", effort="XL"),
                          ["importance 'urgent' is not one of must, should, could", "effort 'XL' is not one of S, M, L"])
 
+    def lint_set(self):
+        a = type("Args", (), {"project": self.p, "ticket": None})
+        return run(ar.cmd_lint, a)
+
+    def test_the_lint_names_the_tickets_of_a_loop_of_three_and_ignores_a_done_ticket_in_it(self):
+        self.contract()
+        self.ticket("A-1", deps="[A-3]")
+        self.ticket("A-2", deps="[A-1]")
+        self.ticket("A-3", deps="[A-2]")
+        self.ticket("A-4", deps="[A-3]")
+        out, _, code = self.lint_set()
+        self.assertEqual(code, 3)
+        self.assertIn("dependency loop A-1 -> A-3 -> A-2 -> A-1", out)
+        self.assertEqual(out.count("dependency loop"), 1)
+        self.ticket("A-3", deps="[A-2]", tail=result_line())
+        self.assertEqual(self.lint_set()[2], 0)
+
+    def test_the_lint_names_an_auto_ticket_of_two_lanes_and_passes_an_owner_ticket_of_two_lanes(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core"}, "ops": {"path": ".", "checklist": "infra"}})
+        self.ticket("A-1", other_repos="[ops]")
+        self.ticket("A-2", other_repos="[ops]", mode="owner")
+        self.ticket("A-3", repo="ops", other_repos="[ops]")
+        out, _, code = self.lint_set()
+        self.assertEqual(code, 3)
+        self.assertIn("A-1 mixes the lanes platform, software", out)
+        self.assertNotIn("A-2 mixes", out)
+        self.assertNotIn("A-3 mixes", out)
+
+    def test_the_lint_names_both_files_of_one_id_and_counts_a_done_one(self):
+        self.contract()
+        first = self.ticket("A-1")
+        with open(first, encoding="utf-8") as f:
+            second = write(os.path.join(self.p, "docs", "epics", "a", "done", "A-1.md"), f.read() + result_line())
+        out, _, code = self.lint_set()
+        self.assertEqual(code, 3)
+        self.assertIn("A-1 is the ID of two files: %s, %s" % (first, second), out)
+
     def test_cleanup_leaves_only_the_default_branch_of_done_tickets(self):
         remote = os.path.join(self.root, "remote.git")
         ar.sh(["git", "init", "-q", "--bare", remote])

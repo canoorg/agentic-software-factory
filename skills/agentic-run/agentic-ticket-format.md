@@ -97,6 +97,8 @@ A header value may stand in quotes: `title: "Fix: x"` reads `Fix: x` everywhere 
 | `mode` | `auto`: may run unattended. `owner`: needs the human and is never started |
 | `milestone`, `title` | Order and display |
 
+Three rules of `ar lint` read the whole set and end it with exit 3: a loop in the `deps` of open tickets (named as `A-1 -> A-3 -> A-2 -> A-1`); an `auto` ticket whose `repo` and `other_repos` lie in two lanes of the contract (an `owner` ticket may); one ID in two ticket files, done ones included (both paths named). They run when `ar lint` is called without a ticket ID.
+
 `mode: owner` goes to every ticket that does something irreversible, costs money, is visible outside or needs an access only the human has.
 
 The master chooses per role in the first lines of the brief, model and optional effort level: `Model: opus high` (worker), `Acceptance: sonnet`, `Review: fable xhigh`. How it chooses: `~/.claude/PRINCIPLES.md`, section "Model and effort for delegated work". What it chooses from: the global defaults, key `models` (per model its `provider`, `cost` rank from 1 = cheapest, and `for`, what it is suited for) and key `providers` (per provider its `cli` and how a `session` is started); a project contract that sets either key is exit 4. `start` ends with exit 4 before any session when a model of the run (named in the brief, by `--model` or by the table below) is not listed, its provider is not listed, its provider's CLI is not installed, or the provider is not `claude`: the script starts only Claude Code sessions, because the guard of the other CLIs is unproven. Without a defaults file nothing is checked, as for `forbidden`.

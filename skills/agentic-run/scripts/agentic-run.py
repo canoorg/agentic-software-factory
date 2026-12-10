@@ -360,15 +360,19 @@ def parse_ticket(path):
     return t
 
 
+def parsed_tickets(project, c):
+    """Every ticket file under the ticket folder, done ones included, in path order; a file with no ticket header is left out."""
+    paths = sorted(glob.glob(os.path.join(project, c["tickets"], "**", "*.md"), recursive=True))
+    return [t for t in map(parse_ticket, paths) if t]
+
+
 def load_tickets(project, c):
     found = {}
-    for p in sorted(glob.glob(os.path.join(project, c["tickets"], "**", "*.md"), recursive=True)):
-        t = parse_ticket(p)
-        if t:
-            old = [k for k in LEGACY_HEADER if k in t]
-            if old:
-                die("Ticket %s has the legacy header key '%s' (%s); %s" % (t["id"], old[0], p, MIGRATE), 4)
-            found[t["id"]] = t
+    for t in parsed_tickets(project, c):
+        old = [k for k in LEGACY_HEADER if k in t]
+        if old:
+            die("Ticket %s has the legacy header key '%s' (%s); %s" % (t["id"], old[0], t["path"], MIGRATE), 4)
+        found[t["id"]] = t
     if not found:
         die("No tickets with a header under %s" % c["tickets"], 4)
     unknown = sorted({d for t in found.values() for d in t["deps"] if d not in found})
@@ -442,6 +446,39 @@ def lint_ticket(t):
     return problems
 
 
+def dependency_loops(open_tickets):
+    """One loop per start of a walk over the deps among open tickets, as the list of IDs from its first back to it."""
+    loops, settled = [], set()
+
+    def walk(tid, path):
+        if tid in path:
+            loops.append(path[path.index(tid):] + [tid])
+        elif tid in open_tickets and tid not in settled:
+            for dep in open_tickets[tid]["deps"]:
+                walk(dep, path + [tid])
+            settled.add(tid)
+
+    for tid in sorted(open_tickets):
+        walk(tid, [])
+    return loops
+
+
+def lint_set(project, c, ts, state):
+    """Problems that lie between tickets, as lines: a loop of deps among open tickets, an auto ticket of two lanes, one ID in
+    two files (done ones included)."""
+    open_tickets = {i: t for i, t in ts.items() if status_of(state, i) != DONE}
+    lines = ["dependency loop " + " -> ".join(loop) for loop in dependency_loops(open_tickets)]
+    for tid, t in sorted(open_tickets.items()):
+        lanes = {repo_lane(c["repos"].get(name, {}), c) for name in [t.get("repo")] + t["other_repos"]}
+        if t.get("mode") != "owner" and len(lanes) > 1:
+            lines.append("%s mixes the lanes %s: platform and software are separate, one ticket each" % (tid, ", ".join(sorted(lanes))))
+    paths = {}
+    for t in parsed_tickets(project, c):
+        paths.setdefault(t["id"], []).append(t["path"])
+    lines += ["%s is the ID of two files: %s" % (tid, ", ".join(files)) for tid, files in sorted(paths.items()) if len(files) > 1]
+    return lines
+
+
 def cmd_lint(a):
     """Lint one ticket, or every ticket that is not done. Exit 3 when a ticket has problems."""
     project = os.path.abspath(a.project)
@@ -454,6 +491,9 @@ def cmd_lint(a):
         for problem in lint_ticket(ts[tid]):
             bad += 1
             print("%-8s %s" % (tid, problem))
+    for line in [] if a.ticket else lint_set(project, c, ts, state):
+        bad += 1
+        print(line)
     print("Lint: %d problem(s)" % bad)
     sys.exit(3 if bad else 0)
 
@@ -590,9 +630,12 @@ def ticket_branch(tid):
     return "ticket/" + tid
 
 
-def lane_of(t, c):
-    cfg = c["repos"].get(t.get("repo"), {})
+def repo_lane(cfg, c):
     return c["lanes"].get(cfg.get("checklist", "core"), "software")
+
+
+def lane_of(t, c):
+    return repo_lane(c["repos"].get(t.get("repo"), {}), c)
 
 
 def needs_cluster(t, c):
@@ -1841,7 +1884,7 @@ def start_ticket(a, ctx):
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
         die("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]), 4,
             "no-check", [t["id"]])
-    lanes = {c["lanes"].get(cfg.get("checklist", "core"), "software") for _, cfg, _ in repos}
+    lanes = {repo_lane(cfg, c) for _, cfg, _ in repos}
     if len(lanes) > 1:
         die("Ticket %s mixes the lanes %s: platform and software are separate, one ticket each" % (t["id"], ", ".join(sorted(lanes))), 4,
             "mixed-lanes", [t["id"]])
