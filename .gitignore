@@ -9,6 +9,7 @@
 !/PRINCIPLES.md
 !/agentic-run.defaults.json
 !/.github/
+!/.gitleaks.toml
 !/agents/
 /agents/impeccable-*
 !/skills/

@@ -2,14 +2,14 @@
 
 A ticket workflow for Claude Code and the global rules it works by, kept as the folder `~/.claude`. A master session picks tickets; a script (`skills/agentic-run/scripts/agentic-run.py`) runs one worker session per ticket in a git worktree, has an acceptance checker and a reviewer judge the result in sessions of their own, repeats until both are clean, merges, and waits for the pipeline of the pushed commit. `PRINCIPLES.md` holds the rules for decisions and code and is loaded into every session through `CLAUDE.md`.
 
-Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licensed work; each keeps its `LICENSE` and `SOURCE.md`.
+Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licensed work; each keeps its `LICENSE` and `SOURCE.md`. Sources and licences of everything named from others: [below](#sources-and-licences-of-what-others-made).
 
 ## What it needs
 
 Required:
 
 - **Claude Code** (the CLI `claude`); the script starts Claude Code sessions only. Tested with 2.1.325.
-- **Git** and **Python 3** (standard library only, no `pip`). Tested with Git 2.51.0 and Python 3.15.2.
+- **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2.
 - **macOS.** The GitLab token lives in the Keychain (`security`), its rotation is a `launchd` job, and the watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app. Other systems are not tested.
 
 The author's choices, needed only by projects that use them:
@@ -18,11 +18,11 @@ The author's choices, needed only by projects that use them:
 - **`agentic-run.defaults.json`:** `tools` holds only what every project needs (`git`, `jq`) and `services` is empty; a project names its own stack under `tools` and `services` of its contract (`.claude/agentic-run.json`). The `forbidden` guard patterns fit a Kubernetes, Terraform and Google Cloud project; a different stack edits that list in its own copy.
 - **`rtk`**, a token-saving CLI proxy: `CLAUDE.md` imports `RTK.md`. Without `rtk` the text is loaded and changes nothing; delete the line `@RTK.md` if you do not want it.
 
-The tests run by themselves on every push and pull request; the run of a push is seen under the Actions tab of the GitHub mirror, `canoorg/agentic-software-factory`.
+The tests and a secret scan of the whole history (gitleaks, allow file `.gitleaks.toml`, one reason per entry) run by themselves on every push and pull request; the run is seen under the Actions tab of `canoorg/agentic-software-factory` on GitHub.
 
 ## Install
 
-You need only Claude Code, Git and Python 3 to start:
+You need only Claude Code, Git and Python 3.11 or newer to start:
 
 ```
 git clone <url of this repo> ~/agentic-software-factory
@@ -54,13 +54,30 @@ Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skil
 
 Order in a project: `agentic-requirements-analyzer` → `agentic-spec-master` (with `agentic-spec-reviewer`) → `agentic-create` → `agentic-master` with `agentic-run` → `agentic-milestone-review` → `agentic-milestone-close`. `agentic-master-shell` runs once per project, before its first ticket.
 
-## Not included
+## Sources and licences of what others made
 
-`checklists` in `agentic-run.defaults.json` names plugins and skills that ticket sessions of an area switch on. They are not in this repo; a missing one only means the session runs without it.
+Read on the pages named below on 2026-12-10. The texts of the checklists are this repo's own; they only name the skills and plugins of others.
 
-- Plugins of the marketplace `claude-plugins-official`: `jdtls-lsp`, `context7`, `frontend-design`, `playwright`, `typescript-lsp`. Install with Claude Code's `/plugin` command.
-- The plugin `taste-skill@taste-skill` and the skills `impeccable`, `apple-design`, `emil-design-eng`, `animate`, `animation-performance`, `review-animations`, `mobile-native`, `break-ui`: their source and licence are not recorded in this repo. Install them from a source you trust or remove them from `checklists`.
-- The script keeps the plugins `rtk-plugin` and `security-guidance` switched on in ticket sessions if they are installed; none is required.
+Taken into this repo (derived, each keeps its `LICENSE` and `SOURCE.md`):
+
+| Skills here | Source | Licence |
+|---|---|---|
+| `agentic-systematic-debugging`, `agentic-test-driven-development`, `agentic-verification-before-completion` | `systematic-debugging`, `test-driven-development`, `verification-before-completion` of [`obra/superpowers`](https://github.com/obra/superpowers) | MIT, copyright 2025 Jesse Vincent ([LICENSE](https://github.com/obra/superpowers/blob/main/LICENSE)) |
+
+Not in this repo. `checklists` in `agentic-run.defaults.json` names plugins and skills that ticket sessions of an area switch on; a missing one only means the session runs without it. Install them from the source named:
+
+| Name | Source | Licence |
+|---|---|---|
+| plugins `jdtls-lsp`, `frontend-design`, `typescript-lsp` and `security-guidance` | marketplace `claude-plugins-official`, [`anthropics/claude-plugins-official`](https://github.com/anthropics/claude-plugins-official), folder `plugins/<name>` | Apache-2.0 (`LICENSE` in each folder, e.g. [`security-guidance`](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/security-guidance/LICENSE)) |
+| plugins `context7` and `playwright` | same marketplace, folder `external_plugins/<name>`: a pointer to the MCP server of Upstash (`context7`) and of Microsoft (`@playwright/mcp`) | the folders hold no licence file; the marketplace is Apache-2.0 ([LICENSE](https://github.com/anthropics/claude-plugins-official/blob/main/LICENSE)); the server projects [`upstash/context7`](https://github.com/upstash/context7) MIT and [`microsoft/playwright-mcp`](https://github.com/microsoft/playwright-mcp) Apache-2.0 |
+| plugin `taste-skill@taste-skill` | [`Leonxlnx/taste-skill`](https://github.com/Leonxlnx/taste-skill) | MIT, copyright 2026 Leonxlnx ([LICENSE](https://github.com/Leonxlnx/taste-skill/blob/main/LICENSE)) |
+| skill `impeccable` | [`pbakaus/impeccable`](https://github.com/pbakaus/impeccable) | Apache-2.0, copyright 2025 Paul Bakaus ([LICENSE](https://github.com/pbakaus/impeccable/blob/main/LICENSE)) |
+| skills `apple-design`, `emil-design-eng`, `animate`, `animation-performance`, `review-animations`, `mobile-native`, `break-ui` | folder `skills/<name>` of [`emilkowalski/skills`](https://github.com/emilkowalski/skills) | MIT, copyright 2026 Emil Kowalski ([LICENSE](https://github.com/emilkowalski/skills/blob/main/LICENSE)) |
+| plugin `rtk-plugin@enix` (optional, the script keeps it on if installed) | [`enixCode/plugins`](https://github.com/enixCode/plugins) | none stated: the page shows no licence file; nothing of it is copied here |
+
+## Contributing
+
+GitHub is the source of truth of this repo: `canoorg/agentic-software-factory`. A contribution is a pull request on GitHub. Who may open one is limited by GitHub's interaction limit, which the owner renews when it expires. The limit lapses by itself (GitHub allows 24 hours to 6 months): when it expires and is not renewed, anyone with a GitHub account can open pull requests again. The end date is recorded in the restart document of the platform repo (`docs/restart.md`).
 
 ## Machine-local, never in the repo
 

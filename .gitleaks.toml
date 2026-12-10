@@ -1,0 +1,22 @@
+title = "agentic-software-factory"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The old token of the rotation test is an invented value that the fake Keychain returns; no service knows it"
+condition = "AND"
+paths = ['''skills/agentic-run/scripts/test_rotate_token\.py''']
+regexes = ['''glpat-old-token-1a2b3c''']
+
+[[allowlists]]
+description = "The new token of the rotation test is an invented value that the fake GitLab answers with; no service knows it"
+condition = "AND"
+paths = ['''skills/agentic-run/scripts/test_rotate_token\.py''']
+regexes = ['''glpat-new-token-9z8y7x''']
+
+[[allowlists]]
+description = "The token of the tests of the workflow script is an invented value that the fake GitLab accepts; no service knows it"
+condition = "AND"
+paths = ['''skills/agentic-run/scripts/test_agentic_run\.py''']
+regexes = ['''glpat-test-token-7f3a9c''']

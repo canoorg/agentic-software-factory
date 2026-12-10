@@ -12,6 +12,8 @@ mkdir /workspace
 tar -x -C /workspace
 apt-get update -qq >/dev/null
 apt-get install -y -qq git=1:2.43.0-1ubuntu7.5 python3=3.12.3-0ubuntu2.1 python3.12=3.12.3-1ubuntu0.18 curl=8.5.0-2ubuntu10.16 >/dev/null
+git -C /workspace init -q
+git -C /workspace add -A
 ln -s /workspace "$HOME/.claude"
 cd /workspace
 python3 --version

@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 import urllib.parse
 from unittest import mock
@@ -6169,9 +6170,31 @@ class TokenName(unittest.TestCase):
         self.assertEqual(r.stdout, "")
 
 
-WORKFLOW = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), ".github", "workflows", "tests.yml")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+WORKFLOW = os.path.join(REPO_ROOT, ".github", "workflows", "tests.yml")
+ALLOW_FILE = os.path.join(REPO_ROOT, ".gitleaks.toml")
+SCAN_COMMAND = "gitleaks git --no-banner --redact --config .gitleaks.toml --exit-code 1 ."
+RED_CASE_COMMAND = "python3 skills/agentic-run/scripts/test_agentic_run.py SecretScan"
 TEST_COMMANDS = ("python3 skills/agentic-run/scripts/test_agentic_run.py",
                  "python3 skills/agentic-run/scripts/test_rotate_token.py")
+
+
+def secret_scan_problems(text):
+    job = re.search(r"^  secret-scan:\n((?:    .*\n|\n)+)", text, re.M)
+    if not job:
+        return ["no secret-scan job"]
+    body = job.group(1)
+    problems = []
+    if not re.search(r"^\s*fetch-depth: 0\s*$", body, re.M):
+        problems.append("the secret scan does not fetch the whole history")
+    if not re.search(r"^\s*GITLEAKS_SHA256: [0-9a-f]{64}\s*$", body, re.M) or "sha256sum --check --strict" not in body:
+        problems.append("gitleaks is not pinned by a checksum that is checked")
+    if not re.search(r"^\s*GITLEAKS_VERSION: \d+\.\d+\.\d+\s*$", body, re.M):
+        problems.append("gitleaks has no pinned version")
+    for command in (SCAN_COMMAND, RED_CASE_COMMAND):
+        if not re.search(rf"^\s*run: {re.escape(command)}\s*$", body, re.M):
+            problems.append(f"missing scan command: {command}")
+    return problems
 
 
 def workflow_problems(text):
@@ -6179,6 +6202,7 @@ def workflow_problems(text):
     problems += [f"not pinned by a commit SHA: {u}" for u in re.findall(r"^\s*-?\s*uses:\s*(\S+)", text, re.M)
                  if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", u)]
     problems += [f"a step can pass while failing: {m}" for m in re.findall(r"^\s*(continue-on-error:.*|if:.*)$", text, re.M)]
+    problems += secret_scan_problems(text)
     blocks = re.findall(r"^\s*permissions:[ \t]*(.*)\n((?:[ \t]+\S.*\n)*)", text, re.M)
     if [(inline, body) for inline, body in blocks] != [("", "  contents: read\n")]:
         problems.append("permissions are not exactly contents: read")
@@ -6199,7 +6223,7 @@ class Workflow(unittest.TestCase):
 
     def test_an_action_pinned_by_tag_is_found(self):
         text = re.sub(r"(uses: \S+)@[0-9a-f]{40}", r"\1@v7", self.text())
-        self.assertEqual(workflow_problems(text), ["not pinned by a commit SHA: actions/checkout@v7"])
+        self.assertEqual(workflow_problems(text), ["not pinned by a commit SHA: actions/checkout@v7"] * 2)
 
     def test_wider_permissions_are_found(self):
         text = self.text().replace("  contents: read\n", "  contents: write\n", 1)
@@ -6215,9 +6239,131 @@ class Workflow(unittest.TestCase):
     def test_the_runner_is_fixed_and_the_run_bounded(self):
         text = self.text()
         self.assertNotRegex(text, r"runs-on:.*latest")
-        self.assertRegex(text, r"timeout-minutes: \d+")
+        jobs = len(re.findall(r"^  [\w-]+:\n    runs-on: ubuntu-\d+\.\d+\n    timeout-minutes: \d+\n", text, re.M))
+        self.assertEqual(jobs, 2)
         self.assertNotIn("pull_request_target", text)
         self.assertNotIn("secrets.", text)
+
+    def test_the_secret_scan_is_found_missing(self):
+        text = re.sub(r"\n  secret-scan:\n(?:    .*\n|\n)+", "\n", self.text())
+        self.assertEqual(workflow_problems(text), ["no secret-scan job"])
+
+    def test_a_scan_of_a_shallow_clone_is_found(self):
+        text = self.text().replace("fetch-depth: 0", "fetch-depth: 1")
+        self.assertEqual(workflow_problems(text), ["the secret scan does not fetch the whole history"])
+
+    def test_a_download_whose_checksum_is_not_checked_is_found(self):
+        text = self.text().replace("sha256sum --check --strict", "sha256sum")
+        self.assertEqual(workflow_problems(text), ["gitleaks is not pinned by a checksum that is checked"])
+
+    def test_a_scan_that_cannot_turn_the_run_red_is_found(self):
+        text = self.text().replace("--exit-code 1", "--exit-code 0")
+        self.assertEqual(workflow_problems(text), [f"missing scan command: {SCAN_COMMAND}"])
+
+
+def allow_file_problems(text):
+    allowlists = tomllib.loads(text).get("allowlists", [])
+    problems = []
+    for entry in allowlists:
+        name = entry.get("description", "").strip() or "unnamed entry"
+        for field in ("description", "paths", "regexes"):
+            if not entry.get(field):
+                problems.append(f"{name}: no {field}")
+        if entry.get("condition") != "AND":
+            problems.append(f"{name}: path and regex must both match (condition AND)")
+    return problems
+
+
+def gitleaks_binary():
+    return os.environ.get("GITLEAKS_BIN") or shutil.which("gitleaks")
+
+
+def token_shaped_strings(root):
+    listing = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", ":!.gitleaks.toml"],
+                             capture_output=True, text=True, check=True)
+    found = []
+    for relpath in filter(None, listing.stdout.split("\0")):
+        if not os.path.isfile(os.path.join(root, relpath)):
+            continue
+        with open(os.path.join(root, relpath), encoding="utf-8", errors="ignore") as f:
+            found += [(relpath, token) for token in re.findall(r"glpat-[A-Za-z0-9_-]+", f.read())]
+    return found
+
+
+class AllowFile(unittest.TestCase):
+    def text(self):
+        with open(ALLOW_FILE, encoding="utf-8") as f:
+            return f.read()
+
+    def test_every_entry_names_path_pattern_and_reason(self):
+        self.assertEqual(allow_file_problems(self.text()), [])
+
+    def test_an_entry_without_a_reason_is_found(self):
+        text = re.sub(r"^description = .*\n", 'description = ""\n', self.text(), count=1, flags=re.M)
+        self.assertEqual(allow_file_problems(text), ["unnamed entry: no description"])
+
+    def test_an_entry_without_a_path_is_found(self):
+        text = re.sub(r"^paths = .*\n", "", self.text(), count=1, flags=re.M)
+        self.assertEqual([p.rsplit(": ", 1)[1] for p in allow_file_problems(text)], ["no paths"])
+
+    def test_the_token_shaped_strings_of_the_repo_are_allowed_with_their_path(self):
+        entries = tomllib.loads(self.text())["allowlists"]
+        found = token_shaped_strings(REPO_ROOT)
+        self.assertTrue(found)
+        for relpath, token in found:
+            allowed = any(re.search(p, relpath) for e in entries for p in e["paths"]
+                          if any(re.search(r, token) for r in e["regexes"]))
+            self.assertTrue(allowed, f"a token of {len(token)} characters in {relpath} has no entry in .gitleaks.toml")
+
+    def test_a_token_shaped_string_in_an_untracked_file_is_not_read(self):
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, True)
+        subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+        write(os.path.join(repo, "tracked.txt"), "glpat" + "-tracked-0001\n")
+        write(os.path.join(repo, "untracked.txt"), "glpat" + "-untracked-0002\n")
+        subprocess.run(["git", "-C", repo, "add", "tracked.txt"], check=True)
+        self.assertEqual(token_shaped_strings(repo), [("tracked.txt", "glpat" + "-tracked-0001")])
+
+    def test_a_tracked_file_removed_from_the_working_tree_is_skipped(self):
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, True)
+        subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+        write(os.path.join(repo, "kept.txt"), "glpat" + "-kept-0001\n")
+        write(os.path.join(repo, "removed.txt"), "glpat" + "-removed-0002\n")
+        subprocess.run(["git", "-C", repo, "add", "."], check=True)
+        os.remove(os.path.join(repo, "removed.txt"))
+        self.assertEqual(token_shaped_strings(repo), [("kept.txt", "glpat" + "-kept-0001")])
+
+
+@unittest.skipUnless(gitleaks_binary(), "gitleaks is not installed; the secret-scan job of the workflow runs this class")
+class SecretScan(unittest.TestCase):
+    PLANTED_KEY = "AKIA" + "Q7XKZ3MWB5TNH2PD"
+
+    def throwaway_repo(self, files):
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, True)
+        for args in (["init", "-q"], ["config", "user.email", "t@example.org"], ["config", "user.name", "t"]):
+            subprocess.run(["git", "-C", repo, *args], check=True)
+        for name, content in files.items():
+            write(os.path.join(repo, name), content)
+        subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", repo, "commit", "-qm", "files"], check=True)
+        return repo
+
+    def scan(self, repo):
+        return subprocess.run([gitleaks_binary(), "git", "--no-banner", "--no-color", "--redact", "--verbose", "--config", ALLOW_FILE,
+                               "--exit-code", "1", repo], capture_output=True, text=True)
+
+    def test_a_planted_key_in_a_plain_file_turns_the_scan_red_and_names_the_file(self):
+        repo = self.throwaway_repo({"deploy.env": f"aws_access_key_id = {self.PLANTED_KEY}\n"})
+        r = self.scan(repo)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"File:\s+deploy\.env")
+
+    def test_the_same_repo_without_the_key_is_clean(self):
+        repo = self.throwaway_repo({"deploy.env": "aws_access_key_id = none\n"})
+        r = self.scan(repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
