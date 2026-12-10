@@ -758,10 +758,36 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
             lock = Lock(project, "bookkeeping")
             lock.acquire(blocking=True, owner=tid)
             try:
-                git(project, "add", "--", *files)
-                git(project, "commit", "-q", "-m", "agentic-run: %s %s" % (tid, status), "--", *files, check=False)
+                commit_files(project, c.get("main_branch", "main"), files, "agentic-run: %s %s" % (tid, status))
             finally:
                 lock.release()
+
+
+def commit_files(path, main, files, message):
+    """Commits `files` of the checkout `path`, which stands on `main`, and stages them, as `git commit -- <files>` does:
+    the commit made in a borrowed repo, the branch and the index entries moved through its view, so no hook, filter or
+    signing program a setting of the repo names runs. Nothing when the files hold what HEAD holds."""
+    def step(repo, *args, env=None):
+        failed, out = clean_git(repo, *args, env=env)
+        if failed:
+            die("Bookkeeping of %s not committed: %s" % (path, failed))
+        return out
+
+    head = git(path, "rev-parse", "HEAD")
+    with borrowed(path) as clean:
+        staged = {"GIT_INDEX_FILE": os.path.join(clean, "index")}
+        step(clean, "read-tree", head, env=staged)
+        step(clean, "--work-tree=" + path, "add", "--", *files, env=staged)
+        tree = step(clean, "write-tree", env=staged)
+        if tree == git(clean, "rev-parse", head + "^{tree}"):
+            return
+        sha = step(clean, "commit-tree", tree, "-p", head, "-m", message, env=identity(path))
+        unadopted = adopt(clean, path, sha)
+        if unadopted:
+            die("Bookkeeping of %s not committed: %s" % (path, unadopted))
+        at = view(clean, path)
+        step(at, "update-ref", "refs/heads/" + main, sha, head)
+        step(at, "--work-tree=" + path, "add", "--", *files, env={"GIT_INDEX_FILE": index_of(path)})
 
 
 RESULT_HEAD = "## Result"
@@ -816,10 +842,16 @@ def close_run(project, c, t, run, status, model, rounds, commits, note, extra, u
 
 
 def dirty(repo, project, c):
-    """Uncommitted changes in a ticket repo, not counting the bookkeeping files of the project."""
-    if repo != project:
-        return git(repo, "status", "--porcelain")
-    return git(repo, "status", "--porcelain", "--", ".", *[":(exclude)" + f for f in book_files(project, c)])
+    """Uncommitted changes in a ticket repo, not counting the bookkeeping files of the project: read through a view of
+    the repo, so no fsmonitor, filter or hook a setting of the repo names runs."""
+    excluded = [":(exclude)" + f for f in book_files(project, c)] if repo == project else []
+    with borrowed(repo) as clean:
+        at, env = at_checkout(clean, repo)
+        failed, changes = clean_git(at, "--work-tree=" + os.path.abspath(repo), "--no-optional-locks", "status",
+                                    "--porcelain", "--", ".", *excluded, env=env)
+    if failed:
+        die("Status of %s unread: %s" % (repo, failed))
+    return changes
 
 
 def status_of(state, tid):
@@ -1216,12 +1248,13 @@ def gate(repos, rev, acc, project, c, wanted):
     for name, _, path in repos:
         if dirty(path, project, c):
             problems.append("uncommitted changes in " + name)
-        for label, verdict in (("Review", rev), ("Acceptance", acc)):
-            sha = (verdict or {}).get("sha")
-            sha = sha.get(name) if isinstance(sha, dict) else sha if len(repos) == 1 else None
-            if verdict and subprocess.run(["git", "-C", path, "diff", "--quiet", str(sha), "HEAD"],
-                                          capture_output=True).returncode != 0:
-                problems.append("%s does not apply to the current state of %s" % (label, name))
+        head = git(path, "rev-parse", "HEAD")
+        with borrowed(path) as clean:
+            for label, verdict in (("Review", rev), ("Acceptance", acc)):
+                sha = (verdict or {}).get("sha")
+                sha = sha.get(name) if isinstance(sha, dict) else sha if len(repos) == 1 else None
+                if verdict and clean_git(clean, "diff", "--quiet", "--end-of-options", str(sha), head)[0]:
+                    problems.append("%s does not apply to the current state of %s" % (label, name))
     problems += [label + " is missing" for label, verdict in (("Review", rev), ("Acceptance", acc)) if not verdict]
     invalid, findings, crit = verdict_lists(rev, acc, wanted)
     problems += invalid
@@ -1232,15 +1265,6 @@ def gate(repos, rev, acc, project, c, wanted):
     if acc and (not crit or failed):
         problems.append("Acceptance: %d of %d not passed" % (len(failed), len(crit)))
     return problems, findings, crit, failed
-
-
-def merge(path, main, branch, message):
-    git(path, "checkout", "-q", main)
-    git(path, "merge", "--squash", "-q", branch)
-    if subprocess.run(["git", "-C", path, "diff", "--cached", "--quiet"]).returncode != 0:
-        git(path, "commit", "-q", "-m", message)
-    git(path, "branch", "-q", "-D", branch)
-    return git(path, "rev-parse", "--short", "HEAD")
 
 
 class Sessions:
@@ -1391,49 +1415,65 @@ def limit_wait(text, now=None):
 
 
 def worktree(project, tid, name, path, branch, main):
-    """Create or reuse the worktree of one repo for a run; returns its path. The primary checkout stays on main."""
+    """Create or reuse the worktree of one repo for a run; returns its path. The primary checkout stays on main. Only
+    git writes the files that make a worktree of a repo, into that repo: that one step runs there, without hooks and
+    without a checkout; the branch and the checkout are made through a view, where no setting of the repo runs."""
     wt = os.path.join(project, ".agentic-run", "wt", tid, name)
     if os.path.isdir(os.path.join(wt, ".git")) or os.path.isfile(os.path.join(wt, ".git")):
         return wt
     os.makedirs(os.path.dirname(wt), exist_ok=True)
-    if git(path, "rev-parse", "--verify", "-q", branch, check=False):
-        git(path, "worktree", "add", "-q", wt, branch)
-    else:
-        git(path, "worktree", "add", "-q", "-b", branch, wt, main)
+    with borrowed(path) as clean:
+        failed = "" if git(path, "rev-parse", "--verify", "-q", branch, check=False) else clean_git(
+            view(clean, path), "update-ref", "refs/heads/" + branch, git(path, "rev-parse", "--verify", main), "")[0]
+        if not failed:
+            git(path, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--no-checkout", wt, branch)
+            at, env = at_checkout(clean, wt)
+            failed = clean_git(at, "--work-tree=" + wt, "reset", "-q", "--hard", env=env)[0]
+    if failed:
+        die("Worktree %s of %s not made: %s" % (wt, branch, failed), 4, "worktree")
     return wt
 
 
 def align_with_main(wt, main):
-    """Before a worker starts: a ticket branch without commits of its own moves to the current main (a fast-forward).
-    One with commits of its own keeps them and is not rebased. Returns the number of commits of main the branch lacks."""
+    """Before a worker starts: a ticket branch without commits of its own moves to the current main (a fast-forward),
+    through the view of a borrowed repo. One with commits of its own keeps them and is not rebased. Returns the number of
+    commits of main the branch lacks."""
     if git(wt, "rev-list", "--count", main + "..HEAD") == "0":
-        if subprocess.run(["git", "-C", wt, "merge", "--ff-only", "-q", main], capture_output=True).returncode:
+        with borrowed(wt) as clean:
+            failed = move_checkout(clean, wt, git(wt, "rev-parse", "--abbrev-ref", "HEAD"), git(wt, "rev-parse", main),
+                                   git(wt, "rev-parse", "HEAD"))
+        if failed:
             die("Worktree %s cannot be brought onto `%s` by a fast-forward; clean it or remove it, then start again"
                 % (wt, main), 4, "worktree")
         return 0
     return int(git(wt, "rev-list", "--count", "HEAD.." + main))
 
 
-def drop_worktree(path, wt, branch):
+def remove_worktree(path, wt):
     subprocess.run(["git", "-C", path, "-c", "core.hooksPath=/dev/null", "worktree", "remove", "--force", wt], capture_output=True)
+
+
+def drop_branch(path, branch):
     subprocess.run(["git", "-C", path, "-c", "core.hooksPath=/dev/null", "branch", "-q", "-D", branch], capture_output=True)
 
 
-def rebase_onto_main(wt, main):
-    """Bring the current main into the ticket branch. Returns '' or the conflict text.
+def drop_worktree(path, wt, branch):
+    remove_worktree(path, wt)
+    drop_branch(path, branch)
+
+
+def rebase_onto_main(clean, wt, branch, held):
+    """Bring `held`, the commit main stands on, into the ticket branch `branch` checked out at `wt`. Returns '' or the
+    conflict text.
 
     A branch that holds main already stays as it is. Else it is rebased; when the rebase conflicts, a merge of main is
-    tried, which keeps a conflict that the worker resolved in an earlier merge of main."""
-    if subprocess.run(["git", "-C", wt, "merge-base", "--is-ancestor", main, "HEAD"]).returncode == 0:
+    tried, which keeps a conflict that the worker resolved in an earlier merge of main. Both are made in a worktree of
+    the borrowed repo `clean` and the branch is moved through its view, so no setting of the repo runs."""
+    head = git(wt, "rev-parse", "HEAD")
+    if not clean_git(clean, "merge-base", "--is-ancestor", held, head)[0]:
         return ""
-    r = subprocess.run(["git", "-C", wt, "rebase", "-q", main], capture_output=True, text=True)
-    if r.returncode == 0:
-        return ""
-    subprocess.run(["git", "-C", wt, "rebase", "--abort"], capture_output=True)
-    if subprocess.run(["git", "-C", wt, "merge", "-q", "--no-edit", main], capture_output=True).returncode == 0:
-        return ""
-    subprocess.run(["git", "-C", wt, "merge", "--abort"], capture_output=True)
-    return (r.stdout + r.stderr).strip()[-300:] or "rebase failed"
+    how, new = onto_held(clean, head, held, "Merge %s into %s" % (held[:12], branch), identity(wt))
+    return move_checkout(clean, wt, branch, new, head) if how else new
 
 
 def locked_merge(project, name, owner, *args, note=lambda state, waits: None):
@@ -1445,34 +1485,62 @@ def locked_merge(project, name, owner, *args, note=lambda state, waits: None):
         lock.acquire(blocking=True, owner=owner)
     note("merging", "merge")
     try:
-        return merge_worktree(*args)
+        return merge_worktree(project, *args)
     finally:
         lock.release()
 
 
-def merge_worktree(path, wt, main, branch, message, check_cmd):
-    """Squash-merge the ticket branch into main of the primary checkout. Returns (sha, problem, note).
+def merge_worktree(project, path, wt, main, branch, message, check_cmd):
+    """Squash-merge the ticket branch into main of the primary checkout, which stands on main. Returns (sha, problem,
+    note). Rebase and squash commit are made in a borrowed repo and both branches moved through its view, so no setting
+    of the repo runs. The squash commit is made and main moved under the lock `record` commits on main under.
 
     The check command runs only when the rebase moved HEAD: an unmoved HEAD is the tree the checkers saw."""
-    before = git(wt, "rev-parse", "HEAD")
-    conflict = rebase_onto_main(wt, main)
-    if conflict:
-        return None, "Rebase onto %s with conflict: %s. Merge %s into the ticket branch, resolve, check, commit." % (
-            main, conflict, main), ""
-    note = ""
-    if check_cmd and git(wt, "rev-parse", "HEAD") == before:
-        note = "rebase was a no-op, check command skipped"
-    elif check_cmd:
-        r = subprocess.run(check_cmd, shell=True, cwd=wt, capture_output=True, text=True)
-        if r.returncode != 0:
-            return None, "Check command red after rebase: " + (r.stderr or r.stdout).strip()[-200:], ""
-    if git(path, "rev-parse", "--abbrev-ref", "HEAD") != main:
-        git(path, "checkout", "-q", main)
-    git(path, "merge", "--squash", "-q", branch)
-    if subprocess.run(["git", "-C", path, "diff", "--cached", "--quiet"]).returncode != 0:
-        git(path, "commit", "-q", "-m", message)
+    before, held = git(wt, "rev-parse", "HEAD"), git(path, "rev-parse", main)
+    with borrowed(path) as clean:
+        conflict = rebase_onto_main(clean, wt, branch, held)
+        if conflict:
+            return None, "Rebase onto %s with conflict: %s. Merge %s into the ticket branch, resolve, check, commit." % (
+                main, conflict, main), ""
+        head, note = git(wt, "rev-parse", "HEAD"), ""
+        if check_cmd and head == before:
+            note = "rebase was a no-op, check command skipped"
+        elif check_cmd:
+            r = subprocess.run(check_cmd, shell=True, cwd=wt, capture_output=True, text=True)
+            if r.returncode != 0:
+                return None, "Check command red after rebase: " + (r.stderr or r.stdout).strip()[-200:], ""
+        checked_out = git(path, "rev-parse", "--abbrev-ref", "HEAD")
+        if checked_out != main:
+            return None, "The main checkout %s is on %s, not on %s; bring it there by hand" % (path, checked_out, main), ""
+        lock = Lock(project, "bookkeeping")
+        lock.acquire(blocking=True, owner=branch)
+        try:
+            failed = squash_commit(clean, path, main, held, head, message)
+        finally:
+            lock.release()
+        if failed:
+            return None, "Squash merge into %s failed: %s" % (main, failed), ""
     drop_worktree(path, wt, branch)
     return git(path, "rev-parse", "--short", "HEAD"), "", note
+
+
+def squash_commit(clean, path, main, held, head, message):
+    """The commit of what `head`, which holds `held`, adds to `held`, on `main` of the checkout `path` as it stands now:
+    the tree of `head` when main still stands on `held`, else, as `git merge --squash` does, the commits main gained since
+    merged with it. Made in the borrowed repo `clean` and set as `main` through its view, only while main stands where it
+    was read; nothing is made when the tree is the tree of main. '' or why not."""
+    now = git(path, "rev-parse", main)
+    tree = git(clean, "rev-parse", head + "^{tree}")
+    if now != held:
+        failed, out = clean_git(clean, "merge-tree", "--write-tree", "--merge-base", held, now, head)
+        if failed:
+            return "%s moved to %s during the merge and does not merge with the ticket branch: %s" % (main, now[:12],
+                                                                                                     failed)
+        tree = out.splitlines()[0]
+    if tree == git(clean, "rev-parse", now + "^{tree}"):
+        return ""
+    failed, sha = clean_git(clean, "commit-tree", tree, "-p", now, "-m", message, env=identity(path))
+    return failed or move_checkout(clean, path, main, sha, now)
 
 
 VERDICTS = ("acceptance.json", "review.json")
@@ -1742,10 +1810,18 @@ def review_findings(proc, cfg):
 
 
 def keep_diff(path, repos, main):
-    """The diff of the ticket branch as the checkers of round 1 judge it, one block per repo."""
+    """The diff of the ticket branch as the checkers of round 1 judge it, one block per repo: read in a borrowed repo, so
+    no diff program or textconv a setting of the repo names runs."""
+    blocks = []
+    for name, _, wt in repos:
+        with borrowed(wt) as clean:
+            failed, diff = clean_git(clean, "diff", "%s...%s" % (git(wt, "rev-parse", main), git(wt, "rev-parse", "HEAD")))
+        if failed:
+            die("Diff of %s unread: %s" % (name, failed))
+        blocks.append("# repo: %s\n%s\n" % (name, diff))
     try:
         with open(path, "w", encoding="utf-8") as f:
-            f.write("".join("# repo: %s\n%s\n" % (name, git(wt, "diff", main + "...HEAD")) for name, _, wt in repos))
+            f.write("".join(blocks))
     except OSError as e:
         unwritten(path, e)
 
@@ -2728,7 +2804,7 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
         if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", held, head]).returncode:
             raise MergeFailed("%s: the rebased %s does not stand on GitLab's %s %s" % (name, head[:12], main, held[:12]))
         unchanged = patch_id(clean, held, head) == patch_id(clean, held, reviewed)
-        failed = move_checkout(clean, wt, branch, head)
+        failed = move_checkout(clean, wt, branch, head, reviewed)
         if failed:
             raise MergeFailed("%s: the worktree cannot take the %s head %s and keeps %s, git says: %s" % (
                 name, how, head[:12], reviewed[:12], failed))
@@ -2743,7 +2819,7 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
                         name, main, "; ".join(problems)))
             push_with_lease(name, cfg, wt, branch, head, reviewed)
         except (MergeFailed, SessionAborted) as e:
-            failed = move_checkout(clean, wt, branch, reviewed)
+            failed = move_checkout(clean, wt, branch, reviewed, head)
             if failed:
                 raise MergeFailed("%s; the worktree stays at %s, its return to %s failed: %s" % (
                     e, head[:12], reviewed[:12], failed)) from e
@@ -2846,9 +2922,10 @@ def adopt(clean, path, sha):
 
 
 def view(clean, path):
-    """A git directory in the borrowed repo `clean` that holds the refs of the repo of `path` and borrows its objects, but
-    none of its settings: where a ref of that repo is moved. Only moved, never deleted: a deletion would write the
-    packed-refs of the view, not of the repo. MergeFailed for refs in a reftable, which the view does not hold."""
+    """A git directory in the borrowed repo `clean` that holds the refs of the repo of `path`, its local exclude file and
+    borrows its objects, but none of its settings: where a ref of that repo is moved. Only moved, never deleted: a
+    deletion would write the packed-refs of the view, not of the repo. MergeFailed for refs in a reftable, which the view
+    does not hold."""
     common, at = common_dir(path), os.path.join(clean, "view")
     if os.path.isdir(os.path.join(common, "reftable")):
         raise MergeFailed("%s keeps its refs in a reftable; the script moves refs of the files backend only" % path)
@@ -2862,20 +2939,40 @@ def view(clean, path):
         os.symlink(os.path.join(common, "refs"), os.path.join(at, "refs"))
         if os.path.exists(os.path.join(common, "packed-refs")):
             os.symlink(os.path.join(common, "packed-refs"), os.path.join(at, "packed-refs"))
+        if os.path.exists(os.path.join(common, "info", "exclude")):
+            os.makedirs(os.path.join(at, "info"), exist_ok=True)
+            os.symlink(os.path.join(common, "info", "exclude"), os.path.join(at, "info", "exclude"))
     return at
 
 
-def move_checkout(clean, path, branch, sha):
-    """Moves `branch`, checked out at `path`, to `sha` with the index and the files of that checkout, as `git reset --keep`
-    does: through the view, so no filter, fsmonitor or hook of the repo runs. '' or git's reason, and then nothing
-    moved."""
+def index_of(path):
+    return git(path, "rev-parse", "--path-format=absolute", "--git-path", "index")
+
+
+def at_checkout(clean, path):
+    """The view of the repo of `path` with its HEAD at the commit checked out at `path`, and the environment that makes
+    git read and write the index of that checkout: where its files are read or written and no setting of the repo
+    runs."""
+    at = view(clean, path)
+    failed, _ = clean_git(at, "update-ref", "--no-deref", "HEAD", git(path, "rev-parse", "HEAD"))
+    if failed:
+        die("No view of the checkout %s: %s" % (path, failed))
+    return at, {"GIT_INDEX_FILE": index_of(path)}
+
+
+def move_checkout(clean, path, branch, sha, old):
+    """Moves `branch`, checked out at `path`, from `old` to `sha` with the index and the files of that checkout, as
+    `git reset --keep` does: through the view, so no filter, fsmonitor or hook of the repo runs. A branch that no longer
+    stands on `old` keeps the commit it gained and nothing moves. '' or git's reason, and then nothing moved."""
     failed = adopt(clean, path, sha)
     if failed:
         return failed
     at = view(clean, path)
-    failed, _ = clean_git(at, "symbolic-ref", "HEAD", "refs/heads/" + branch)
-    index = git(path, "rev-parse", "--path-format=absolute", "--git-path", "index")
-    return failed or clean_git(at, "--work-tree=" + path, "reset", "-q", "--keep", sha, env={"GIT_INDEX_FILE": index})[0]
+    ref = "refs/heads/" + branch
+    failed = clean_git(at, "update-ref", "--stdin", data="verify %s %s\n" % (ref, old))[0] or \
+        clean_git(at, "symbolic-ref", "HEAD", ref)[0]
+    return failed or clean_git(at, "--work-tree=" + path, "reset", "-q", "--keep", sha,
+                               env={"GIT_INDEX_FILE": index_of(path)})[0]
 
 
 def keep_main(clean, path, main):
@@ -3206,7 +3303,7 @@ def standing_revert(name, cfg, clean, branch, held, head):
     if failed:
         raise MergeFailed("%s: the fetch of %s failed: %s; nothing is pushed" % (name, branch, failed))
     there = git(clean, "rev-parse", "refs/remotes/origin/" + branch)
-    same_base = not subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", held, there]).returncode
+    same_base = not clean_git(clean, "merge-base", "--is-ancestor", held, there)[0]
 
     def commits(tip):
         return git(clean, "log", "--reverse", "--format=%T%n%B%x00", "%s..%s" % (held, tip))
@@ -3349,7 +3446,7 @@ def follow_default_branch(name, cfg, path, main):
         new = git(clean, "rev-parse", "refs/remotes/origin/" + main)
         if git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False) == main and not subprocess.run(
                 ["git", "-C", clean, "merge-base", "--is-ancestor", old, new]).returncode and \
-                not move_checkout(clean, path, main, new):
+                not move_checkout(clean, path, main, new, old):
             return ""
     return "Repo %s: `%s` of the main checkout cannot be fast-forwarded to origin/%s; bring it there by hand" % (
         name, main, main)
@@ -3600,40 +3697,51 @@ def cmd_pipeline(a):
 
 
 def cmd_cleanup(a):
-    """Delete the branches of done tickets and their clean worktrees, locally and on the remote: only the default branch is left."""
+    """Delete the branches of done tickets and their clean worktrees, locally and on push_url of the contract: only the
+    default branch is left. The remote is read and written from a borrowed repo, worktrees are read through its view and
+    local branches and worktrees deleted without hooks, so no setting of the repo runs."""
     project = os.path.abspath(a.project)
     c = load_contract(project)
     state, main = read_state(project, c), c.get("main_branch", "main")
+
+    def done(branch):
+        tid = re.match(r"ticket/([A-Za-z]+-\d+)", branch)
+        return bool(tid) and status_of(state, tid.group(1)) == DONE
+
     for name, cfg in sorted(c["repos"].items()):
         path = os.path.normpath(os.path.join(project, cfg.get("path", ".")))
-        remote = "origin" in git(path, "remote", check=False).split()
-        if remote:
-            git(path, "fetch", "--prune", "origin", check=False)
-        pushed = remote and git(path, "rev-parse", main, check=False) == git(path, "rev-parse", "origin/" + main, check=False)
-        for tree, branch in re.findall(r"^worktree (.+)\n(?:.+\n)*?branch refs/heads/ticket/(.+)$",
+        for tree, branch in re.findall(r"^worktree (.+)\n(?:.+\n)*?branch refs/heads/(ticket/.+)$",
                                        git(path, "worktree", "list", "--porcelain", check=False), re.M):
-            tid = re.match(r"[A-Za-z]+-\d+", branch)
-            if tid and status_of(state, tid.group(0)) == DONE and os.path.realpath(tree) != os.path.realpath(path):
-                git(path, "worktree", "remove", tree, check=False)
+            if done(branch) and os.path.realpath(tree) != os.path.realpath(path) and os.path.isdir(tree) \
+                    and not dirty(tree, project, c):
+                remove_worktree(path, tree)
         in_use = set(re.findall(r"^branch refs/heads/(.+)$", git(path, "worktree", "list", "--porcelain", check=False), re.M))
-        counts = {"local": 0, "remote": 0, "kept": 0}
-        refs = git(path, "for-each-ref", "--format=%(refname)", "refs/heads/ticket/", "refs/remotes/origin/ticket/",
-                   check=False).split()
-        for ref in refs:
-            branch = ref.split("/ticket/", 1)[1]
-            tid = re.match(r"[A-Za-z]+-\d+", branch)
-            where = "remote" if ref.startswith("refs/remotes/") else "local"
-            if not tid or status_of(state, tid.group(0)) != DONE or (where == "local" and "ticket/" + branch in in_use) \
-                    or (where == "remote" and not pushed):
-                counts["kept"] += 1
-            elif where == "local":
-                git(path, "branch", "-D", "ticket/" + branch, check=False)
-                counts["local"] += 1
+        local, kept = 0, 0
+        for branch in git(path, "for-each-ref", "--format=%(refname:short)", "refs/heads/ticket/", check=False).split():
+            if done(branch) and branch not in in_use:
+                drop_branch(path, branch)
+                local += 1
             else:
-                git(path, "push", "origin", "--delete", "ticket/" + branch, check=False)
-                counts["remote"] += 1
-        note = "" if pushed or not remote else "  (%s is not pushed: remote branches stay)" % main
-        print("%-26s deleted %d local, %d remote, kept %d%s" % (name, counts["local"], counts["remote"], counts["kept"], note))
+                kept += 1
+        remote, kept_there, note = delete_remote_branches(path, cfg["push_url"], main, done) if cfg.get("push_url") \
+            else (0, 0, "")
+        print("%-26s deleted %d local, %d remote, kept %d%s" % (name, local, remote, kept + kept_there, note))
+
+
+def delete_remote_branches(path, push_url, main, done):
+    """Deletes the ticket branches on `push_url` that `done` names, while it holds the `main` of `path`, from a borrowed
+    repo, each push ending after FETCH_SECONDS. (deleted, kept, '' or why remote branches stay)."""
+    with borrowed(path) as clean:
+        failed, listed = clean_git(clean, "ls-remote", "--", push_url, seconds=FETCH_SECONDS)
+        if failed:
+            return 0, 0, "  (push_url unread: %s; remote branches stay)" % failed
+        heads = {ref[len("refs/heads/"):]: sha for sha, ref in (line.split("\t") for line in listed.splitlines())
+                 if ref.startswith("refs/heads/")}
+        unpushed = heads.get(main) != git(path, "rev-parse", main, check=False)
+        tickets = sorted(b for b in heads if b.startswith("ticket/"))
+        kept = [branch for branch in tickets if unpushed or not done(branch) or clean_git(
+            clean, "push", "-q", "--", push_url, ":refs/heads/" + branch, seconds=FETCH_SECONDS)[0]]
+    return len(tickets) - len(kept), len(kept), "  (%s is not pushed: remote branches stay)" % main if unpushed else ""
 
 
 def cmd_capacity(a):

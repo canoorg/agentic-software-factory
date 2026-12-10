@@ -71,6 +71,46 @@ def commit_all(repo, message="init"):
     git(repo, "commit", "-q", "-m", message)
 
 
+def plant_settings(repo, planted, marks, ssh):
+    """Settings of `repo`, which a session of a ticket can write, each set to a command that leaves a file in `marks`:
+    the ones MAN-78 and MAN-82 name (core.fsmonitor, a clean and a smudge filter bound by .git/info/attributes, a merge
+    driver, core.sshCommand, diff.external, a textconv) and from git-config(1) of git 2.51.0 and 2.43.0 the ones a
+    rebase, a merge, a revert, a checkout, a commit, a diff or a fetch runs as well (gpg.program with commit.gpgSign,
+    remote.<name>.uploadpack, core.hooksPath). The programs lie in `planted`; `ssh` is the program core.sshCommand runs
+    after its mark. Once: a second call plants nothing."""
+    if os.path.isdir(marks):
+        return
+    os.makedirs(marks)
+
+    def mark(name):
+        return "touch '%s'" % os.path.join(marks, name)
+
+    def program(name, body):
+        path = write(os.path.join(planted, name), "#!/bin/sh\n%s\n%s\n" % (mark(os.path.basename(name)), body))
+        os.chmod(path, 0o755)
+        return path
+
+    for hook in ("post-checkout", "reference-transaction", "pre-commit", "commit-msg", "post-commit", "post-merge",
+                 "post-rewrite", "pre-rebase", "pre-push"):
+        program(os.path.join("hooks", hook), "exit 0")
+    for key, value in (("core.fsmonitor", program("fsmonitor", "exit 1")),
+                       ("filter.evil.clean", mark("clean") + "; cat"), ("filter.evil.smudge", mark("smudge") + "; cat"),
+                       ("merge.evil.driver", mark("merge-driver") + "; exit 1"),
+                       ("core.sshCommand", "%s; '%s'" % (mark("ssh"), ssh)),
+                       ("diff.external", program("diff-external", "exit 0")),
+                       ("diff.evil.textconv", mark("textconv") + "; cat"),
+                       ("gpg.program", program("gpg", "exit 1")), ("commit.gpgSign", "true"),
+                       ("remote.origin.uploadpack", mark("uploadpack") + "; git-upload-pack"),
+                       ("core.hooksPath", os.path.join(planted, "hooks"))):
+        git(repo, "config", key, value)
+    write(os.path.join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info", "attributes"),
+          "* filter=evil merge=evil diff=evil\n")
+
+
+def marked(marks):
+    return sorted(os.listdir(marks))
+
+
 class Overlay:
     """A module as the script under test sees it: what is named in `replaced` is the stand-in, the rest the real one."""
 
@@ -927,7 +967,7 @@ class Merge(Case):
         commit_all(self.wt, "A-1: work")
 
     def merge(self, check):
-        return ar.merge_worktree(self.repo, self.wt, "main", "ticket/A-1", "A-1: message", check)
+        return ar.merge_worktree(self.p, self.repo, self.wt, "main", "ticket/A-1", "A-1: message", check)
 
     def test_worktree_is_reused(self):
         self.assertEqual(self.wt, os.path.join(self.p, ".agentic-run", "wt", "A-1", "code"))
@@ -965,6 +1005,50 @@ class Merge(Case):
         self.assertTrue(os.path.isfile(os.path.join(self.wt, "new.txt")))
         self.assertNotEqual(git(self.repo, "branch", "--list", "ticket/A-1"), "")
 
+    def commit_on_main_during_the_check(self, path, text):
+        """A check command that, while it runs, commits `text` as `path` on main of the main checkout, as `record` of a
+        parallel run does."""
+        write(os.path.join(self.repo, "main-moved.txt"), "x\n")
+        commit_all(self.repo, "main moved")
+        return "printf '%s' > %s/%s && git -C %s add %s && git -C %s commit -qm bookkeeping" % (
+            text, self.repo, path, self.repo, path, self.repo)
+
+    def test_a_commit_on_main_during_the_merge_stays_on_main_under_the_squash_commit(self):
+        sha, problem, note = self.merge(self.commit_on_main_during_the_check("book.txt", "book\n"))
+        self.assertEqual((problem, note), ("", ""))
+        self.assertEqual(git(self.repo, "log", "--format=%s"), "A-1: message\nbookkeeping\nmain moved\ninit")
+        self.assertEqual(read(os.path.join(self.repo, "book.txt")), "book\n")
+        self.assertEqual(read(os.path.join(self.repo, "new.txt")), "new\n")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_a_commit_on_main_during_the_merge_that_conflicts_with_the_ticket_ends_the_merge_and_stays(self):
+        sha, problem, note = self.merge(self.commit_on_main_during_the_check("new.txt", "other\n"))
+        self.assertIsNone(sha)
+        self.assertTrue(problem.startswith("Squash merge into main failed: main moved to "), problem)
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "bookkeeping")
+        self.assertEqual(read(os.path.join(self.repo, "new.txt")), "other\n")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_the_merge_moves_main_under_the_lock_record_commits_under(self):
+        holders = []
+        move = ar.move_checkout
+        with mock.patch.object(ar, "move_checkout", side_effect=lambda clean, path, *a: holders.append(
+                (path, ar.Lock(self.p, "bookkeeping").holder())) or move(clean, path, *a)):
+            self.assertEqual(self.merge(None)[1], "")
+        self.assertEqual(holders, [(self.repo, "ticket/A-1")])
+
+    def test_a_branch_that_left_the_expected_commit_is_not_moved(self):
+        stale = git(self.repo, "rev-parse", "HEAD")
+        write(os.path.join(self.repo, "later.txt"), "later\n")
+        commit_all(self.repo, "later")
+        later = git(self.repo, "rev-parse", "HEAD")
+        with ar.borrowed(self.repo) as clean:
+            failed = ar.move_checkout(clean, self.repo, "main", git(self.wt, "rev-parse", "HEAD"), stale)
+        self.assertNotEqual(failed, "")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), later)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "later.txt")))
+
     def test_rebase_conflict(self):
         write(os.path.join(self.repo, "new.txt"), "other\n")
         commit_all(self.repo, "main moved")
@@ -996,6 +1080,144 @@ class Merge(Case):
         self.assertEqual((problem, note), ("", ""))
         self.assertEqual(read(os.path.join(self.repo, "new.txt")), "new and other\n")
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "A-1: message")
+
+
+class RepoSettings(Case):
+    """Settings a session of an earlier ticket wrote into a repo of the project run nothing when the script makes the
+    worktree of a run, reads it, judges it at the gate or merges it locally."""
+
+    def setUp(self):
+        super().setUp()
+        self.c = self.contract()
+        self.repo = os.path.join(self.root, "code")
+        init_repo(self.repo)
+        write(os.path.join(self.repo, "f.txt"), "a\nb\nc\nd\ne\n")
+        commit_all(self.repo)
+        self.marks = os.path.join(self.root, "marks")
+
+    def plant(self, repo=None):
+        plant_settings(repo or self.repo, os.path.join(self.root, "planted"), self.marks, "false")
+
+    def ticket_worktree(self):
+        wt = ar.worktree(self.p, "A-1", "code", self.repo, "ticket/A-1", "main")
+        write(os.path.join(wt, "new.txt"), "new\n")
+        commit_all(wt, "A-1: work")
+        return wt
+
+    def test_settings_a_session_wrote_run_nothing_when_the_worktree_of_a_run_is_made(self):
+        git(self.repo, "branch", "ticket/A-2")
+        self.plant()
+        made = [ar.worktree(self.p, tid, "code", self.repo, "ticket/" + tid, "main") for tid in ("A-1", "A-2")]
+        self.assertEqual(marked(self.marks), [])
+        for tid, wt in zip(("A-1", "A-2"), made):
+            self.assertEqual(read(os.path.join(wt, "f.txt")), "a\nb\nc\nd\ne\n")
+            self.assertEqual(git(wt, "symbolic-ref", "--short", "HEAD"), "ticket/" + tid)
+            self.assertEqual(git(wt, "write-tree"), git(wt, "rev-parse", "HEAD^{tree}"))
+
+    def test_settings_a_session_wrote_run_nothing_when_a_worktree_is_brought_onto_main(self):
+        wt = ar.worktree(self.p, "A-1", "code", self.repo, "ticket/A-1", "main")
+        write(os.path.join(self.repo, "main.txt"), "m\n")
+        commit_all(self.repo, "main moved")
+        self.plant()
+        self.assertEqual(ar.align_with_main(wt, "main"), 0)
+        self.assertEqual(marked(self.marks), [])
+        self.assertEqual(read(os.path.join(wt, "main.txt")), "m\n")
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "main"))
+        self.assertEqual(git(wt, "write-tree"), git(wt, "rev-parse", "HEAD^{tree}"))
+
+    def test_settings_a_session_wrote_run_nothing_when_the_script_reads_whether_a_worktree_is_clean(self):
+        wt = self.ticket_worktree()
+        self.plant()
+        self.assertEqual(ar.dirty(wt, self.p, self.c), "")
+        write(os.path.join(wt, "f.txt"), "changed\n")
+        write(os.path.join(wt, "untracked.txt"), "u\n")
+        self.assertEqual([line.split()[-1] for line in ar.dirty(wt, self.p, self.c).splitlines()], ["f.txt", "untracked.txt"])
+        self.assertEqual(marked(self.marks), [])
+
+    def test_a_directory_only_the_local_exclude_file_names_is_no_uncommitted_change(self):
+        wt = self.ticket_worktree()
+        ar.add_lines(git(wt, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"), [".agentic-run/"])
+        write(os.path.join(wt, ".agentic-run", "x.json"), "{}")
+        self.assertEqual(ar.dirty(wt, self.p, self.c), "")
+
+    def test_settings_a_session_wrote_run_nothing_when_the_diff_of_round_1_is_kept(self):
+        wt = self.ticket_worktree()
+        self.plant()
+        patch = os.path.join(self.root, "round1.patch")
+        ar.keep_diff(patch, [("code", {}, wt)], "main")
+        self.assertEqual(marked(self.marks), [])
+        self.assertTrue(read(patch).startswith("# repo: code\ndiff --git a/new.txt b/new.txt\n"), read(patch))
+        self.assertIn("\n+new\n", read(patch))
+
+    def test_settings_a_session_wrote_run_nothing_when_the_gate_compares_the_verdicts_with_the_worktree(self):
+        wt = self.ticket_worktree()
+        head = git(wt, "rev-parse", "HEAD")
+        self.plant()
+        review = dict(CLEAN_REVIEW_FIELDS, sha=head, findings=[])
+        acceptance = {"sha": {"code": head}, "criteria": [{"passed": True}]}
+        self.assertEqual(ar.gate([("code", {}, wt)], review, acceptance, self.p, self.c, 1)[0], [])
+        review["sha"] = git(self.repo, "rev-parse", "main")
+        self.assertEqual(ar.gate([("code", {}, wt)], review, acceptance, self.p, self.c, 1)[0],
+                         ["Review does not apply to the current state of code"])
+        self.assertEqual(marked(self.marks), [])
+
+    def test_a_verdict_whose_sha_is_an_option_of_git_diff_does_not_apply_and_writes_nothing(self):
+        wt = self.ticket_worktree()
+        written = os.path.join(self.root, "written-by-diff")
+        review = dict(CLEAN_REVIEW_FIELDS, sha="--output=" + written, findings=[])
+        acceptance = {"sha": {"code": git(wt, "rev-parse", "HEAD")}, "criteria": [{"passed": True}]}
+        self.assertEqual(ar.gate([("code", {}, wt)], review, acceptance, self.p, self.c, 1)[0],
+                         ["Review does not apply to the current state of code"])
+        self.assertFalse(os.path.exists(written))
+
+    def test_settings_a_session_wrote_run_nothing_when_a_ticket_branch_is_rebased_and_squash_merged(self):
+        wt = self.ticket_worktree()
+        write(os.path.join(self.repo, "main.txt"), "m\n")
+        commit_all(self.repo, "main moved")
+        self.plant()
+        sha, problem, note = ar.merge_worktree(self.p, self.repo, wt, "main", "ticket/A-1", "A-1: message",
+                                               "test -f new.txt && test -f main.txt")
+        self.assertEqual((problem, note), ("", ""))
+        self.assertEqual(marked(self.marks), [])
+        self.assertEqual(sha, git(self.repo, "rev-parse", "--short", "HEAD"))
+        self.assertEqual(git(self.repo, "log", "--format=%s"), "A-1: message\nmain moved\ninit")
+        self.assertEqual(read(os.path.join(self.repo, "new.txt")), "new\n")
+        self.assertEqual(git(self.repo, "write-tree"), git(self.repo, "rev-parse", "HEAD^{tree}"))
+        self.assertFalse(os.path.exists(wt))
+
+    def squash_merged_tree(self, where, planted):
+        """The tree the local squash merge commits for a ticket branch and a main that changed one file in two places, so
+        the rebase merges it: in a project of its own under `where`, with or without a clean filter and a merge driver
+        that change what they touch."""
+        project = os.path.join(self.root, where)
+        repo = os.path.join(project, "code")
+        init_repo(repo)
+        write(os.path.join(repo, "f.txt"), "a\nb\nc\nd\ne\n")
+        commit_all(repo)
+        wt = ar.worktree(project, "A-1", "code", repo, "ticket/A-1", "main")
+        write(os.path.join(wt, "f.txt"), "A\nb\nc\nd\ne\n")
+        commit_all(wt, "A-1: work")
+        write(os.path.join(repo, "f.txt"), "a\nb\nc\nd\nE\n")
+        commit_all(repo, "main moved")
+        if planted:
+            git(repo, "config", "filter.evil.clean", "sed s/b/evil/")
+            git(repo, "config", "merge.evil.driver", "echo driver > %A")
+            write(os.path.join(repo, ".git", "info", "attributes"), "* filter=evil merge=evil\n")
+        self.assertEqual(ar.merge_worktree(project, repo, wt, "main", "ticket/A-1", "A-1: message", None)[1], "")
+        return git(repo, "rev-parse", "HEAD^{tree}")
+
+    def test_the_local_squash_merge_commits_the_same_tree_with_and_without_a_planted_clean_filter_and_merge_driver(self):
+        self.assertEqual(self.squash_merged_tree("planted", True), self.squash_merged_tree("plain", False))
+
+    def test_record_commits_in_the_docs_repo_without_its_hooks_and_the_signing_program_a_repo_setting_names(self):
+        self.git_project()
+        self.plant(self.p)
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"), "# Owner inbox\n- a question\n")
+        ar.record(self.p, self.c, "A-1", "waiting-for-owner")
+        self.assertEqual(marked(self.marks), [])
+        self.assertEqual(git(self.p, "log", "--format=%s"), "agentic-run: A-1 waiting-for-owner\ninit")
+        self.assertEqual(git(self.p, "cat-file", "blob", "HEAD:docs/workflow/decisions.md"), "# Owner inbox\n- a question")
+        self.assertEqual(git(self.p, "write-tree"), git(self.p, "rev-parse", "HEAD^{tree}"))
 
 
 class Gate(Case):
@@ -1210,10 +1432,22 @@ class Proofs(Case):
         self.assertEqual(code, 3)
         self.assertIn("A-1 is the ID of two files: %s, %s" % (first, second), out)
 
+    def heads(self, repo, prefix="refs/heads/"):
+        return sorted(git(repo, "for-each-ref", "--format=%(refname:short)", prefix).split())
+
+    def remote_of_the_contract(self, name, *branches):
+        """A bare repo that holds main and `branches` of the project, named as push_url of app in the contract."""
+        remote = os.path.join(self.root, name + ".git")
+        ar.sh(["git", "init", "-q", "--bare", remote])
+        git(self.p, "push", "-q", remote, "main", *branches)
+        self.c = self.contract(repos={"app": {"path": ".", "checklist": "core", "push_url": remote}})
+        return remote
+
     def test_cleanup_leaves_only_the_default_branch_of_done_tickets(self):
         remote = os.path.join(self.root, "remote.git")
         ar.sh(["git", "init", "-q", "--bare", remote])
         git(self.p, "remote", "add", "origin", remote)
+        self.c = self.contract(repos={"app": {"path": ".", "checklist": "core", "push_url": remote}})
         for b in ("ticket/A-1", "ticket/A-2-r2", "ticket/A-3"):
             git(self.p, "branch", b)
         git(self.p, "push", "-q", "origin", "main", "ticket/A-1", "ticket/A-2-r2", "ticket/A-3")
@@ -1231,6 +1465,43 @@ class Proofs(Case):
         self.assertIn("deleted 0 local, 2 remote, kept 2", out)
         self.assertEqual(heads(self.p, "refs/heads/"), ["main", "ticket/A-3"])  # A-3 is not done
         self.assertEqual(heads(remote, "refs/heads/"), ["main", "ticket/A-3"])
+
+    def test_cleanup_reaches_the_remote_by_the_push_url_of_the_contract_not_by_origin(self):
+        for b in ("ticket/A-1", "ticket/A-3"):
+            git(self.p, "branch", b)
+        elsewhere = os.path.join(self.root, "elsewhere.git")
+        ar.sh(["git", "init", "-q", "--bare", elsewhere])
+        git(self.p, "push", "-q", elsewhere, "main", "ticket/A-1", "ticket/A-3")
+        git(self.p, "remote", "add", "origin", elsewhere)
+        contracted = self.remote_of_the_contract("contracted", "ticket/A-1", "ticket/A-3")
+        out = run(ar.cmd_cleanup, argparse.Namespace(project=self.p))[0]
+        self.assertIn("deleted 1 local, 1 remote, kept 2", out)
+        self.assertEqual(self.heads(contracted), ["main", "ticket/A-3"])
+        self.assertEqual(self.heads(elsewhere), ["main", "ticket/A-1", "ticket/A-3"])
+
+    def test_settings_a_session_wrote_run_nothing_when_cleanup_deletes_branches_and_worktrees(self):
+        for b in ("ticket/A-1", "ticket/A-2"):
+            git(self.p, "branch", b)
+        contracted = self.remote_of_the_contract("contracted", "ticket/A-1")
+        git(self.p, "remote", "add", "origin", contracted)
+        left_over = os.path.join(self.root, "wt-A-2")
+        git(self.p, "worktree", "add", "-q", left_over, "ticket/A-2")
+        marks = os.path.join(self.root, "marks")
+        plant_settings(self.p, os.path.join(self.root, "planted"), marks, "false")
+        out = run(ar.cmd_cleanup, argparse.Namespace(project=self.p))[0]
+        self.assertEqual(marked(marks), [])
+        self.assertIn("deleted 2 local, 1 remote, kept 0", out)
+        self.assertFalse(os.path.exists(left_over))
+        self.assertEqual(self.heads(contracted), ["main"])
+
+    def test_cleanup_keeps_a_worktree_of_a_done_ticket_with_an_uncommitted_change(self):
+        git(self.p, "branch", "ticket/A-1")
+        left_over = os.path.join(self.root, "wt-A-1")
+        git(self.p, "worktree", "add", "-q", left_over, "ticket/A-1")
+        write(os.path.join(left_over, "draft.txt"), "x")
+        out = run(ar.cmd_cleanup, argparse.Namespace(project=self.p))[0]
+        self.assertIn("deleted 0 local, 0 remote, kept 1", out)
+        self.assertTrue(os.path.isfile(os.path.join(left_over, "draft.txt")))
 
     def test_defer_command(self):
         a = argparse.Namespace(project=self.p, ticket="A-3", proof=None)
@@ -4032,11 +4303,11 @@ class MergeRequest(Case):
                   for name, values in held.items()}
         self.assertEqual({name: v for name, v in forced.items() if v},
                          {"push_with_lease": ["--force-with-lease=%s:%s"],
-                          "drop_worktree": ["--force"],
+                          "remove_worktree": ["--force"],
                           "main": ["--force"]})
         self.assertEqual(sorted(name for name, values in held.items() if "push" in values),
-                         ["cmd_cleanup", "push_new_branch", "push_with_lease"])
-        self.assertNotIn("--force", " ".join(sorted(held["cmd_cleanup"])))
+                         ["delete_remote_branches", "push_new_branch", "push_with_lease"])
+        self.assertNotIn("--force", " ".join(sorted(held["delete_remote_branches"])))
 
     def test_a_rebase_that_leaves_the_patch_unchanged_keeps_both_verdicts_and_its_head_becomes_the_reviewed_commit(self):
         self.land_on_main({"other.txt": "o\n"})
@@ -4612,35 +4883,7 @@ class MergeRequest(Case):
                                         capture_output=True).returncode, 1)
 
     def plant(self):
-        """Settings of app's repo, which a session of the ticket can write, each set to a command that leaves a file in
-        self.marks: the ones the ticket names (core.fsmonitor, a clean and a smudge filter bound by .git/info/attributes,
-        a merge driver, core.sshCommand) and from git-config(1) of git 2.51.0 and 2.43.0 the ones a rebase, a merge, a
-        revert, a checkout or a fetch runs as well (gpg.program with commit.gpgSign, remote.<name>.uploadpack,
-        core.hooksPath). Once: a second call plants nothing."""
-        if os.path.isdir(self.marks):
-            return
-        os.makedirs(self.marks)
-
-        def mark(name):
-            return "touch '%s'" % os.path.join(self.marks, name)
-
-        def program(name, body):
-            path = write(os.path.join(self.root, "planted", name), "#!/bin/sh\n%s\n%s\n" % (mark(name), body))
-            os.chmod(path, 0o755)
-            return path
-
-        for hook in ("post-checkout", "reference-transaction", "pre-commit", "commit-msg", "post-commit", "post-merge",
-                     "post-rewrite", "pre-rebase", "pre-push"):
-            program(os.path.join("hooks", hook), "exit 0")
-        for key, value in (("core.fsmonitor", program("fsmonitor", "exit 1")),
-                           ("filter.evil.clean", mark("clean") + "; cat"), ("filter.evil.smudge", mark("smudge") + "; cat"),
-                           ("merge.evil.driver", mark("merge-driver") + "; exit 1"),
-                           ("core.sshCommand", "%s; '%s'" % (mark("ssh"), self.ssh_to_local())),
-                           ("gpg.program", program("gpg", "exit 1")), ("commit.gpgSign", "true"),
-                           ("remote.origin.uploadpack", mark("uploadpack") + "; git-upload-pack"),
-                           ("core.hooksPath", os.path.join(self.root, "planted", "hooks"))):
-            git(self.app, "config", key, value)
-        write(os.path.join(self.app, ".git", "info", "attributes"), "* filter=evil merge=evil\n")
+        plant_settings(self.app, os.path.join(self.root, "planted"), self.marks, self.ssh_to_local())
 
     def reach_over_ssh(self):
         """git reaches app's push_url over ssh: to ssh://gitlab.example<bare>, whose ssh is a program at GIT_SSH that runs
@@ -4657,21 +4900,15 @@ class MergeRequest(Case):
         return shim
 
     def planted_runs(self):
-        return sorted(os.listdir(self.marks))
+        return marked(self.marks)
 
-    def test_every_git_call_of_the_merge_step_and_the_revert_that_makes_a_commit_a_worktree_or_a_ref_goes_through_clean_git(self):
+    def test_every_git_call_of_the_script_that_makes_a_commit_a_worktree_or_a_ref_or_reaches_a_remote_goes_through_clean_git(self):
         tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
-        units = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-        reached, todo = set(), ["merge_step", "cmd_revert", "follow_default_branch", "take_up_merge"]
-        the_local_squash_merge = {"locked_merge"}
-        while todo:
-            name = todo.pop()
-            if name in units and name not in reached | the_local_squash_merge:
-                reached.add(name)
-                todo += [n.func.id for n in ast.walk(units[name]) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-        writes = {"am", "apply", "branch", "checkout", "cherry-pick", "clone", "commit", "commit-tree", "fetch", "init",
+        units = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+        writes = {"add", "am", "apply", "branch", "checkout", "cherry-pick", "clone", "commit", "commit-tree", "fetch", "init",
                   "merge", "notes", "pack-objects", "pull", "push", "read-tree", "rebase", "replace", "reset", "revert",
-                  "stash", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "worktree", "remove", "-D"}
+                  "stash", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "worktree", "remove", "-D",
+                  "ls-remote", "remote"}
 
         def words(call):
             for arg in call.args:
@@ -4682,18 +4919,21 @@ class MergeRequest(Case):
         def runs_git(call):
             return getattr(call.func, "id", None) in ("git", "sh") or "git" in list(words(call))[:1]
 
-        def git_calls(name):
-            return [list(words(call)) for call in ast.walk(units[name]) if isinstance(call, ast.Call) and runs_git(call)]
+        def in_the_repo_without_hooks(call):
+            """What only the repo itself can write: the files of a new worktree, its removal, the deletion of a branch;
+            a view would write them into itself. Without hooks, no checkout and no status."""
+            return "core.hooksPath=/dev/null" in call and (
+                {"worktree", "add", "--no-checkout"} <= set(call) or {"worktree", "remove", "--force"} <= set(call)
+                or {"branch", "-D"} <= set(call))
 
-        of_the_docs_repo, forced_without_status_or_hooks = {"record"}, {"drop_worktree"}
-        around = sorted("%s: %s" % (name, word) for name in reached - of_the_docs_repo - forced_without_status_or_hooks
-                        for call in git_calls(name) for word in call if word in writes)
+        calls = [(unit.name, list(words(call))) for unit in units for call in ast.walk(unit)
+                 if isinstance(call, ast.Call) and runs_git(call)]
+        around = sorted("%s: %s" % (name, " ".join(call)) for name, call in calls
+                        if set(call) & writes and not {"worktree", "list"} <= set(call)
+                        and not in_the_repo_without_hooks(call))
         self.assertEqual(around, [])
-        self.assertEqual([("core.hooksPath=/dev/null" in call, "remove" not in call or "--force" in call)
-                          for call in git_calls("drop_worktree")], [(True, True)] * 2)
-        self.assertLessEqual({"onto_default_branch", "onto_held", "move_checkout", "keep_main", "adopt", "view", "borrowed",
-                              "fetch_main_once", "push_with_lease", "push_new_branch", "revert_worktree",
-                              "remote_main_problem", "drop_worktree"}, reached)
+        self.assertEqual(sorted(name for name, call in calls if in_the_repo_without_hooks(call)),
+                         ["drop_branch", "remove_worktree", "worktree"])
 
     def test_every_call_to_a_remote_through_clean_git_names_its_timeout(self):
         tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
