@@ -21,6 +21,8 @@ jobs:
         run: python3 skills/agentic-run/scripts/test_agentic_run.py
       - name: Tests of the token rotation
         run: python3 skills/agentic-run/scripts/test_rotate_token.py
+      - name: Tests of the setup pull job
+        run: python3 skills/agentic-run/scripts/test_pull_setup.py
 
   secret-scan:
     runs-on: ubuntu-24.04

@@ -69,6 +69,7 @@ Not in the repo, never copied from another machine. Name each to the owner with 
 - **Plugins and skills the areas name:** `checklists` in `~/.claude/agentic-run.defaults.json` lists plugins (`<name>@<marketplace>`) and skills per area. Plugins are installed with Claude Code's `/plugin` command. The skills outside the `agentic-*` set and `adr` (for example `impeccable`) are not in the repo; the README section "Sources and licences of what others made" names where each comes from, and the owner installs them from there, or removes them from `checklists`. A missing one only means a ticket session runs without it. Report which are missing: `ls ~/.claude/skills` and `claude plugin list`.
 - **GitLab token of the sessions:** a Keychain entry whose name stands in `~/.claude/skills/agentic-run/scripts/gitlab_token.py`. Check that it exists without reading it: `security find-generic-password -s <name> >/dev/null 2>&1 && echo present`. If missing, the owner creates the token in GitLab and stores it himself in his own terminal: `security add-generic-password -a "$USER" -s <name> -w`, with no value after `-w` so that it prompts. The pipeline gate needs it. A project whose repos have `"pipeline": false` and no `push_url` runs without it, and so does the proof below.
 - **`rtk` (optional):** `CLAUDE.md` imports `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so, and offer to delete the line `@RTK.md` from `~/.claude/CLAUDE.md` (the file then stays modified).
+- **Setup pull job (optional, a subscription):** a contributor subscribes to the rollout by loading `~/.claude/skills/agentic-run/launchd/agentic-software-factory.pull-setup.plist` and leaves by unloading it; the commands are in the README, section "Rollout to subscribers". A subscriber receives the whole tracked setup, which then runs with his rights; the rollout is fire and forget, a failure shows a notification and a line in `~/.claude/state/pull-setup.log`. Load it only on the owner's word, and only when `origin` of `~/.claude` points at the public GitHub repo.
 - **Token rotation (optional):** the schedule in `~/.claude/skills/agentic-run/launchd/`; load it only on the owner's word, with the commands of the README, section "GitLab token".
 
 ## 5. Proof
@@ -76,7 +77,7 @@ Not in the repo, never copied from another machine. Name each to the owner with 
 Run and quote the summary line of each; any other result is a failed installation, reported with its output:
 
 1. `python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py` ends with `OK`.
-2. `python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py` ends with `OK`.
+2. `python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py` and `python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py` each end with `OK`.
 3. Lint of an example project ends with `Lint: 0 problem(s)` and exit 0:
 
 ```

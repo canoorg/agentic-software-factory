@@ -20,3 +20,9 @@ description = "The token of the tests of the workflow script is an invented valu
 condition = "AND"
 paths = ['''skills/agentic-run/scripts/test_agentic_run\.py''']
 regexes = ['''glpat-test-token-7f3a9c''']
+
+[[allowlists]]
+description = "The tokens of the tests of the setup pull job are invented values that the test puts into its own environment to show that no call carries them; no service knows them"
+condition = "AND"
+paths = ['''skills/agentic-run/scripts/test_pull_setup\.py''']
+regexes = ['''ghp_0123456789abcdefghijklmnopqrstuvwxyz''', '''ghp_zyxwvutsrqponmlkjihgfedcba9876543210''', '''glpat-aaaaaaaaaaaaaaaaaaaa''']

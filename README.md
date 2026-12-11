@@ -99,11 +99,22 @@ The project contract wins; a default applies where the project leaves the key ou
 ```
 python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
+python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
 ```
 
 The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.
 
-Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs both files on the committed state in a container of the runner's Ubuntu release, because the runner's Python differs from the Mac's and a test can be green on one and red on the other.
+Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs the three files on the committed state in a container of the runner's Ubuntu release, because the runner's Python differs from the Mac's and a test can be green on one and red on the other.
+
+## Rollout to subscribers
+
+A commit on the default branch of this repo reaches every subscribed machine without a person. The subscribers are the contributors of the repo; there is no list to maintain. The rollout is fire and forget: nobody confirms it and nobody waits for it, and a failure shows a notification on the machine and holds nothing up. The master pushes the default branch only after he read the merged diff.
+
+`pull_setup.py` is the pull job of a machine. Every 15 minutes and at login it fetches `origin` of `~/.claude` and fast-forwards the branch that is `origin`'s default branch to the fetched head, only when all hold: GitHub's run of `.github/workflows/tests.yml` for that commit ended `success` (read from the public API without a token, 30 seconds at most); no tracked file of `~/.claude` is changed; no `agentic-run.py start` process runs; the head is a fast-forward of the local branch; the repo's own git config (not the user's global one) defines no filter and no http extraheader. No hook, fsmonitor or filter of the repo runs for its git calls, and no `~/.netrc`, header, askpass or credential helper of the user reaches a remote. Every pull, refusal, deferral and failure writes one line (time, outcome, commit, reason) to `~/.claude/state/pull-setup.log`; a refusal or failure also shows a notification and leaves commit and tree as they were. A start that runs or a run still going is deferred without a notification: the next tick tries again.
+
+A subscriber receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `PRINCIPLES.md`, and code that then runs with his rights. `origin` of `~/.claude` must be the `https://github.com/<owner>/<repo>` URL of the public repo (an SSH URL is refused, it would use the user's private key); no token is used or stored. Without a token GitHub allows 60 API calls an hour per address; a tick calls the API once, and only when `origin` has a head the machine does not have, so the job (4 ticks an hour) stays far under the limit.
+
+Subscribe: `cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.pull-setup.plist ~/Library/LaunchAgents/` and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist`. Leave: `launchctl bootout gui/$(id -u)/agentic-software-factory.pull-setup`, then delete the copied plist.
 
 ## GitLab token
 
