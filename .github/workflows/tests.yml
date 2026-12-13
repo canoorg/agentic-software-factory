@@ -19,6 +19,10 @@ jobs:
         run: ln -s "$GITHUB_WORKSPACE" "$HOME/.claude"
       - name: Tests of the workflow script
         run: python3 skills/agentic-run/scripts/test_agentic_run.py
+      - name: Codex sessions
+        run: python3 skills/agentic-run/scripts/test_codex_run.py
+      - name: Codex guard and worktrees
+        run: python3 skills/agentic-run/scripts/test_codex_safety.py
       - name: Tests of the token rotation
         run: python3 skills/agentic-run/scripts/test_rotate_token.py
       - name: Tests of the setup pull job

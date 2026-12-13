@@ -5,6 +5,8 @@ description: Set up, re-arm and end the watchdog that wakes the master of the ti
 
 # agentic-watchdog
 
+In Codex, leave the Claude desktop watchdog off. Skip the watchdog instructions below. This skill applies only to Claude Desktop.
+
 ## What it is and its limits
 
 The master only works when something wakes it; a usage limit that pauses the master itself has nobody to wake it after the reset. The watchdog is one scheduled task of the desktop app, fired once a few minutes after the reset. It runs one command and wakes the master only when the script says so: `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py watchdog <project>` (`ar` below) prints `IDLE <reason>` or `WAKE <session id> <reason>`. The decision is the script's, never a model's; its conditions are in `~/.claude/skills/agentic-run/agentic-ticket-format.md`, section Watchdog.

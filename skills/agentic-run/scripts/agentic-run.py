@@ -58,15 +58,18 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import urllib.parse
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import codex_session  # noqa: E402
 from guard import blocked  # noqa: E402  the same matching as the hook of the sessions
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
 
 HOME = os.path.expanduser("~")
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CODEX_INSTALL = os.path.dirname(SKILL) == os.path.join(HOME, ".codex", "skills")
 CONTRACT = os.path.join(".claude", "agentic-run.json")
 MAX_ROUNDS = 10
 DONE = "done"
@@ -142,7 +145,7 @@ Check in the ticket (mandatory; the worker runs it once on the final state befor
 Deferred e2e proof (runs only in the proof round at the end of the milestone, not here): {proof}
 Push: {push}
 Pipeline of the pushed ticket branch: {pipeline}
-Area rules (worker and reviewer share them; read each under ~/.claude/skills/agentic-run/): {checklists}"""
+Area rules (worker and reviewer share them; read each under {skill}): {checklists}"""
 PREFLIGHT = """Preflight for ticket {id}. Check nothing and change nothing. Read the ticket: why, acceptance and `## Changes` (a line there may replace a criterion).
 Decide for every acceptance criterion whether it can be proven where it must be proven:
 - marked [proof]: by the deferred proof on a live cluster after the merge;
@@ -249,7 +252,7 @@ def load_json(path):
         return None
 
 
-DEFAULTS = os.path.join(HOME, ".claude", "agentic-run.defaults.json")
+DEFAULTS = os.path.join(HOME, ".codex" if CODEX_INSTALL else ".claude", "agentic-run.defaults.json")
 
 
 def legacy_keys(data):
@@ -273,6 +276,8 @@ def load_contract(project):
     if not isinstance(d, dict):  # a broken file must not make the forbidden list disappear
         if os.path.exists(DEFAULTS):
             die("Defaults file is not a JSON object: %s" % DEFAULTS, 4)
+        if CODEX_INSTALL:
+            die("Codex defaults file is missing: %s" % DEFAULTS, 4)
         d = {}
     if not isinstance(c, dict):
         die("Contract file is not a JSON object: %s" % path, 4)
@@ -282,7 +287,7 @@ def load_contract(project):
             die("Legacy key '%s' in %s; %s" % (old[0], source, MIGRATE), 4)
         if "allowed" in data:  # read as "nothing allowed" it would hide that the owner expects an exception
             die("Key 'allowed' in %s does not exist: the guard has no allow-list" % source, 4)
-    for key in ("models", "providers"):  # which model and CLI a session gets is the installation's, never a project's
+    for key in ("models", "providers", "model_defaults"):
         if key in c:
             die("Key '%s' in %s belongs to the global defaults only: %s" % (key, path, DEFAULTS), 4)
         if key in d:
@@ -296,12 +301,16 @@ def load_contract(project):
     c["services"] = list(services.values())
     for key in ("main_branch", "permissions", "forbidden", "parallel", "lanes", "proof_setup", "resume", "resource_commands",
                 "preflight", "budget_usd", "overrun_factor"):
-        if key not in c and key in d:
+        if key not in c and key in d and not (key == "forbidden" and CODEX_INSTALL):
             c[key] = d[key]
     c.setdefault("parallel", {"software": "auto", "platform": 1, "gib_per_lane": 2, "max": 4})
     try:  # a broken list must not switch the guard off
         if not isinstance(c.get("forbidden", []), list):
             raise TypeError("not a list")
+        if CODEX_INSTALL:
+            if not isinstance(d.get("forbidden"), list) or not d["forbidden"]:
+                raise TypeError("Codex defaults require a nonempty command policy")
+            c["forbidden"] = list(dict.fromkeys(d["forbidden"] + c.get("forbidden", [])))
         for pattern in c.get("forbidden", []):
             re.compile(pattern)
     except (TypeError, re.error) as e:
@@ -737,7 +746,8 @@ def shorten_note(note):
     return " ".join("".join(parts).split())
 
 
-def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), usd=None, minutes=None):
+def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), usd=None, minutes=None,
+           unreported_cost=False):
     """Write the ticket's running state to .agentic-run/<ID>/status.json; commit the inbox and extra files on main.
     Model, rounds and commit not given keep what the status file holds."""
     note = shorten_note(note)
@@ -749,8 +759,10 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
               rounds=old.get("rounds", "–") if rounds is None else str(rounds),
               commit=old.get("commit", "–") if commit is None else commit, note=note,
               runs=old.get("runs", 0) + (1 if usd is not None else 0),
-              usd=round(old.get("usd", 0) + (usd or 0), 2), minutes=int(old.get("minutes", 0) + (minutes or 0)),
+              usd=round((old.get("usd") or 0) + (usd or 0), 2), minutes=int(old.get("minutes", 0) + (minutes or 0)),
               e2e=old.get("e2e", []))
+    if unreported_cost or old.get("unreported_cost"):
+        st.update(unreported_cost=True, usd=st["usd"] or None)
     write_status(run, st)
     # Commit the bookkeeping only on the main branch, one writer at a time.
     if os.path.isdir(os.path.join(project, ".git")) and \
@@ -796,11 +808,18 @@ def commit_files(path, main, files, message):
 RESULT_HEAD = "## Result"
 
 
+def cost_label(usd, unreported):
+    if unreported:
+        return "$%.2f recorded, some cost not reported" % usd if usd else "not reported"
+    return "$%.2f" % (usd or 0)
+
+
 def write_result(t, run, status, model, rounds, commits, note="", date=None):
     """Append or replace a compact Result section in the ticket file. Returns the ticket path relative to the project."""
     acc = load_json(os.path.join(run, "acceptance.json")) or {}
     st = load_json(os.path.join(run, "status.json")) or {}
-    cost = " · %d min · $%.2f" % (st["minutes"], st["usd"]) if st.get("usd") else ""
+    usd, unreported = st.get("usd"), st.get("unreported_cost")
+    cost = " · %d min · %s" % (st["minutes"], cost_label(usd, unreported)) if usd or unreported else ""
     lines = [RESULT_HEAD, "", "- %s · %s · %s · %s round(s) · commits %s%s" % (
         date or datetime.date.today().isoformat(), status, model, rounds,
         " ".join("`%s`" % x for x in commits if x) or "–", cost)]
@@ -834,14 +853,16 @@ def write_result(t, run, status, model, rounds, commits, note="", date=None):
     return os.path.relpath(path, os.path.dirname(os.path.dirname(os.path.abspath(run))))  # run is <project>/.agentic-run/<ID>
 
 
-def close_run(project, c, t, run, status, model, rounds, commits, note, extra, usd=None, minutes=None):
+def close_run(project, c, t, run, status, model, rounds, commits, note, extra, usd=None, minutes=None, unreported_cost=False):
     """The record of a run that ends: a done ticket gets its Result section, committed with `extra`."""
     if status == DONE:
-        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, usd=usd, minutes=minutes)
+        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, usd=usd, minutes=minutes,
+               unreported_cost=unreported_cost)
         write_result(t, run, status, model, rounds, commits, note)
         record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra)
     else:
-        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra, usd=usd, minutes=minutes)
+        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra, usd=usd, minutes=minutes,
+               unreported_cost=unreported_cost)
 
 
 def dirty(repo, project, c):
@@ -876,7 +897,8 @@ def open_deps(state, t):
 
 
 BRIEF_LABEL = re.compile(r"(?:^|[.;,][ \t]+)(Model{1,2}|Worker|Acceptance|Review):[ \t]*", re.M | re.I)
-BRIEF_VALUE = re.compile(r"([a-z0-9]+(?:[.-][a-z0-9]+)*)\b[ \t]*(low|medium|high|xhigh|max)?", re.I)
+MODEL_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+BRIEF_VALUE = re.compile(r"([a-z0-9]+(?:[.-][a-z0-9]+)*)\b[ \t]*(%s)?\b" % "|".join(MODEL_EFFORTS), re.I)
 
 
 def brief_roles(project, tid):
@@ -904,36 +926,69 @@ def brief_choice(project, tid):
     return out
 
 
-def brief_levels(project, t):
-    return {role: level for role, (_, level) in brief_choice(project, t["id"]).items()}
-
-
 def model_for(t, override=None, project=None):
-    worker, acc, rev = MODELS.get(t.get("effort", "M"), MODELS["M"])
+    return tuple(model for model, _ in session_choices(t, {}, override, project))
+
+
+def session_choices(t, c, override=None, project=None):
+    effort = t.get("effort", "M")
+    if effort not in EFFORTS:
+        effort = "M"
     own = brief_choice(project, t["id"]) if project else {}
-    return (override or own.get("worker", (worker,))[0], own.get("acceptance", (acc,))[0], own.get("review", (rev,))[0])
+    configured = c.get("model_defaults")
+    if CODEX_INSTALL or configured is not None:
+        defaults = configured.get(effort) if isinstance(configured, dict) else None
+        if not (isinstance(defaults, list) and len(defaults) == len(SESSION_ROLES)
+                and all(isinstance(item, list) and len(item) == 2 and isinstance(item[0], str)
+                        and SAFE_NAME.fullmatch(item[0]) and item[1] in MODEL_EFFORTS for item in defaults)):
+            die("Specify a model and reasoning effort for every role in model_defaults.%s in %s" % (effort, DEFAULTS), 4,
+                "model-not-listed")
+    else:
+        defaults = [(model, "") for model in MODELS[effort]]
+    out = []
+    for role, (default_model, default_level) in zip(SESSION_ROLES.values(), defaults):
+        model, level = own.get(role, (default_model, default_level))
+        out.append((override or model if role == "worker" else model, level or default_level))
+    return tuple(out)
+
+
+def session_provider(c, model):
+    if "models" not in c and not CODEX_INSTALL and not os.path.exists(DEFAULTS):
+        return "claude", "claude"
+    refuse_unlisted(c, (model,))
+    name = c["models"][model]["provider"]
+    configured = c["providers"][name]["cli"]
+    return name, os.path.abspath(shutil.which(configured) or configured)
 
 
 def refuse_unlisted(c, models):
     """Every model of a run is listed under 'models' of the global defaults, its provider under 'providers' with an
     installed CLI, and the script launches sessions of that provider. Otherwise exit 4, before any session."""
     if "models" not in c:
-        if os.path.exists(DEFAULTS):
+        if CODEX_INSTALL or os.path.exists(DEFAULTS):
             die("No 'models' list in %s: name every model the workflow may use" % DEFAULTS, 4)
         return  # no defaults file at all: nothing is configured, as for the forbidden list
     for model in models:
         entry = c["models"].get(model) or die("Model '%s' is not listed under 'models' in %s" % (model, DEFAULTS), 4,
                                               "model-not-listed", [model])
         name = entry.get("provider")
+        if CODEX_INSTALL and name != "codex":
+            die("Model '%s': this Codex installation requires a Codex model" % model, 4, "model-not-listed", [model])
         provider = c.get("providers", {}).get(name) or die(
             "Model '%s': provider '%s' is not listed under 'providers' in %s" % (model, name, DEFAULTS), 4,
             "model-not-listed", [model])
-        if not shutil.which(provider.get("cli", "")):
-            die("Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, provider.get("cli"), name), 4,
+        cli = provider.get("cli", "")
+        if CODEX_INSTALL and (not isinstance(cli, str) or os.path.basename(cli) != "codex"):
+            die("Model '%s': the Codex installation requires the codex CLI" % model, 4, "model-not-listed", [model])
+        if not isinstance(cli, str) or not shutil.which(cli):
+            die("Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, cli, name), 4,
                 "model-not-listed", [model])
-        if name != "claude":
-            die("Model '%s': the script has no session launch for provider '%s' yet (only claude; its guard is unproven)"
+        if name not in ("claude", "codex"):
+            die("Model '%s': the script has no session launch for provider '%s'"
                 % (model, name), 4, "model-not-listed", [model])
+        if name == "codex" and c.get("resume"):
+            die("Codex ticket sessions are fresh; remove resume: true from the contract or defaults", 4,
+                "codex-resume-unavailable", [model])
 
 
 def over_budget(c, effort, usd):
@@ -1007,7 +1062,7 @@ def print_next(project, c, milestone=None, count=5, free=False):
     print("State: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items())))
     ready, shown = startable(project, c, ts, state, scope, free)
     for t, lane, note in shown[:count]:
-        print("\t".join([t["id"], model_for(t, project=project)[0], t.get("repo", "-"), t.get("effort", "-"),
+        print("\t".join([t["id"], session_choices(t, c, project=project)[0][0], t.get("repo", "-"), t.get("effort", "-"),
                          lane, t.get("title", "")] + ([note] if note else [])))
     auto = [x[0] for x in shown]
     if len(auto) > count:
@@ -1127,9 +1182,11 @@ def cmd_check(a):
         if ok is False:
             bad.append(what)
 
-    row(shutil.which("claude") is not None, "claude CLI")
+    provider = "codex" if CODEX_INSTALL else "claude"
+    cli = c.get("providers", {}).get(provider, {}).get("cli", "" if CODEX_INSTALL else "claude")
+    row(bool(shutil.which(cli)), provider + " CLI")
     for agent in AGENTS:
-        row(os.path.isfile(os.path.join(HOME, ".claude", "agents", agent + ".md")), "Agent " + agent)
+        row(os.path.isfile(os.path.join(HOME, "." + provider, "agents", agent + ".md")), "Agent " + agent)
     row(len(load_tickets(project, c)) > 0, "Tickets readable")
     refuse_forbidden(c, *[d.get(k) for d in c.get("services", []) for k in ("check", "start")])
     main = c.get("main_branch", "main")
@@ -1272,51 +1329,101 @@ def session_environment(environ):
     return {k: v for k, v in environ.items() if k in SESSION_ENV or k.startswith(SESSION_ENV_PREFIXES)}
 
 
-class Sessions:
-    """Starts claude sessions for one ticket and keeps a log of what each one used."""
+def write_session_result(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as f:
+        temporary = f.name
+        try:
+            f.write(text)
+            f.close()
+            os.replace(temporary, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(temporary)
 
-    def __init__(self, cwd, project, run, cfgs, c, recheck=False):
+
+class Sessions:
+    """Starts provider sessions for one ticket and keeps a log of what each one used."""
+
+    def __init__(self, cwd, project, run, cfgs, c, recheck=False, worktrees=()):
         self.cwd, self.run, self.total, self.limited, self.recheck = cwd, run, {}, None, recheck
-        self.project, self.c, self.cfg = project, c, cfgs[0]
-        self.base = ["--permission-mode", c.get("permissions", "bypassPermissions"), "--output-format", "json",
-                     "--settings", json.dumps(session_settings(cfgs, c))]
-        if cfgs[0].get("mcp"):
-            self.base += ["--mcp-config", os.path.join(project, cfgs[0]["mcp"])]
-        if cwd != project:
-            self.base += ["--add-dir", project]
+        self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
+        self.worktrees = worktrees or (cwd,)
         # Each session stands alone: drop everything that ties a child process to the calling session.
         self.env = session_environment(os.environ)
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)  # for agentic-push-ticket.py
-        # shortcut: no --strict-mcp-config, it would also drop the MCP servers of plugins a repo asks for
-        # (context7). MCP servers from the user config load as well, bring the flag back if that list grows.
-        self.env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"  # claude.ai connectors stay out of ticket sessions
 
-    def start(self, prompt, agent, model, extra=(), effort=""):
-        cmd = ["claude", "-p", prompt, "--agent", agent, "--model", model] + self.base + list(extra)
+    def claude_command(self, cli, prompt, agent, model, extra, effort):
+        cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
+               self.c.get("permissions", "bypassPermissions"), "--output-format", "json",
+               "--settings", json.dumps(session_settings(self.cfgs, self.c))]
+        if self.cfg.get("mcp"):
+            cmd += ["--mcp-config", os.path.join(self.project, self.cfg["mcp"])]
+        if self.cwd != self.project:
+            cmd += ["--add-dir", self.project]
+        cmd += list(extra)
         if effort:
             cmd += ["--effort", effort]
+        return cmd
+
+    def start(self, prompt, agent, model, extra=(), effort="", session_role=None):
+        provider, cli = session_provider(self.c, model)
         # Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one.
+        role = session_role or SESSION_ROLES[agent]
+        if provider == "codex":
+            env = dict(self.env, AGENTIC_RUN_ROLE="worker" if role == "worker" else "checker", AGENTIC_RUN_SESSION=role)
+            proc = self.start_codex(cli, prompt, agent, model, effort, role, env)
+        else:
+            proc = self.start_claude(cli, prompt, agent, model, extra, effort)
+        proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
+        proc.tr_provider = provider
+        return proc
+
+    def start_claude(self, cli, prompt, agent, model, extra, effort):
         role = SESSION_ROLES[agent]
         cloudsdk = os.path.join(self.run, "cloudsdk-" + role)
         if os.path.exists(cloudsdk):
             shutil.rmtree(cloudsdk)
         os.makedirs(cloudsdk)
         env = dict(self.env, AGENTIC_RUN_ROLE="worker" if agent == AGENTS[0] else "checker", AGENTIC_RUN_SESSION=role,
-                   CLOUDSDK_CONFIG=cloudsdk)
-        proc = subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
+                   CLOUDSDK_CONFIG=cloudsdk, ENABLE_CLAUDEAI_MCP_SERVERS="false")
+        cmd = self.claude_command(cli, prompt, agent, model, extra, effort)
+        return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
-        return proc
+
+    def start_codex(self, cli, prompt, agent, model, effort, role, env):
+        from codex_guard import configure
+
+        schema_path = None
+        try:
+            if effort not in MODEL_EFFORTS:
+                raise ValueError("Codex requires an explicit reasoning effort for every role")
+            flags = configure(env, self.cwd, cli)
+            role_file = os.path.join(HOME, ".codex", "agents", agent + ".md")
+            task = codex_session.prompt(prompt, role, role_file)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="agentic-codex-", delete=False) as schema:
+                schema_path = schema.name
+                json.dump(codex_session.SCHEMAS[role], schema)
+            cmd = codex_session.command(cli, model, effort, role, self.worktrees, schema_path)
+            proc = subprocess.Popen(cmd + flags + ["--", task], cwd=self.cwd, env=env, text=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc.tr_schema = schema_path
+            return proc
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if schema_path:
+                os.remove(schema_path)
+            message = str(error) if isinstance(error, ValueError) else "Codex CLI or role instructions could not be opened"
+            return SimpleNamespace(tr_out=("", ""), tr_launch_error=message, returncode=1)
 
     @staticmethod
     def wait(procs):
         """Wait for sessions that run in parallel; each one's end is stamped when it really ends."""
         def one(proc):
-            proc.tr_out = proc.communicate()
+            if not getattr(proc, "tr_out", None):
+                proc.tr_out = proc.communicate()
             proc.tr_end = time.time()
-            if getattr(proc, "tr_file", None):  # the one read of the verdict, the moment its checker ends
+            if getattr(proc, "tr_file", None) and getattr(proc, "tr_provider", "claude") != "codex":
                 proc.tr_verdict = read_verdict(proc.tr_file)
         threads = [threading.Thread(target=one, args=(proc,)) for proc in procs]
         for th in threads:
@@ -1334,10 +1441,14 @@ class Sessions:
         """Log a session that ended. `more` adds fields to its line: the cause of a worker round, the findings of a review."""
         out, err = getattr(proc, "tr_out", None) or proc.communicate()
         end = datetime.datetime.fromtimestamp(getattr(proc, "tr_end", time.time())).isoformat(timespec="seconds")
-        try:
-            sess = json.loads(out)
-        except ValueError:
-            sess = {"is_error": True, "result": (err or out).strip()[-300:]}
+        provider = getattr(proc, "tr_provider", "claude")
+        if provider == "codex":
+            sess = self.finish_codex(proc, role, out)
+        else:
+            try:
+                sess = json.loads(out)
+            except ValueError:
+                sess = {"is_error": True, "result": (err or out).strip()[-300:]}
         # to check token counts later
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
@@ -1354,6 +1465,10 @@ class Sessions:
                  "tokens": {k: use.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens",
                                                        "cache_read_input_tokens", "output_tokens")}}
         entry.update(more or {})
+        if provider == "codex":
+            entry["provider"] = provider
+        if role == "review" and getattr(proc, "tr_file", None):
+            entry.update(review_findings(proc, self.cfg))
         if self.recheck:
             entry["recheck"] = True
         append_record(os.path.join(self.run, "sessions.jsonl"), entry)
@@ -1362,8 +1477,33 @@ class Sessions:
         for k, v in entry["tokens"].items():
             self.total[k] = self.total.get(k, 0) + (v or 0)
         self.total["usd"] = self.total.get("usd", 0) + (entry["usd"] or 0)
+        if provider == "codex" and not getattr(proc, "tr_launch_error", None):
+            self.total["unreported_cost"] = True
         self.total["turns"] = self.total.get("turns", 0) + (entry["turns"] or 0)
         return entry["message"] or ("no message" if entry["error"] else "")
+
+    def finish_codex(self, proc, role, out):
+        if getattr(proc, "tr_launch_error", None):
+            return {"is_error": True, "result": proc.tr_launch_error}
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(proc.tr_schema)
+        sess, result = codex_session.parse(out, proc.returncode, role)
+        if result is None:
+            return sess
+        if role == "worker":
+            write_session_result(os.path.join(self.run, "state.md"), result["state"])
+            blocker = os.path.join(self.run, "blocker.md")
+            if result["result"]["status"] == "blocked":
+                write_session_result(blocker, result["blocker"])
+            else:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(blocker)
+            write_session_result(os.path.join(self.run, "result.json"), json.dumps(result["result"], indent=2) + "\n")
+        if role in ("acceptance", "review"):
+            raw = json.dumps(result, indent=2).encode("utf-8") + b"\n"
+            proc.tr_verdict = hashlib.sha256(raw).hexdigest(), raw
+        proc.tr_result = result
+        return sess
 
 
     def check(self, prompt, round_no, kept, checkers, wt_repos, wanted):
@@ -1381,10 +1521,8 @@ class Sessions:
         if procs:
             note_event(self.run, "checkers", round_no, ",".join("session:" + role for _, role in procs))
         self.wait([proc for proc, _ in procs])
-        kept.update({os.path.basename(proc.tr_file): proc.tr_verdict for proc, _ in procs})
-        aborted = "; ".join(filter(None, [
-            self.finish(proc, role, round_no, review_findings(proc, self.cfg) if role == "review" else None)
-            for proc, role in procs]))
+        aborted = "; ".join(filter(None, [self.finish(proc, role, round_no) for proc, role in procs]))
+        kept.update({os.path.basename(proc.tr_file): getattr(proc, "tr_verdict", None) for proc, _ in procs})
         if aborted:
             return [], [], [], [], aborted
         for name in VERDICTS:
@@ -1728,11 +1866,20 @@ def preflight(sessions, t, run, ptr, model, effort):
     if verdict.get("ticket") != digest:
         if os.path.exists(path):
             os.remove(path)
-        if sessions.finish(sessions.start(PREFLIGHT.format(**ptr), AGENTS[1], model, effort=effort), "preflight", 0):
+        proc = sessions.start(PREFLIGHT.format(**ptr), AGENTS[1], model, effort=effort, session_role="preflight")
+        error = sessions.finish(proc, "preflight", 0)
+        if proc.tr_provider == "codex":
+            if error:
+                raise SessionAborted(error, sessions)
+            verdict = proc.tr_result
+            if [item["n"] for item in verdict["criteria"]] != list(range(1, len(acceptance_items(t)) + 1)):
+                raise SessionAborted("Codex preflight did not cover every acceptance criterion in order", sessions)
+        elif error:
             return []
-        verdict = dict(load_json(path) or {}, ticket=digest)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(verdict, f, indent=1)
+        else:
+            verdict = load_json(path) or {}
+        verdict = dict(verdict, ticket=digest)
+        write_session_result(path, json.dumps(verdict, indent=1))
     return ["criterion %s: %s" % (k.get("n"), " ".join(str(k.get("reason", "")).split())[:200])
             for k in verdict.get("criteria", []) if isinstance(k, dict) and k.get("provable") is False]
 
@@ -1909,7 +2056,7 @@ def pointers(project, c, t, wt_repos, base_ref):
         name, wt, git(wt, "merge-base", base_ref, "HEAD")[:12], cfg.get("check", "none")) for name, cfg, wt in wt_repos]
     pushes = ["`%s %s`" % (PUSH, wt) for _, cfg, wt in wt_repos if cfg.get("push_url") and not requests_merge(cfg)]
     merge_pushes = ["`%s %s`" % (PUSH, wt) for _, cfg, wt in wt_repos if cfg.get("push_url") and requests_merge(cfg)]
-    return dict(id=t["id"], ticket=t["path"], run=os.path.join(project, ".agentic-run", t["id"]), branch=branch,
+    return dict(id=t["id"], ticket=t["path"], run=os.path.join(project, ".agentic-run", t["id"]), branch=branch, skill=SKILL,
                 repos="\n".join(lines), max=MAX_ROUNDS, rules=os.path.join(project, c["rules"]) if c.get("rules") else "none",
                 checklists=areas(wt_repos, base_ref),
                 check=t.get("check", "").strip() or "none in the header; every criterion still needs evidence",
@@ -1956,12 +2103,10 @@ def start_ticket(a, ctx):
     os.makedirs(run, exist_ok=True)
     unread = [role for role, value in brief_roles(project, t["id"]) if not value]
     if unread:
-        die("Brief of %s: the model of %s cannot be read; write it as 'Review: opus high'" % (t["id"], ", ".join(unread)), 4,
+        die("Brief of %s: the model of %s cannot be read; use 'Review: <model> <effort>'" % (t["id"], ", ".join(unread)), 4,
             "brief")
-    worker, m_acc, m_rev = model_for(t, a.model, project)
-    refuse_unlisted(c, (worker, m_acc, m_rev))
-    levels = brief_levels(project, t)
-    checkers = ((m_acc, levels.get("acceptance", "")), (m_rev, levels.get("review", "")))
+    (worker, worker_effort), *checkers = session_choices(t, c, a.model, project)
+    refuse_unlisted(c, (worker, *(model for model, _ in checkers)))
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
         die("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]), 4,
             "no-check", [t["id"]])
@@ -2009,7 +2154,7 @@ def start_ticket(a, ctx):
     if restart:
         add_lines(os.path.join(run, "brief.md"), restart)
     ptr = pointers(project, c, t, wt_repos, main)
-    sessions = Sessions(wt_of[repos[0][0]], project, run, cfgs, c)
+    sessions = Sessions(wt_of[repos[0][0]], project, run, cfgs, c, worktrees=[path for _, _, path in wt_repos])
     sid = str(uuid.uuid4())
     started = time.time()
     res, problems, findings, crit, failed, round_no, aborted = {}, ["not run"], [], [], [], 0, ""
@@ -2026,8 +2171,13 @@ def start_ticket(a, ctx):
 
     # The Ralph loop. Round 1 starts the worker; later rounds start a fresh session with the findings
     # (resume: true in the contract keeps the old behaviour of resuming the same session).
-    unprovable = preflight(sessions, t, run, ptr, m_acc, levels.get("acceptance", "")) if c.get("preflight") and not standing else []
     cause, ctx["begun"] = ["none"], True
+    unprovable = []
+    if c.get("preflight") and not standing:
+        try:
+            unprovable = preflight(sessions, t, run, ptr, *checkers[0])
+        except SessionAborted as error:
+            aborted, rounds_to_run = str(error), ()
     for round_no in rounds_to_run:
         if unprovable:
             res = {"status": "blocked", "summary": "preflight: " + "; ".join(unprovable)}
@@ -2045,13 +2195,23 @@ def start_ticket(a, ctx):
             AGAIN.format(round=round_no, problems="\n".join("- " + p for p in problems), **ptr)
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
-        proc = sessions.start(prompt, AGENTS[0], worker, extra, levels.get("worker", ""))
+        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if aborted:
             break
         res = load_json(os.path.join(run, "result.json")) or res  # later rounds need not rewrite it
         if res.get("status") == "blocked":
             break
+        if proc.tr_provider == "codex":
+            from codex_worktree import finalize
+
+            try:
+                finalize(wt_repos, project, t["id"], res, commit_files)
+            except ValueError as error:
+                res = {"status": "blocked", "summary": str(error)}
+                write_session_result(os.path.join(run, "result.json"), json.dumps(res, indent=2) + "\n")
+                write_session_result(os.path.join(run, "blocker.md"), str(error) + "\n")
+                break
         wip = [name for name, _, path in wt_repos if dirty(path, project, c)]
         if wip:  # nothing to check yet, and no tokens spent on checkers
             problems, cause = ["uncommitted changes in " + ", ".join(wip)], ["none"]
@@ -2123,19 +2283,20 @@ def start_ticket(a, ctx):
         if f:
             extra.append(f)
     close_run(project, c, t, run, status, worker, round_no, commits, note, extra, usd=tot.get("usd", 0),
-              minutes=(time.time() - started) // 60)
+              minutes=(time.time() - started) // 60, unreported_cost=tot.get("unreported_cost", False))
     note_event(run, DONE if status == DONE else status, round_no, "none" if status == DONE else "master")
     for lock in locks:  # resources stay up for the next run; `down` stops them
         lock.release()
 
     sev = [f.get("severity") for f in findings]
     print("TICKET %s: %s (%s)" % (t["id"], outcome.upper(), status))
-    spent = (load_json(os.path.join(run, "status.json")) or {}).get("usd", 0)
+    spent = (load_json(os.path.join(run, "status.json")) or {}).get("usd") or 0
     if over_budget(c, t.get("effort"), spent):
         print("OVERRUN %s: $%.2f spent, more than %s times the budget $%.2f of effort %s; decide anew" % (
             t["id"], spent, c["overrun_factor"], c["budget_usd"][t["effort"]], t["effort"]))
-    print("Model %s, rounds %d of %d, turns %d, %d min, $%.2f" % (
-        worker, round_no, MAX_ROUNDS, tot.get("turns", 0), (time.time() - started) // 60, tot.get("usd", 0)))
+    print("Model %s, rounds %d of %d, turns %d, %d min, %s" % (
+        worker, round_no, MAX_ROUNDS, tot.get("turns", 0), (time.time() - started) // 60,
+        cost_label(tot.get("usd"), tot.get("unreported_cost"))))
     print("Tokens: input %d, cache new %d, cache read %d, output %d" % tuple(
         tot.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
                                 "output_tokens")))
@@ -2991,19 +3152,23 @@ def recheck(project, c, t, run, wt_of, rounds):
     of the worktrees after a rebase that changed the patch: no verdict of before is kept. Their cost is added to the
     run's. Their session rows say `recheck`, their verdicts are kept as <verdict>-r<N>-recheck.json. The problems of the
     gate, [] when both verdicts are clean; SessionAborted when a session aborted."""
-    _, m_acc, m_rev = model_for(t, None, project)
-    levels = brief_levels(project, t)
+    _, *checkers = session_choices(t, c, project=project)
+    refuse_unlisted(c, (model for model, _ in checkers))
     wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in ticket_repos(t, c, project)]
-    sessions = Sessions(wt_repos[0][2], project, run, [cfg for _, cfg, _ in wt_repos], c, recheck=True)
+    sessions = Sessions(wt_repos[0][2], project, run, [cfg for _, cfg, _ in wt_repos], c, recheck=True,
+                        worktrees=[path for _, _, path in wt_repos])
     round_no = int(rounds) if str(rounds).isdigit() else 1
     ptr = pointers(project, c, t, wt_repos, "origin/" + c.get("main_branch", "main"))
     started = time.time()
     problems, _, _, _, aborted = sessions.check(
-        CHECK.format(round=round_no, **ptr), round_no, {},
-        ((m_acc, levels.get("acceptance", "")), (m_rev, levels.get("review", ""))), wt_repos, len(acceptance_items(t)))
+        CHECK.format(round=round_no, **ptr), round_no, {}, checkers, wt_repos, len(acceptance_items(t)))
     st = load_json(os.path.join(run, "status.json")) or {}
-    amend_status(run, usd=round(st.get("usd", 0) + sessions.total.get("usd", 0), 2),
-                 minutes=int(st.get("minutes", 0) + (time.time() - started) // 60))
+    total = sessions.total
+    spent = round((st.get("usd") or 0) + total.get("usd", 0), 2)
+    unreported = st.get("unreported_cost") or total.get("unreported_cost")
+    fields = {"unreported_cost": True} if unreported else {}
+    amend_status(run, usd=(spent or None) if unreported else spent,
+                 minutes=int(st.get("minutes", 0) + (time.time() - started) // 60), **fields)
     if aborted:
         raise SessionAborted(aborted, sessions)
     return problems
@@ -4013,30 +4178,37 @@ def cmd_report(a):
     scope = [t for t in sorted(ts.values(), key=sort_key) if not wanted or t.get("milestone") in wanted]
     print(REPORT % ("ticket", "status", "worker", "rounds", "min", "usd", "e2e result(minutes)"))
     counts, minutes, usd, proof_minutes, by_effort = {}, 0, 0.0, 0.0, {}
+    unreported_cost = False
     for t in scope:
         run, row = os.path.join(project, ".agentic-run", t["id"]), state.get(t["id"])
         st = load_json(os.path.join(run, "status.json")) or {}
         workers, spent = [], 0.0  # worker sessions over all runs of the ticket, and what all sessions cost
+        unreported = st.get("unreported_cost", False)
         for e in read_jsonl(os.path.join(run, "sessions.jsonl")) or []:
             workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
             spent += e.get("usd") or 0
+            unreported = unreported or e.get("provider") == "codex" and e.get("usd") is None
         with open(t["path"], encoding="utf-8") as f:  # a done ticket keeps minutes and cost in its Result line
-            m = re.search(r"^## Result\n\n- .* · (\d+) min · \$([\d.]+)$", f.read(), re.M)
+            m = re.search(r"^## Result\n\n- .* · (\d+) min · (?:\$([\d.]+)(?: recorded, some cost )?)?(not reported)?$",
+                          f.read(), re.M)
+        unreported = unreported or bool(m and m.group(3))
         mins = st.get("minutes") or (int(m.group(1)) if m else 0)
-        cost = st.get("usd") or (float(m.group(2)) if m else spent)  # old runs kept the cost only per session
+        cost = st.get("usd") or (float(m.group(2)) if m and m.group(2) else spent)
         e2e = [e for e in st.get("e2e", []) if isinstance(e, dict)]
         status = status_of(state, t["id"])
         counts[status] = counts.get(status, 0) + 1
         minutes, usd = minutes + mins, usd + cost
-        if cost and t.get("effort") in EFFORTS:
+        unreported_cost = unreported_cost or unreported
+        if cost and not unreported and t.get("effort") in EFFORTS:
             by_effort.setdefault(t["effort"], []).append(cost)
         proof_minutes += sum(e.get("minutes") or 0 for e in e2e)
+        cost_display = cost_label(cost, unreported) if unreported else "%.2f" % cost
         print(REPORT % (t["id"], status, ">".join(dict.fromkeys(filter(None, workers))) or (row[3] if row else "–"),
-                        len(workers) or (row[4] if row else "–"), mins, "%.2f" % cost,
+                        len(workers) or (row[4] if row else "–"), mins, cost_display,
                         " ".join("%s(%s)" % (e.get("result"), e.get("minutes", "–")) for e in e2e) or "–"))
     print("Tickets: %d (%s)" % (len(scope), ", ".join("%s=%d" % kv for kv in sorted(counts.items()))))
     print("Minutes: %d in runs, %.1f in proofs" % (minutes, proof_minutes))
-    print("Cost: $%.2f" % usd)
+    print("Cost: " + cost_label(usd, unreported_cost))
     for effort in [e for e in EFFORTS if e in by_effort]:
         costs, budget = by_effort[effort], c.get("budget_usd", {}).get(effort)
         line = "Effort %s: %d tickets with cost, median $%.2f, " % (effort, len(costs), statistics.median(costs))

@@ -1,6 +1,6 @@
 # agentic-software-factory
 
-A ticket workflow for Claude Code and the global rules it works by, kept as the folder `~/.claude`. A master session picks tickets; a script (`skills/agentic-run/scripts/agentic-run.py`) runs one worker session per ticket in a git worktree, has an acceptance checker and a reviewer judge the result in sessions of their own, repeats until both are clean, merges, and waits for the pipeline of the pushed commit. `PRINCIPLES.md` holds the rules for decisions and code and is loaded into every session through `CLAUDE.md`.
+A ticket workflow with separate Codex CLI and Claude Code installations. A master session picks tickets; a script (`skills/agentic-run/scripts/agentic-run.py`) runs one worker session per ticket in a git worktree, has an acceptance checker and a reviewer judge the result in sessions of their own, repeats until both are clean, merges, and waits for the pipeline of the pushed commit. `PRINCIPLES.md` holds the rules for decisions and code and is installed as `AGENTS.md` for Codex or loaded through `CLAUDE.md` for Claude Code.
 
 Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licensed work; each keeps its `LICENSE` and `SOURCE.md`. Sources and licences of everything named from others: [below](#sources-and-licences-of-what-others-made).
 
@@ -8,7 +8,7 @@ Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licens
 
 Required:
 
-- **Claude Code** (the CLI `claude`); the script starts Claude Code sessions only. Tested with 2.1.325.
+- **Codex CLI 0.177.4** for the native Codex installation, or **Claude Code** for the original installation (tested with 2.1.325).
 - **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2.
 - **macOS.** The GitLab token lives in the Keychain (`security`), its rotation is a `launchd` job, and the watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app. Other systems are not tested.
 
@@ -20,7 +20,23 @@ The author's choices, needed only by projects that use them:
 
 The tests and a secret scan of the whole history (gitleaks, allow file `.gitleaks.toml`, one reason per entry) run by themselves on every push and pull request; the run is seen under the Actions tab of `canoorg/agentic-software-factory` on GitHub.
 
-## Install
+## Install for Codex
+
+Use a reviewed checkout and an existing Codex login. From the repository root, stage a new directory and run the offline proof.
+
+```sh
+stage_dir=$(mktemp -d)
+python3 skills/agentic-run/scripts/codex_install.py "$stage_dir/factory"
+python3 skills/agentic-run/scripts/prove_codex_cli.py
+```
+
+The staging command reads tracked files from the checkout. Compare the staged `AGENTS.md`, `agentic-run.defaults.json`, `agents/` and `skills/` with `~/.codex/`. Keep a copy of existing files before updating them. For a first installation with no conflicting files, copy the contents with `cp -Rn "$stage_dir/factory/" "$HOME/.codex/"`. The stage contains no credentials. Keep your existing Codex login, configuration and unrelated skills. To roll back, restore the previous Factory files and defaults.
+
+Run `python3 ~/.codex/skills/agentic-run/scripts/agentic-run.py lint <project>` to check the project. Its existing `.claude/agentic-run.json` remains the project contract. The runner selects Codex by its installed path. Running the source checkout directly uses the original installation. Never point a Codex job at that copy.
+
+The [native session contract](skills/agentic-run/agentic-ticket-format.md#codex-sessions) covers models, roles, permissions and usage. The proof runs the real CLI against a local fixture with a disposable HOME and Git repository. It checks all four roles, a blocked shell command, a permitted write, read-only checks and a local squash merge. It does not test a live model, hosted Git or billing. Recheck the [hook](https://developers.openai.com/codex/hooks/) and the proof before updating the CLI pin.
+
+## Install for Claude Code
 
 You need only Claude Code, Git and Python 3.11 or newer to start:
 
@@ -96,6 +112,10 @@ The project contract wins; a default applies where the project leaves the key ou
 
 ## Tests
 
+From the checkout, run `python3 skills/agentic-run/scripts/test_codex_run.py` and `python3 skills/agentic-run/scripts/test_codex_safety.py` for the native adapter. CI runs both without model access. The CLI proof in the install section additionally needs the pinned CLI on PATH.
+
+The original installation supplies the fixtures for the following regression suites.
+
 ```
 python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
@@ -131,7 +151,7 @@ Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-t
 
 ## Other tools
 
-`PRINCIPLES.md` has no import line, so Codex CLI and Antigravity can read it too. Neither link has been tried with the tool:
+For rules alone, existing installations can also share `PRINCIPLES.md`. Keep any existing rules file. Native Codex sessions use the installation above.
 
 ```
 ln -s ~/.claude/PRINCIPLES.md ~/.codex/AGENTS.md

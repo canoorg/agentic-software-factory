@@ -19,6 +19,8 @@ cd /workspace
 python3 --version
 status=0
 python3 skills/agentic-run/scripts/test_agentic_run.py || status=1
+python3 skills/agentic-run/scripts/test_codex_run.py || status=1
+python3 skills/agentic-run/scripts/test_codex_safety.py || status=1
 python3 skills/agentic-run/scripts/test_rotate_token.py || status=1
 python3 skills/agentic-run/scripts/test_pull_setup.py || status=1
 exit $status

@@ -6388,7 +6388,9 @@ ALLOW_FILE = os.path.join(REPO_ROOT, ".gitleaks.toml")
 SCAN_COMMAND = "gitleaks git --no-banner --redact --config .gitleaks.toml --exit-code 1 ."
 RED_CASE_COMMAND = "python3 skills/agentic-run/scripts/test_agentic_run.py SecretScan"
 TEST_COMMANDS = ("python3 skills/agentic-run/scripts/test_agentic_run.py",
-                 "python3 skills/agentic-run/scripts/test_rotate_token.py")
+                 "python3 skills/agentic-run/scripts/test_rotate_token.py",
+                 "python3 skills/agentic-run/scripts/test_codex_run.py",
+                 "python3 skills/agentic-run/scripts/test_codex_safety.py")
 
 
 def secret_scan_problems(text):

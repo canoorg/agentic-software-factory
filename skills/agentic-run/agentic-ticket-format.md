@@ -101,7 +101,27 @@ Three rules of `ar lint` read the whole set and end it with exit 3: a loop in th
 
 `mode: owner` goes to every ticket that does something irreversible, costs money, is visible outside or needs an access only the human has.
 
-The master chooses per role in the first lines of the brief, model and optional effort level: `Model: opus high` (worker), `Acceptance: sonnet`, `Review: fable xhigh`. How it chooses: `~/.claude/PRINCIPLES.md`, section "Model and effort for delegated work". What it chooses from: the global defaults, key `models` (per model its `provider`, `cost` rank from 1 = cheapest, and `for`, what it is suited for) and key `providers` (per provider its `cli` and how a `session` is started); a project contract that sets either key is exit 4. `start` ends with exit 4 before any session when a model of the run (named in the brief, by `--model` or by the table below) is not listed, its provider is not listed, its provider's CLI is not installed, or the provider is not `claude`: the script starts only Claude Code sessions, because the guard of the other CLIs is unproven. Without a defaults file nothing is checked, as for `forbidden`.
+## Codex sessions
+
+In Codex, `ar` is `python3 ~/.codex/skills/agentic-run/scripts/agentic-run.py`. The settings in `~/.codex/agentic-run.defaults.json` override the generic installation paths and the Claude-specific instructions below. The project keeps `.claude/agentic-run.json`. The project can add command denials. It cannot remove global ones, choose the executable, or change the model catalog or role defaults.
+
+`model_defaults` gives three model and effort pairs per ticket size, in worker, acceptance, review order. Preflight uses the acceptance choice. A brief can override each choice on its own line.
+
+```text
+Model: gpt-6.2-sol medium
+Acceptance: gpt-6-luna medium
+Review: gpt-6.2-astra high
+```
+
+The Codex installation refuses other providers and `resume: true`. Each role runs in a fresh `codex exec --json --ephemeral` session. The runner validates structured responses before writing run files. It records token counts and identifies unavailable dollar totals as unreported. The USD warning cannot measure unreported usage.
+
+The worker can edit ticket worktrees. It returns an explicit list of changed files per repository in `result.files`. The runner checks the named worktrees, repository identities, branches and exact paths before committing. For repositories with `merge: request`, the runner uses the existing ticket push wrapper. Starting such a ticket can trigger a real pipeline. Obtain any required approval before starting.
+
+Preflight, acceptance and review run read-only. Report checks blocked by the sandbox as unproven. Shell network access is disabled. The pinned CLI loads a session-specific PreToolUse hook for Bash with a trusted definition hash. The hook checks command text and does not provide complete isolation from scripts or file reads. Keep sensitive data outside the session's reach. The Claude desktop watchdog, Claude plugins and session resume are unavailable here.
+
+## Claude Code sessions
+
+The original installation uses the model catalog and providers in `~/.claude/agentic-run.defaults.json`. A brief can name the worker, acceptance and review models and efforts. An unlisted model, missing CLI or unsupported provider stops the launch.
 
 Models by effort, for every role the brief does not name:
 

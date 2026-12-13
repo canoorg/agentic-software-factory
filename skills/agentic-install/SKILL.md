@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # agentic-install
 
+For a Codex installation, use the repository README section “Install for Codex” and stop there. The procedure below is for Claude Code only.
+
 Sets the repo up as `~/.claude` and proves it. Every step looks first and changes only what is missing, so a second run changes nothing. Before you overwrite or replace a file that exists, show the owner what differs and ask; without a clear yes, leave it. You never write, print or ask for a secret: the owner types it himself into his own terminal. "The owner" is the person who installs, on his own machine.
 
 On a new machine this file is not yet in `~/.claude`: the owner clones the repo anywhere and tells you to read `<clone>/skills/agentic-install/SKILL.md`. Call that folder `<clone>` below.
@@ -58,7 +60,7 @@ Only when the owner uses the tool. Each file is outside the repo and holds no se
 - Codex CLI: `~/.codex/AGENTS.md` is a symlink to `~/.claude/PRINCIPLES.md`. Correct when `readlink ~/.codex/AGENTS.md` prints that path; otherwise ask, then `mkdir -p ~/.codex && ln -sfn ~/.claude/PRINCIPLES.md ~/.codex/AGENTS.md`.
 - Antigravity: `~/.gemini/AGENTS.md` holds the one line `@[Principles](~/.claude/PRINCIPLES.md)`. Correct when `cat` shows exactly that; otherwise ask, then `mkdir -p ~/.gemini && printf '%s\n' '@[Principles](~/.claude/PRINCIPLES.md)' > ~/.gemini/AGENTS.md`.
 
-Neither link is proven with the tool itself. The workflow script starts only Claude Code sessions; a model of another provider in `models` of the defaults is refused until its launch and guard are built.
+A link shares only the principles. For native Codex sessions follow the Codex installation section of the repository README.
 
 ## 4. What is machine-local
 

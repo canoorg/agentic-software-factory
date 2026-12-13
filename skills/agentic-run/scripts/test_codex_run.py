@@ -1,0 +1,253 @@
+"""Codex CLI boundary tests based on https://developers.openai.com/codex/noninteractive (2026-12-13)."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from test_agentic_run import ar, run
+
+
+THREAD = "01979a21-43a1-7053-b5a3-4fdb46bc5680"
+USAGE = {"input_tokens": 24763, "cached_input_tokens": 24448, "output_tokens": 122, "reasoning_output_tokens": 0}
+RESULT = {"status": "ready", "summary": "Changed the app", "commit": "Fix app", "leftovers": [], "decisions": [],
+          "files": [{"repo": "app", "paths": ["app.py"]}]}
+WORKER = {"state": "Implemented the change.\n", "result": RESULT, "blocker": ""}
+ACCEPTANCE = {"sha": {"app": "c45172d633172da84b474bf55826eeea93f133f4"},
+              "criteria": [{"text": "Service responds", "passed": True, "evidence": "HTTP 200", "environment": False}]}
+ACCEPTANCE_WIRE = dict(ACCEPTANCE, sha=[{"repo": "app", "sha": "c45172d633172da84b474bf55826eeea93f133f4"}])
+MODELS = ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra")
+
+
+class CodexRun(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.project = self.root / "project"
+        self.run_dir = self.project / ".agentic-run" / "A-1"
+        self.run_dir.mkdir(parents=True)
+        self.worktree = self.root / "app"
+        self.other_worktree = self.root / "api"
+        self.worktree.mkdir()
+        self.other_worktree.mkdir()
+        self.role_dir = self.root / ".codex" / "agents"
+        self.role_dir.mkdir(parents=True)
+        for role in ar.AGENTS:
+            (self.role_dir / f"{role}.md").write_text(f"Instructions for {role}\n", encoding="utf-8")
+        self.cli = self.root / "codex"
+        self.invocation = self.root / "invocation.json"
+        self.cli.write_text(f"#!{sys.executable}\n" + '''
+import json
+import os
+from pathlib import Path
+import sys
+
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 0.177.4')
+    sys.exit(0)
+Path(os.environ['LC_FACTORY_INVOCATION']).write_text(json.dumps({
+    'args': sys.argv[1:], 'cwd': os.getcwd(), 'role': os.environ['AGENTIC_RUN_SESSION'],
+    'credentials': [k for k in ('OPENAI_API_KEY', 'SSH_AUTH_SOCK', 'KUBECONFIG', 'CLAUDE_CONFIG_DIR') if k in os.environ],
+}))
+print(os.environ['LC_FACTORY_EVENTS'])
+sys.exit(int(os.environ['LC_FACTORY_EXIT']))
+''', encoding="utf-8")
+        self.cli.chmod(0o755)
+        self.config = {
+            "forbidden": [r"\bgit\s+push\b"],
+            "models": {name: {"provider": "codex"} for name in MODELS},
+            "providers": {"codex": {"cli": str(self.cli)}},
+            "model_defaults": {effort: [[MODELS[0], "medium"], [MODELS[1], "low"], [MODELS[2], "high"]]
+                               for effort in ("S", "M", "L")},
+        }
+        self.enterContext(mock.patch.object(ar, "HOME", str(self.root)))
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "PATH": str(self.root),
+                                                       "OPENAI_API_KEY": "excluded", "SSH_AUTH_SOCK": "excluded",
+                                                       "CLAUDE_CONFIG_DIR": "excluded", "KUBECONFIG": "excluded",
+                                                       "LC_FACTORY_INVOCATION": str(self.invocation)}))
+
+    def serve(self, value, outcome=None, exit_code=0):
+        events = [{"type": "thread.started", "thread_id": THREAD}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": json.dumps(value)}}]
+        events.append(outcome or {"type": "turn.completed", "usage": USAGE})
+        self.serve_events(events, exit_code)
+
+    def serve_events(self, events, exit_code=0):
+        self.enterContext(mock.patch.dict(os.environ, {"LC_FACTORY_EVENTS": "\n".join(map(json.dumps, events)),
+                                                       "LC_FACTORY_EXIT": str(exit_code)}))
+
+    def sessions(self):
+        try:
+            return ar.Sessions(str(self.worktree), str(self.project), str(self.run_dir), [{}], self.config,
+                               worktrees=[str(self.worktree), str(self.other_worktree)])
+        except TypeError as error:
+            self.fail(f"The runner cannot scope the Codex session to the ticket worktrees: {error}")
+
+    def execute(self, sessions, agent, role):
+        try:
+            proc = sessions.start("Task references", agent, MODELS[0], effort="high", session_role=role)
+        except (FileNotFoundError, TypeError) as error:
+            self.fail(f"The configured Codex CLI did not start: {error}")
+        error = sessions.finish(proc, role, 1)
+        invocation = json.loads(self.invocation.read_text(encoding="utf-8"))
+        return proc, error, invocation
+
+    def test_worker_session_launches_codex_with_scoped_writes_and_returns_a_result(self):
+        self.serve(WORKER)
+        sessions = self.sessions()
+        _, error, invocation = self.execute(sessions, ar.AGENTS[0], "worker")
+        args = invocation["args"]
+        self.assertEqual(error, "")
+        self.assertEqual(args[:5], ["--ask-for-approval", "never", "exec", "--json", "--ephemeral"])
+        self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
+        self.assertEqual(args[args.index("--add-dir") + 1], str(self.other_worktree))
+        self.assertEqual(args.count("--add-dir"), 1)
+        self.assertEqual(args[args.index("--model") + 1], MODELS[0])
+        self.assertIn('model_reasoning_effort="high"', args)
+        self.assertIn("--output-schema", args)
+        self.assertIn("Instructions for agentic-worker", args[-1])
+        self.assertIn("Task references", args[-1])
+        self.assertEqual(Path(invocation["cwd"]), self.worktree.resolve())
+        self.assertEqual(invocation["credentials"], [])
+        self.assertEqual(json.loads((self.run_dir / "result.json").read_text(encoding="utf-8")), RESULT)
+        self.assertEqual((self.run_dir / "state.md").read_text(encoding="utf-8"), WORKER["state"])
+
+    def test_read_only_checker_verdict_is_delivered_from_the_final_message(self):
+        self.serve(ACCEPTANCE_WIRE)
+        proc, error, invocation = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
+        args = invocation["args"]
+        self.assertEqual(error, "")
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertNotIn("--add-dir", args)
+        self.assertEqual(ar.parsed(proc.tr_verdict), ACCEPTANCE)
+
+    def test_codex_usage_does_not_invent_dollars_or_a_resolved_model(self):
+        self.serve(WORKER)
+        self.execute(self.sessions(), ar.AGENTS[0], "worker")
+        row = ar.read_jsonl(self.run_dir / "sessions.jsonl")[0]
+        self.assertEqual(row["provider"], "codex")
+        self.assertEqual(row["session"], THREAD)
+        self.assertEqual(row["turns"], 1)
+        self.assertEqual(row["resolved"], [])
+        self.assertIsNone(row["usd"])
+        self.assertEqual(row["tokens"], {"input_tokens": 315, "cache_creation_input_tokens": 0,
+                                         "cache_read_input_tokens": 24448, "output_tokens": 122})
+
+    def test_failed_cli_cannot_replace_worker_files_with_a_final_message(self):
+        self.serve(WORKER, {"type": "turn.failed", "error": {"message": "Service unavailable"}}, exit_code=1)
+        _, error, _ = self.execute(self.sessions(), ar.AGENTS[0], "worker")
+        self.assertIn("Service unavailable", error)
+        self.assertFalse((self.run_dir / "result.json").exists())
+
+    def test_a_partial_cli_stream_cannot_supply_a_worker_result(self):
+        self.serve(WORKER, {"type": "item.started", "item": {"id": "item_2", "type": "reasoning", "text": "Partial"}})
+        _, error, _ = self.execute(self.sessions(), ar.AGENTS[0], "worker")
+        self.assertIn("completion", error)
+        self.assertFalse((self.run_dir / "result.json").exists())
+
+    def test_completion_cannot_be_used_if_it_precedes_the_thread(self):
+        self.serve_events([{"type": "turn.completed", "usage": USAGE}, {"type": "thread.started", "thread_id": THREAD},
+                           {"type": "turn.started"}, {"type": "item.completed", "item": {
+                               "id": "item_1", "type": "agent_message", "text": json.dumps(WORKER)}}])
+        _, error, _ = self.execute(self.sessions(), ar.AGENTS[0], "worker")
+        self.assertIn("completion", error)
+        self.assertFalse((self.run_dir / "result.json").exists())
+
+    def test_provider_failure_does_not_persist_the_error_body(self):
+        self.serve(WORKER, {"type": "turn.failed", "error": {"message": "Service unavailable: planted-private-data"}},
+                   exit_code=1)
+        _, error, _ = self.execute(self.sessions(), ar.AGENTS[0], "worker")
+        self.assertNotIn("planted-private-data", error)
+        self.assertNotIn("planted-private-data", (self.run_dir / "sessions-raw.jsonl").read_text(encoding="utf-8"))
+
+    def test_wrong_criterion_type_cannot_be_interpreted_as_a_pass(self):
+        self.serve(dict(ACCEPTANCE_WIRE, criteria=[dict(ACCEPTANCE["criteria"][0], passed="false")]))
+        proc, error, _ = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
+        self.assertIn("acceptance", error)
+        self.assertIsNone(getattr(proc, "tr_verdict", None))
+
+    def test_native_installation_refuses_legacy_model_instead_of_launching_claude(self):
+        self.config["models"]["sonnet"] = {"provider": "claude"}
+        self.config["providers"]["claude"] = {"cli": str(self.cli)}
+        with mock.patch.object(ar, "CODEX_INSTALL", True, create=True):
+            _, stderr, code = run(ar.refuse_unlisted, self.config, ("sonnet",))
+        self.assertEqual(code, 4)
+        self.assertIn("Codex", stderr)
+        self.assertFalse(self.invocation.exists())
+
+    def test_native_installation_requires_the_codex_cli_name_even_for_codex_models(self):
+        self.config["providers"]["codex"]["cli"] = str(self.root / "legacy-cli")
+        self.cli.rename(self.root / "legacy-cli")
+        with mock.patch.object(ar, "CODEX_INSTALL", True):
+            _, stderr, code = run(ar.refuse_unlisted, self.config, (MODELS[0],))
+        self.assertEqual(code, 4)
+        self.assertIn("codex", stderr)
+
+    def test_native_command_policy_cannot_be_replaced_by_the_project(self):
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude" / "agentic-run.json").write_text(json.dumps({
+            "tickets": "tickets", "decisions": "inbox.md", "repos": {}, "forbidden": ["production"]}), encoding="utf-8")
+        defaults = self.role_dir.parent / "agentic-run.defaults.json"
+        defaults.write_text(json.dumps(self.config), encoding="utf-8")
+        with mock.patch.object(ar, "CODEX_INSTALL", True), mock.patch.object(ar, "DEFAULTS", str(defaults)):
+            config = ar.load_contract(str(self.project))
+            self.assertEqual(config["forbidden"], [r"\bgit\s+push\b", "production"])
+            defaults.write_text(json.dumps(dict(self.config, forbidden=[])), encoding="utf-8")
+            _, stderr, code = run(ar.load_contract, str(self.project))
+        self.assertEqual(code, 4)
+        self.assertIn("forbidden", stderr)
+
+    def test_native_judges_read_codex_rules_without_rewriting_project_paths(self):
+        self.serve(ACCEPTANCE_WIRE)
+        (self.role_dir / f"{ar.AGENTS[1]}.md").write_text(
+            "Read ~/.claude/PRINCIPLES.md and ~/.claude/skills/agentic-run/checklists/core.md. "
+            "Use the project .claude/agentic-run.json.", encoding="utf-8")
+        _, _, invocation = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
+        prompt = invocation["args"][-1]
+        self.assertIn("~/.codex/AGENTS.md", prompt)
+        self.assertIn("~/.codex/skills/agentic-run/checklists/core.md", prompt)
+        self.assertIn(".claude/agentic-run.json", prompt)
+
+    def test_role_defaults_supply_native_models_and_efforts(self):
+        self.assertTrue(hasattr(ar, "session_choices"), "The runner has no native role model defaults")
+        (self.run_dir / "brief.md").write_text("Review: gpt-6.2-sol high\n", encoding="utf-8")
+        selected = ar.session_choices({"id": "A-1", "effort": "S"}, self.config, MODELS[2], str(self.project))
+        self.assertEqual(selected, ((MODELS[2], "medium"), (MODELS[1], "low"), (MODELS[0], "high")))
+
+    def test_native_report_marks_unreported_cost(self):
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude" / "agentic-run.json").write_text(json.dumps({
+            "tickets": "tickets", "decisions": "inbox.md", "repos": {}}), encoding="utf-8")
+        (self.project / "tickets").mkdir()
+        (self.project / "tickets" / "A-1.md").write_text("---\nid: A-1\ntitle: Sample\neffort: S\n---\n# Sample\n",
+                                                          encoding="utf-8")
+        (self.run_dir / "sessions.jsonl").write_text(json.dumps({"role": "worker", "model": MODELS[0], "provider": "codex",
+                                                                 "usd": None}) + "\n", encoding="utf-8")
+        with mock.patch.object(ar, "DEFAULTS", str(self.root / "missing.json")):
+            stdout, stderr, code = run(ar.cmd_report, argparse.Namespace(project=str(self.project), milestone=None))
+        self.assertIsNone(code, stderr)
+        self.assertIn("Cost: not reported", stdout)
+
+    def test_completed_ticket_preserves_missing_cost_without_machine_local_records(self):
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude" / "agentic-run.json").write_text(json.dumps({
+            "tickets": "tickets", "decisions": "inbox.md", "repos": {}}), encoding="utf-8")
+        (self.project / "tickets").mkdir()
+        ticket = self.project / "tickets" / "A-1.md"
+        ticket.write_text("---\nid: A-1\ntitle: Sample\neffort: S\n---\n# Sample\n\n## Result\n\n"
+                          "- 2026-12-13 · done · gpt-6.2-sol · 1 round(s) · commits `abc1234` · 4 min · not reported\n",
+                          encoding="utf-8")
+        with mock.patch.object(ar, "DEFAULTS", str(self.root / "missing.json")):
+            stdout, stderr, code = run(ar.cmd_report, argparse.Namespace(project=str(self.project), milestone=None))
+        self.assertIsNone(code, stderr)
+        self.assertIn("Cost: not reported", stdout)
+        self.assertIn("Minutes: 4 in runs", stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
