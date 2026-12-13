@@ -30,7 +30,10 @@ class Profile(unittest.TestCase):
             for role in runner.AGENTS:
                 self.assertTrue((target / f'agents/{role}.md').is_file())
             for path in target.glob('skills/*/SKILL.md'):
-                self.assertNotIn('~/.claude/skills/agentic-run/scripts/agentic-run.py', path.read_text())
+                self.assertFalse('~/.claude' in path.read_text(), path.parent.name)
+            self.assertNotIn('re-arm', (target / 'skills/agentic-watchdog/SKILL.md').read_text())
+            self.assertIn('~/.codex/agents/', (target / 'skills/agentic-spec-master/SKILL.md').read_text())
+            self.assertNotIn('## Claude Code sessions', (target / 'skills/agentic-run/agentic-ticket-format.md').read_text())
             self.assertIn('~/.codex/skills/agentic-run/scripts/agentic-run.py',
                           (target / 'skills/agentic-master/SKILL.md').read_text())
             (target / 'agentic-run.defaults.json').write_text('custom')
