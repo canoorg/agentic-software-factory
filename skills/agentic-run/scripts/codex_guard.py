@@ -23,7 +23,22 @@ def policy(env):
     return patterns + DENIED
 
 
-def configure(env, cwd, cli):
+def compact_limit(cli, model, cwd, env):
+    catalog = subprocess.run([cli, 'debug', 'models', '--bundled'], env=env, cwd=cwd,
+                             capture_output=True, text=True, timeout=10, check=True)
+    try:
+        entry, = (m for m in json.loads(catalog.stdout)['models'] if m['slug'] == model)
+        window = entry['context_window']
+        percent = entry['effective_context_window_percent']
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f'No unique bundled context size for {model}') from error
+    if type(window) is not int or type(percent) is not int or window < 1 or not 1 <= percent <= 100:
+        raise ValueError(f'Invalid context size for {model}')
+    usable = window * percent // 100
+    return usable * 60 // 100
+
+
+def configure(env, cwd, cli, model):
     policy(env)
     env.pop('CLAUDE_CONFIG_DIR', None)
     env.pop('ENABLE_CLAUDEAI_MCP_SERVERS', None)
@@ -31,7 +46,9 @@ def configure(env, cwd, cli):
     version = subprocess.run([cli, '--version'], env=env, cwd=cwd, capture_output=True, text=True, timeout=10)
     if version.returncode or version.stdout.strip() != CLI_VERSION:
         raise ValueError('The command guard requires ' + CLI_VERSION)
-    return ['--ignore-user-config', '--enable', 'hooks', '-c', 'approval_policy="never"', '-c', HOOK, '-c', TRUST,
+    limit = compact_limit(cli, model, cwd, env)
+    return ['--ignore-user-config', '-c', f'model_auto_compact_token_limit={limit}',
+            '--enable', 'hooks', '-c', 'approval_policy="never"', '-c', HOOK, '-c', TRUST,
             '-c', 'sandbox_workspace_write.network_access=false', '-c', 'web_search="disabled"',
             '-c', 'allow_login_shell=false', '-c', 'shell_environment_policy.inherit="core"']
 

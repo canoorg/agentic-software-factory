@@ -115,6 +115,8 @@ Review: gpt-6.2-astra high
 
 The Codex installation refuses other providers and `resume: true`. Each role runs in a fresh `codex exec --json --ephemeral` session. The runner validates structured responses before writing run files. It records token counts and identifies unavailable dollar totals as unreported. The USD warning cannot measure unreported usage.
 
+The isolated CLI ignores user configuration. For every role the runner reads the selected model's bundled context size and effective percentage from the pinned CLI. It passes 60% of the usable window as `model_auto_compact_token_limit`. A missing or invalid size stops the launch. The session ends after its answer, so it needs no additional end-of-turn compaction.
+
 The worker can edit ticket worktrees. It returns an explicit list of changed files per repository in `result.files`. The runner checks the named worktrees, repository identities, branches and exact paths before committing. For repositories with `merge: request`, the runner uses the existing ticket push wrapper. Starting such a ticket can trigger a real pipeline. Obtain any required approval before starting.
 
 Preflight, acceptance and review run read-only. Report checks blocked by the sandbox as unproven. Shell network access is disabled. The pinned CLI loads a session-specific PreToolUse hook for Bash with a trusted definition hash. The hook checks command text and does not provide complete isolation from scripts or file reads. Keep sensitive data outside the session's reach. The Claude desktop watchdog, Claude plugins and session resume are unavailable here.

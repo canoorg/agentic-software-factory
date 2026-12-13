@@ -34,6 +34,8 @@ The staging command reads tracked files from the checkout. Compare the staged `A
 
 Run `python3 ~/.codex/skills/agentic-run/scripts/agentic-run.py lint <project>` to check the project. Its existing `.claude/agentic-run.json` remains the project contract. The runner selects Codex by its installed path. Running the source checkout directly uses the original installation. Never point a Codex job at that copy.
 
+For interactive Codex chats, `model_post_turn_compact_threshold_percent = 60` in the global configuration checks the usable context at the end of a response. For compaction during a turn, set `model_auto_compact_token_limit` to 60% of the default model's usable window. Recalculate this absolute value after changing the default model or context size. The isolated Factory calculates its own limit for each role from `codex debug models --bundled`.
+
 The [native session contract](skills/agentic-run/agentic-ticket-format.md#codex-sessions) covers models, roles, permissions and usage. The proof runs the real CLI against a local fixture with a disposable HOME and Git repository. It checks all four roles, a blocked shell command, a permitted write, read-only checks and a local squash merge. It does not test a live model, hosted Git or billing. Recheck the [hook](https://developers.openai.com/codex/hooks/) and the proof before updating the CLI pin.
 
 ## Install for Claude Code

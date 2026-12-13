@@ -1399,7 +1399,7 @@ class Sessions:
         try:
             if effort not in MODEL_EFFORTS:
                 raise ValueError("Codex requires an explicit reasoning effort for every role")
-            flags = configure(env, self.cwd, cli)
+            flags = configure(env, self.cwd, cli, model)
             role_file = os.path.join(HOME, ".codex", "agents", agent + ".md")
             task = codex_session.prompt(prompt, role, role_file)
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="agentic-codex-", delete=False) as schema:

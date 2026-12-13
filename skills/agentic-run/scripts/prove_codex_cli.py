@@ -94,7 +94,7 @@ import os
 import sys
 cli = {cli!r}
 args = sys.argv[1:]
-if args != ['--version']:
+if 'exec' in args:
     role = os.environ['AGENTIC_RUN_SESSION']
     url = 'http://127.0.0.1:{port}/' + role + '/v1'
     flags = ['-c', 'model_provider="fixture"', '-c', 'model_providers.fixture={{name="fixture",base_url="' + url + '",wire_api="responses",request_max_retries=0,stream_max_retries=0}}']

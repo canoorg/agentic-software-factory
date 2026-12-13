@@ -50,6 +50,12 @@ import sys
 if sys.argv[1:] == ['--version']:
     print('codex-cli 0.177.4')
     sys.exit(0)
+if sys.argv[1:] == ['debug', 'models', '--bundled']:
+    print(json.dumps({'models': [
+        {'slug': name, 'context_window': size, 'effective_context_window_percent': 95}
+        for name, size in [('gpt-6.2-sol', 500000), ('gpt-6.2-astra', 272000), ('gpt-6-luna', 272000), ('broken', -1)]
+    ]}))
+    sys.exit(0)
 Path(os.environ['LC_FACTORY_INVOCATION']).write_text(json.dumps({
     'args': sys.argv[1:], 'cwd': os.getcwd(), 'role': os.environ['AGENTIC_RUN_SESSION'],
     'credentials': [k for k in ('OPENAI_API_KEY', 'SSH_AUTH_SOCK', 'KUBECONFIG', 'CLAUDE_CONFIG_DIR') if k in os.environ],
@@ -96,6 +102,32 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         error = sessions.finish(proc, role, 1)
         invocation = json.loads(self.invocation.read_text(encoding="utf-8"))
         return proc, error, invocation
+
+    def test_isolated_roles_compact_at_sixty_percent_of_the_selected_usable_context(self):
+        self.serve(WORKER)
+        for role, agent, model, limit in (("worker", 0, MODELS[0], 285000), ("acceptance", 1, MODELS[1], 155040),
+                                          ("review", 2, MODELS[2], 155040), ("preflight", 1, MODELS[0], 285000)):
+            with self.subTest(role=role):
+                sessions = self.sessions()
+                proc = sessions.start("Task", ar.AGENTS[agent], model, effort="high", session_role=role)
+                sessions.wait([proc])
+                self.addCleanup(Path(proc.tr_schema).unlink, missing_ok=True)
+                args = json.loads(self.invocation.read_text())["args"]
+                self.assertIn("--ignore-user-config", args)
+                self.assertFalse(any(arg.startswith("model_post_turn_compact_threshold_percent=") for arg in args))
+                self.assertEqual([arg for arg in args if arg.startswith("model_auto_compact_token_limit=")],
+                                 [f"model_auto_compact_token_limit={limit}"])
+
+    def test_missing_or_invalid_context_size_stops_before_a_model_call(self):
+        self.serve(WORKER)
+        for model in ("unknown", "broken"):
+            with self.subTest(model=model):
+                self.config["models"][model] = {"provider": "codex"}
+                sessions = self.sessions()
+                proc = sessions.start("Task", ar.AGENTS[0], model, effort="high")
+                self.addCleanup(sessions.finish, proc, "worker", 1)
+                self.assertIn("context", getattr(proc, "tr_launch_error", ""))
+                self.assertFalse(self.invocation.exists())
 
     def test_worker_session_launches_codex_with_scoped_writes_and_returns_a_result(self):
         self.serve(WORKER)
