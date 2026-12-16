@@ -6671,7 +6671,7 @@ def completed(tid, days_ago, minutes, cost, effort):
 
 class Forecast(Case):
     """The block Forecast of `ar report`: after five distinct completed tickets, daily after that, with the reference of the
-    contract counted once and no price for Codex tokens."""
+    contract counted once and no price for the tokens of a provider that reports no cost."""
 
     REFERENCE = {"usd": 776.28, "source": "M6 ticket status report, includes Claude model usage"}
 
@@ -6706,9 +6706,8 @@ class Forecast(Case):
             " medians: S 44 min $2.00 (3 tickets), M 130 min $6.50 (3 tickets, 1 without a reported cost)",
             " remaining: 3 tickets (S 1, M 1, L 1): 174 min, $8.50 at the medians of their effort, about 4 days at the pace; "
             "no completed sample: L 1",
-            " Codex: tokens only, no price is derived from them",
             " reference: USD 776.28, M6 ticket status report, includes Claude model usage; counted once, added to no total, "
-            "never a price of Codex"])
+            "never a price of a provider that reports no cost"])
         before = self.block()
         sessions = os.path.join(self.p, ".agentic-run", "F-5", "sessions.jsonl")
         write(sessions, read(sessions) * 3)

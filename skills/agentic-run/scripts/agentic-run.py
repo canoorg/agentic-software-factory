@@ -5102,8 +5102,8 @@ FORECAST_AFTER = 5
 def forecast(c, scope, state, figures):
     """The block Forecast, triggered by the fifth distinct completed ticket of the scope and due once a day after it: the
     pace, the medians of minutes and cost per effort of the completed tickets, what the remaining tickets take at them, and
-    the reference of the contract (`forecast_reference`), printed once and added to no total. Codex reports tokens and no
-    price, so no cost is derived for its sessions. A ticket counts once however often its records repeat, on the day of its
+    the reference of the contract (`forecast_reference`), printed once and added to no total. No cost is derived from the
+    tokens of a provider that reports no cost. A ticket counts once however often its records repeat, on the day of its
     Result or today, whichever is earlier; one without recorded minutes or a reported cost is left out of that median and
     named."""
     today = datetime.date.today()
@@ -5141,9 +5141,8 @@ def forecast(c, scope, state, figures):
                 sum(medians[e][1] or 0 for e in left if e in medians), math.ceil(len(left) / pace),
                 ("; no completed sample: " + counted(unsampled, EFFORTS) if unsampled else "")
                 + ("; no reported cost: " + counted(unpriced, EFFORTS) if unpriced else "")),
-            " Codex: tokens only, no price is derived from them",
-            " reference: " + ("USD %.2f, %s; counted once, added to no total, never a price of Codex" % (ref["usd"], ref["source"])
-                              if ref else "not declared (no forecast_reference in the contract)")]
+            " reference: " + ("USD %.2f, %s; counted once, added to no total, never a price of a provider that reports no "
+                              "cost" % (ref["usd"], ref["source"]) if ref else "not declared (no forecast_reference in the contract)")]
 
 
 SAMPLES = 3
