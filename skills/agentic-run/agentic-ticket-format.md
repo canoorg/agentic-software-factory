@@ -114,7 +114,7 @@ Worker: gpt-6.2-sol medium. Acceptance: gpt-6-luna medium. Review: opus high.
 
 The optional key `model_defaults` of the global defaults gives three model and effort pairs per ticket size, in worker, acceptance, review order, for an installation that wants other defaults than the built-in ones. Preflight uses the acceptance choice. A run that contains a Codex model refuses `resume: true` and an empty `forbidden` list. Each role runs in a fresh `codex exec --json --ephemeral` session. The runner validates structured responses before writing run files. It records token counts and identifies unavailable dollar totals as unreported. The USD warning cannot measure unreported usage.
 
-The isolated CLI ignores user configuration. For every role the runner reads the selected model's bundled context size and effective percentage from the pinned CLI. It passes 60% of the usable window as `model_auto_compact_token_limit`. A missing or invalid size stops the launch. The session ends after its answer, so it needs no additional end-of-turn compaction.
+The isolated CLI ignores user configuration. For every role the runner reads the selected model's bundled context size, effective percentage and reasoning levels from the pinned CLI (`codex debug models --bundled`), once before any session of the run and again at each launch. It passes 60% of the usable window as `model_auto_compact_token_limit`. A model the catalog does not list once, an invalid size, or an effort level the catalog does not list for the model (`gpt-6-luna` takes no `ultra` on 0.177.4) refuses the start with exit 4 before any session, and stops a launch the same way. The session ends after its answer, so it needs no additional end-of-turn compaction.
 
 The worker can edit ticket worktrees. It returns an explicit list of changed files per repository in `result.files`. The runner checks the named worktrees, repository identities, branches and exact paths before committing. For repositories with `merge: request`, the runner uses the existing ticket push wrapper. Starting such a ticket can trigger a real pipeline. Obtain any required approval before starting.
 
@@ -124,7 +124,7 @@ What a Codex role cannot do follows from that. It installs no dependency and rea
 
 ## Claude Code sessions
 
-The model catalog and the providers are in `~/.claude/agentic-run.defaults.json`. A brief can name the worker, acceptance and review models and efforts. An unlisted model, missing CLI or unsupported provider stops the launch.
+The model catalog and the providers are in `~/.claude/agentic-run.defaults.json`. A brief can name the worker, acceptance and review models and efforts. An unlisted model, missing CLI or unsupported provider refuses the start with exit 4 before any session, and so does an effort level Claude Code does not take: it takes `low`, `medium`, `high`, `xhigh` and `max` (`claude --help` of 2.1.325), so `minimal` and `ultra` are for Codex only.
 
 Models by effort, for every role the brief does not name:
 

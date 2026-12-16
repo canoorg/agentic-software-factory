@@ -23,22 +23,27 @@ def policy(env):
     return patterns + DENIED
 
 
-def compact_limit(cli, model, cwd, env):
+def compact_limit(cli, model, effort, cwd, env):
+    """The token count at which the session compacts, from the catalog the CLI bundles; ValueError when that catalog does not
+    list the model once with a valid size, or not with the reasoning effort."""
     catalog = subprocess.run([cli, 'debug', 'models', '--bundled'], env=env, cwd=cwd,
                              capture_output=True, text=True, timeout=10, check=True)
     try:
         entry, = (m for m in json.loads(catalog.stdout)['models'] if m['slug'] == model)
         window = entry['context_window']
         percent = entry['effective_context_window_percent']
+        levels = [level['effort'] for level in entry['supported_reasoning_levels']]
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f'No unique bundled context size for {model}') from error
+    if effort not in levels:
+        raise ValueError(f"{model} takes no reasoning effort '{effort}' by the model catalog of the Codex CLI")
     if type(window) is not int or type(percent) is not int or window < 1 or not 1 <= percent <= 100:
         raise ValueError(f'Invalid context size for {model}')
     usable = window * percent // 100
     return usable * 60 // 100
 
 
-def configure(env, cwd, cli, model):
+def configure(env, cwd, cli, model, effort):
     policy(env)
     env.pop('CLAUDE_CONFIG_DIR', None)
     env.pop('ENABLE_CLAUDEAI_MCP_SERVERS', None)
@@ -46,7 +51,7 @@ def configure(env, cwd, cli, model):
     version = subprocess.run([cli, '--version'], env=env, cwd=cwd, capture_output=True, text=True, timeout=10)
     if version.returncode or version.stdout.strip() != CLI_VERSION:
         raise ValueError('The command guard requires ' + CLI_VERSION)
-    limit = compact_limit(cli, model, cwd, env)
+    limit = compact_limit(cli, model, effort, cwd, env)
     return ['--ignore-user-config', '-c', f'model_auto_compact_token_limit={limit}',
             '--enable', 'hooks', '--disable', 'plugins', '--disable', 'apps', '-c', 'approval_policy="never"', '-c', HOOK, '-c', TRUST,
             '-c', 'web_search="disabled"',

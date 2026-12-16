@@ -30,7 +30,8 @@ if args == ["--version"]:
     print("codex-cli 0.177.4")
     sys.exit(0)
 if args == ["debug", "models", "--bundled"]:
-    print(json.dumps({"models": [{"slug": slug, "context_window": 200000, "effective_context_window_percent": 95}
+    print(json.dumps({"models": [{"slug": slug, "context_window": 200000, "effective_context_window_percent": 95,
+                                  "supported_reasoning_levels": [{"effort": level} for level in ("low", "medium", "high")]}
                                  for slug in ("gpt-worker", "gpt-checker")]}))
     sys.exit(0)
 task, role = args[-1], os.environ["AGENTIC_RUN_SESSION"]
@@ -206,6 +207,23 @@ class MixedProviders(CodexOnPath, test_agentic_run.Start):
         self.assertFalse(os.path.exists(first["cwd"]))
         self.assertNotIn("work-", git(self.p, "worktree", "list"))
         self.assertEqual([name for name in os.listdir(self.run_dir) if name.startswith("work-")], [])
+
+    def test_an_effort_level_the_cli_does_not_take_for_the_model_stops_the_start_before_any_session(self):
+        defaults = json.loads(read(self.defaults))
+        defaults["models"]["gpt-missing"] = {"provider": "codex"}
+        write(self.defaults, json.dumps(defaults))
+        for brief, said in (("Worker: sonnet ultra. Acceptance: haiku. Review: sonnet.",
+                             "Brief of A-1: Claude Code takes no effort level 'ultra' (sonnet); it takes low, medium, high, xhigh, max"),
+                            ("Worker: sonnet. Acceptance: gpt-checker xhigh. Review: sonnet.",
+                             "Brief of A-1: gpt-checker takes no reasoning effort 'xhigh' by the model catalog of the Codex CLI"),
+                            ("Worker: sonnet. Acceptance: haiku. Review: gpt-missing low.",
+                             "Brief of A-1: No unique bundled context size for gpt-missing")):
+            with self.subTest(brief=brief):
+                self.brief(brief)
+                out, err, code = self.start("codex")
+                self.assertEqual(code, 4, out + err)
+                self.assertIn(said, err)
+                self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
 
     def test_codex_without_a_command_policy_does_not_start(self):
         defaults = json.loads(read(self.defaults))

@@ -53,8 +53,10 @@ if sys.argv[1:] == ['--version']:
     sys.exit(0)
 if sys.argv[1:] == ['debug', 'models', '--bundled']:
     print(json.dumps({'models': [
-        {'slug': name, 'context_window': size, 'effective_context_window_percent': 95}
-        for name, size in [('gpt-6.2-sol', 500000), ('gpt-6.2-astra', 272000), ('gpt-6-luna', 272000), ('broken', -1)]
+        {'slug': name, 'context_window': size, 'effective_context_window_percent': 95,
+         'supported_reasoning_levels': [{'effort': level} for level in ['low', 'medium', 'high', 'xhigh', 'max'] + extra]}
+        for name, size, extra in [('gpt-6.2-sol', 500000, ['ultra']), ('gpt-6.2-astra', 272000, ['ultra']),
+                                  ('gpt-6-luna', 272000, []), ('broken', -1, [])]
     ]}))
     sys.exit(0)
 Path(os.environ['LC_FACTORY_INVOCATION']).write_text(json.dumps({
@@ -132,6 +134,15 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
                 self.addCleanup(sessions.finish, proc, "worker", 1)
                 self.assertIn("context", getattr(proc, "tr_launch_error", ""))
                 self.assertFalse(self.invocation.exists())
+
+    def test_an_effort_the_catalog_does_not_list_for_the_model_stops_before_a_model_call(self):
+        self.serve(WORKER)
+        sessions = self.sessions()
+        proc = sessions.start("Task", ar.AGENTS[0], MODELS[1], effort="ultra")
+        self.addCleanup(sessions.finish, proc, "worker", 1)
+        self.assertEqual(getattr(proc, "tr_launch_error", ""),
+                         "gpt-6-luna takes no reasoning effort 'ultra' by the model catalog of the Codex CLI")
+        self.assertFalse(self.invocation.exists())
 
     def test_worker_session_launches_codex_with_scoped_writes_and_returns_a_result(self):
         self.serve(WORKER)

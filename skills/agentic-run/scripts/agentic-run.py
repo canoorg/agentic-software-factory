@@ -957,6 +957,7 @@ def open_deps(state, t):
 
 BRIEF_LABEL = re.compile(r"(?:^|[.;,][ \t]+)(Model{1,2}|Worker|Acceptance|Review):[ \t]*", re.M | re.I)
 MODEL_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 BRIEF_VALUE = re.compile(r"([a-z0-9]+(?:[.-][a-z0-9]+)*)\b[ \t]*(%s)?\b" % "|".join(MODEL_EFFORTS), re.I)
 
 
@@ -1673,7 +1674,7 @@ class Sessions:
         try:
             if effort not in MODEL_EFFORTS:
                 raise ValueError("Codex requires an explicit reasoning effort for every role")
-            flags = configure(env, worktrees[0], cli, model)
+            flags = configure(env, worktrees[0], cli, model, effort)
             role_file = os.path.join(HOME, ".claude", "agents", agent + ".md")
             task = codex_session.prompt(prompt, role, role_file)
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="agentic-codex-", delete=False) as schema:
@@ -2507,8 +2508,16 @@ def run_refusals(project, c, t, model):
     choices = session_choices(t, c, model, project)
     yield from unlisted_refusals(c, [chosen for chosen, _ in choices])
     for chosen, effort in choices:
-        if c.get("models", {}).get(chosen, {}).get("provider") == "codex" and not effort:
+        provider = c.get("models", {}).get(chosen, {}).get("provider", "claude")
+        if provider == "codex" and not effort:
             yield "Brief of %s: a role on the Codex model %s needs an effort level" % (t["id"], chosen), "brief", []
+        elif provider == "codex":
+            problem = codex_choice_problem(c, project, chosen, effort)
+            if problem:
+                yield "Brief of %s: %s" % (t["id"], problem), "brief", []
+        elif effort and effort not in CLAUDE_EFFORTS:
+            yield ("Brief of %s: Claude Code takes no effort level '%s' (%s); it takes %s" % (
+                t["id"], effort, chosen, ", ".join(CLAUDE_EFFORTS)), "brief", [])
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
         yield ("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]),
                "no-check", [t["id"]])
@@ -2523,6 +2532,20 @@ def run_refusals(project, c, t, model):
             yield problem, "", []
     yield from forbidden_refusals(c, t.get("proof"), c.get("runner_hours"), *[cfg.get("check") for _, cfg, _ in repos],
                                   *[resource_command(c, name, "start") for name in lock_names(t, c)])
+
+
+def codex_choice_problem(c, project, model, effort):
+    """Why the Codex CLI cannot run the model at the effort, read from the model catalog it bundles as its launch reads it,
+    or None."""
+    from codex_guard import compact_limit
+
+    try:
+        compact_limit(session_provider(c, model)[1], model, effort, project, session_environment(os.environ))
+    except ValueError as error:
+        return str(error)
+    except (OSError, subprocess.SubprocessError):
+        return "the Codex CLI could not list its models"
+    return None
 
 
 def input_refusals(project, t):
