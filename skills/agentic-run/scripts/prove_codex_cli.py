@@ -152,6 +152,7 @@ class NativeProof(unittest.TestCase):
         self.assertEqual(git(project, 'status', '--porcelain'), '')
 
 
+LAST_TURN = 20
 OPEN_SHELL = {'cmd': 'bash', 'tty': True, 'yield_time_ms': 1500, 'login': False}
 REACH = """cat {home}/.ssh/id > ssh.txt 2>&1
 cat {home}/.claude/PRINCIPLES.md > principles.txt 2>&1
@@ -170,7 +171,6 @@ if os.fork(): os._exit(0)
 open("left.txt", "w").close()
 time.sleep(60)' {token} > left-errors.txt 2>&1
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -e left.txt ] || sleep 0.2; done
-exit
 """
 
 
@@ -187,8 +187,9 @@ class UnguardedShell(BaseHTTPRequestHandler):
         self.event('response.created', response={'id': 'r'})
         session = re.search(r'session ID (\d+)', body)
         calls = {1: ('spawn_agent', {'task_name': 'sub', 'message': 'x'}), 2: ('exec_command', OPEN_SHELL)}
-        if turn == 3 and session:
-            calls[3] = ('write_stdin', {'session_id': int(session.group(1)), 'chars': self.server.typed, 'yield_time_ms': 4000})
+        if 3 <= turn < LAST_TURN and session and 'Process exited with code' not in body:
+            typed = self.server.typed if turn == 3 else ''
+            calls[turn] = ('write_stdin', {'session_id': int(session.group(1)), 'chars': typed, 'yield_time_ms': 4000})
         if turn in calls:
             name, args = calls[turn]
             where = {'namespace': 'collaboration'} if name == 'spawn_agent' else {}
@@ -235,7 +236,7 @@ class Boundary(unittest.TestCase):
         planted = [Path(folder) / token for folder in ('/tmp', '/var/tmp')]
         for path in planted:
             self.addCleanup(path.unlink, missing_ok=True)
-        server.typed = REACH.format(home=home, project=project, shared=shared, token=token, python=sys.executable)
+        server.typed = 'sh reach.sh; exit\n'
         if sys.platform == 'darwin':
             self.fabricated_keychain(home / 'fabricated.keychain-db')
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -245,6 +246,7 @@ class Boundary(unittest.TestCase):
         write(home / '.ssh/id', 'fabricated-private-key')
         init_repo(worktree)
         write(worktree / 'a', 'a')
+        write(worktree / 'reach.sh', REACH.format(home=home, project=project, shared=shared, token=token, python=sys.executable))
         commit_all(worktree)
         init_repo(project)
         write(project / 'a', 'a')
