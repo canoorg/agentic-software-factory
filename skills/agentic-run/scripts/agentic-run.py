@@ -79,6 +79,8 @@ STATUSES = ("open", "in-progress", "checked", WAITING_MERGE, WAITING, DONE, "blo
 HOLDS_REPOS = {WAITING_MERGE: "waits for its merge request", WAITING: "waits at the pipeline gate"}
 SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance", "agentic-reviewer": "review"}
 POLL_SECONDS = 15
+DIED_LINES = 40
+WORK = "work-"
 GATE_MINUTES = 180
 MERGE_MINUTES = 60
 LIMIT_STEP_SECONDS = POLL_SECONDS
@@ -786,7 +788,8 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
 def commit_files(path, main, files, message):
     """Commits `files` of the checkout `path`, which stands on `main`, and stages them, as `git commit -- <files>` does:
     the commit made in a borrowed repo, the branch and the index entries moved through its view, so no hook, filter or
-    signing program a setting of the repo names runs. Nothing when the files hold what HEAD holds."""
+    signing program a setting of the repo names runs. Nothing when the files hold what HEAD holds, and nothing but an exit
+    when a name stands for another path, as a file that became a folder does."""
     def step(repo, *args, env=None):
         failed, out = clean_git(repo, *args, env=env)
         if failed:
@@ -801,6 +804,10 @@ def commit_files(path, main, files, message):
         tree = step(clean, "write-tree", env=staged)
         if tree == git(clean, "rev-parse", head + "^{tree}"):
             return
+        changed = step(clean, "diff-tree", "-r", "--no-renames", "--name-only", "-z", head, tree).split("\0")
+        others = set(filter(None, changed)) - {os.path.normpath(file.removeprefix(":(literal)")) for file in files}
+        if others:
+            die("Bookkeeping of %s not committed: %s was not named" % (path, ", ".join(sorted(others))))
         sha = step(clean, "commit-tree", tree, "-p", head, "-m", message, env=identity(path))
         unadopted = adopt(clean, path, sha)
         if unadopted:
@@ -1486,13 +1493,13 @@ class Sessions:
             cmd += ["--effort", effort]
         return cmd
 
-    def start(self, prompt, agent, model, extra=(), effort="", session_role=None):
+    def start(self, prompt, agent, model, extra=(), effort="", session_role=None, worktrees=None):
         """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one."""
         provider, cli = session_provider(self.c, model)
         role = session_role or SESSION_ROLES[agent]
         if provider == "codex":
             env = dict(self.env, AGENTIC_RUN_ROLE="worker" if role == "worker" else "checker", AGENTIC_RUN_SESSION=role)
-            proc = self.start_codex(cli, prompt, agent, model, effort, role, env)
+            proc = self.start_codex(cli, prompt, agent, model, effort, role, env, worktrees or self.worktrees)
         else:
             proc = self.start_claude(cli, prompt, agent, model, extra, effort)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
@@ -1511,32 +1518,33 @@ class Sessions:
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def codex_reads(self):
-        """What of the home a Codex session may read: the project, the rules of the installation, and the toolchains the
-        global defaults name for the provider."""
+    def codex_reads(self, worktrees):
+        """What of the home a Codex session may read: the project, the rules of the installation, the git directories of its
+        worktrees, and the toolchains the global defaults name for the provider."""
         installation = os.path.join(HOME, ".claude")
         named = self.c.get("providers", {}).get("codex", {}).get("reads", [])
         return [os.path.realpath(os.path.expanduser(path)) for path in [
-            self.project, os.path.join(installation, "PRINCIPLES.md"), os.path.join(installation, "skills"), *named]]
+            self.project, os.path.join(installation, "PRINCIPLES.md"), os.path.join(installation, "skills"),
+            *map(common_dir, worktrees), *named]]
 
-    def start_codex(self, cli, prompt, agent, model, effort, role, env):
+    def start_codex(self, cli, prompt, agent, model, effort, role, env, worktrees):
         from codex_guard import configure
 
         schema_path = own_tmp = None
         try:
             if effort not in MODEL_EFFORTS:
                 raise ValueError("Codex requires an explicit reasoning effort for every role")
-            flags = configure(env, self.cwd, cli, model)
+            flags = configure(env, worktrees[0], cli, model)
             role_file = os.path.join(HOME, ".claude", "agents", agent + ".md")
             task = codex_session.prompt(prompt, role, role_file)
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="agentic-codex-", delete=False) as schema:
                 schema_path = schema.name
                 json.dump(codex_session.SCHEMAS[role], schema)
-            cmd = codex_session.command(cli, model, effort, role, self.worktrees, schema_path)
+            cmd = codex_session.command(cli, model, effort, role, worktrees, schema_path)
             own_tmp = os.path.realpath(tempfile.mkdtemp(prefix="tmp-%s-" % role, dir=self.run))
             env["TMPDIR"] = own_tmp
-            cmd += codex_session.permissions(role, self.codex_reads(), own_tmp)
-            proc = subprocess.Popen(cmd + flags + ["--", task], cwd=self.cwd, env=env, text=True,
+            cmd += codex_session.permissions(role, self.codex_reads(worktrees), own_tmp)
+            proc = subprocess.Popen(cmd + flags + ["--", task], cwd=worktrees[0], env=env, text=True,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             proc.tr_schema, proc.tr_tmp = schema_path, own_tmp
             return proc
@@ -1580,7 +1588,8 @@ class Sessions:
             try:
                 sess = json.loads(out)
             except ValueError:
-                sess = {"is_error": True, "result": (err or out).strip()[-300:]}
+                sess = {"is_error": True, "result": self.died(proc, role, round_no, out, err)}
+                self.total["unreported_cost"] = True
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
             sess = {"is_error": True, "result": str(sess)[-300:]}
@@ -1612,6 +1621,17 @@ class Sessions:
             self.total["unreported_cost"] = True
         self.total["turns"] = self.total.get("turns", 0) + (entry["turns"] or 0)
         return entry["message"] or ("no message" if entry["error"] else "")
+
+    def died(self, proc, role, round_no, out, err):
+        """Keeps how a session ended that returned no result, with the end of its output, and says it in one line after
+        what it wrote last."""
+        how = "killed by signal %d" % -proc.returncode if proc.returncode < 0 else "exit %d" % proc.returncode
+        name = "died-%s-r%d.txt" % (role, round_no)
+        with open(os.path.join(self.run, name), "w", encoding="utf-8") as f:
+            f.write("%s\n\nstandard output:\n%s\n\nstandard error:\n%s\n" % (how, *(
+                "\n".join(text.splitlines()[-DIED_LINES:]) for text in (out, err))))
+        return " ".join(filter(None, [(err or out).strip()[-150:], "%s of round %d ended without a result, %s; its last output "
+                                      "is in %s" % (role, round_no, how, name)]))
 
     def finish_codex(self, proc, role, out):
         if getattr(proc, "tr_launch_error", None):
@@ -1710,12 +1730,65 @@ def worktree(project, tid, name, path, branch, main):
         failed = "" if git(path, "rev-parse", "--verify", "-q", branch, check=False) else clean_git(
             view(clean, path), "update-ref", "refs/heads/" + branch, git(path, "rev-parse", "--verify", main), "")[0]
         if not failed:
-            git(path, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--no-checkout", wt, branch)
-            at, env = at_checkout(clean, wt)
-            failed = clean_git(at, "--work-tree=" + wt, "reset", "-q", "--hard", env=env)[0]
+            failed = check_out(clean, path, wt, wt, branch)
     if failed:
         die("Worktree %s of %s not made: %s" % (wt, branch, failed), 4, "worktree")
     return wt
+
+
+def check_out(clean, path, wt, *added):
+    """A new worktree of the repo of `path` at `wt` (`git worktree add` with `added`) and its files, through the borrowed
+    repo `clean`. Returns '' or what git says."""
+    git(path, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--no-checkout", *added)
+    return fill(clean, wt)
+
+
+def fill(clean, wt):
+    """Index and files of the checkout `wt` as its HEAD holds them. Returns '' or what git says."""
+    at, env = at_checkout(clean, wt)
+    return clean_git(at, "--work-tree=" + wt, "reset", "-q", "--hard", env=env)[0]
+
+
+def work_checkouts(run, wt_repos):
+    """A checkout of every repo of the ticket under a new folder of the run, for one session of a worker in a sandbox. The
+    worktrees of the ticket stay out of its reach, so what the checkers, the gate and the merge read or run is the commit,
+    whatever a process of the worker that runs on does in its own checkout."""
+    root = os.path.realpath(tempfile.mkdtemp(prefix=WORK, dir=run))
+    for name, _, wt in wt_repos:
+        fresh = os.path.join(root, name)
+        with borrowed(wt) as clean:
+            failed = check_out(clean, wt, fresh, "--force", fresh, git(wt, "rev-parse", "--abbrev-ref", "HEAD"))
+        if failed:
+            die("No checkout of %s for the worker: %s" % (name, failed), 4, "worktree")
+    return [(name, cfg, os.path.join(root, name)) for name, cfg, _ in wt_repos]
+
+
+def take_over(project, c, work, wt_repos, commit):
+    """`commit` makes the commit of the ticket branch from the checkouts of the worker; the worktrees of the ticket then
+    take its files and the checkouts go. ValueError before any commit when a worktree changed since the worker started."""
+    unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
+    if unsaved:
+        raise ValueError("Uncommitted changes appeared in the worktree of %s" % ", ".join(unsaved))
+    try:
+        commit()
+    finally:
+        for name, _, wt in wt_repos:
+            with borrowed(wt) as clean:
+                failed = fill(clean, wt)
+            if failed:
+                die("The worktree of %s does not take the commit of the worker: %s" % (name, failed), 4, "worktree")
+    drop_work(wt_repos, os.path.dirname(work[0][2]))
+
+
+def drop_old_work(run, wt_repos):
+    for root in glob.glob(os.path.join(run, WORK + "*")):
+        drop_work(wt_repos, root)
+
+
+def drop_work(wt_repos, root):
+    for name, _, wt in wt_repos:
+        remove_worktree(wt, os.path.join(root, name))
+    shutil.rmtree(root, ignore_errors=True)
 
 
 def align_with_main(wt, main):
@@ -2370,7 +2443,17 @@ def start_ticket(a, ctx):
             AGAIN.format(round=round_no, problems="\n".join("- " + p for p in problems), **ptr)
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
-        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
+        work = wt_repos
+        drop_old_work(run, wt_repos)
+        if session_provider(c, worker)[0] == "codex":
+            unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
+            if unsaved:
+                die("Uncommitted changes in %s: a Codex worker starts from the commit and would not see them. Commit "
+                    "them, or drop them when a run was killed while it took over a commit" % ", ".join(unsaved), 4, "repo-state", unsaved)
+            work = work_checkouts(run, wt_repos)
+            for (_, _, wt), (_, _, own) in zip(wt_repos, work):
+                prompt = prompt.replace(wt, own)
+        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort, worktrees=[path for _, _, path in work])
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if aborted:
             break
@@ -2381,11 +2464,12 @@ def start_ticket(a, ctx):
             from codex_worktree import finalize
 
             try:
-                finalize(wt_repos, project, t["id"], res, commit_files)
+                take_over(project, c, work, wt_repos, lambda: finalize(work, project, t["id"], res, commit_files))
             except ValueError as error:
-                res = {"status": "blocked", "summary": str(error)}
+                why = "%s. The files of the worker stay in %s until the next start" % (str(error).rstrip("."), os.path.dirname(work[0][2]))
+                res = {"status": "blocked", "summary": why}
                 write_session_result(os.path.join(run, "result.json"), json.dumps(res, indent=2) + "\n")
-                write_session_result(os.path.join(run, "blocker.md"), str(error) + "\n")
+                write_session_result(os.path.join(run, "blocker.md"), why + "\n")
                 break
         wip = [name for name, _, path in wt_repos if dirty(path, project, c)]
         if wip:
@@ -2422,7 +2506,7 @@ def start_ticket(a, ctx):
     commits = [git(path, "rev-parse", "--short", "HEAD") for _, _, path in wt_repos]
     if code == 0:
         note_judged(run, t, {name: path for name, _, path in wt_repos})
-    requested, merge_failed = merge_sequence(c, [r for r in repos if requests_merge(r[1])]), False
+    requested, merge_failed = markers_first(merge_sequence(c, [r for r in repos if requests_merge(r[1])]), wt_of, main), False
     if code == 0 and not a.no_merge and requested:
         use_reads_log(project)
         try:
@@ -2745,6 +2829,19 @@ def forget_auto_merge(run, name, kind):
 
 def merge_request_url(name, cfg, iid):
     return "%s/merge_requests/%s" % (gitlab_api(name, cfg), iid)
+
+
+def markers_first(sequence, wt_of, main):
+    """The merge order of a ticket with every repo first whose branch holds nothing but markers for another repo of the
+    ticket. A marker is a file `.<repo>/<slug>`: it makes the pipeline read the ticket branch of that repo, which the
+    merge of that repo deletes."""
+    names = [name for name, _, _ in sequence]
+
+    def only_marks(repo):
+        changed = git(wt_of[repo[0]], "diff", "--name-only", main + "...HEAD").splitlines()
+        return bool(changed) and all(file.startswith(tuple(".%s/" % name for name in names)) for file in changed)
+
+    return sorted(sequence, key=lambda repo: not only_marks(repo))
 
 
 def merge_sequence(c, requested):
@@ -3882,7 +3979,7 @@ def take_up_merge(project, c, t):
     commits, problems, unreviewed = st.get("commit", "").split(), [], False
     note_event(run, WAITING_MERGE, rounds, "merge")
     try:
-        for repo in requested:
+        for repo in markers_first(requested, wt_of, main):
             if not merge_step(project, c, t, run, repo, wt_of, rounds):
                 note_event(run, WAITING_MERGE, rounds, "master")
                 print("TICKET %s: STILL WAITING (%s) after %s min" % (

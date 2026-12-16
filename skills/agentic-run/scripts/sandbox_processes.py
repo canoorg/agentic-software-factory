@@ -1,6 +1,9 @@
-"""The processes a Codex session left behind. A process cannot leave its sandbox, whatever group, session or environment
-it gives itself; on macOS the sandbox of a session is the one that may write its own temporary folder and not the folder
-above it. On Linux the sandbox is a process namespace that ends with the session."""
+"""The processes a Codex session left behind, ended so that none runs on. This is tidiness and no boundary: a chain of
+short-lived forks gets past it, so a worker never writes where its commit is judged and merged (`work_checkouts`).
+
+A process cannot leave its sandbox, whatever group, session or environment it gives itself. On macOS the sandbox of a
+session is the one that may write its own temporary folder and not the folder above it. On Linux it is a process
+namespace that ends with the session."""
 import ctypes
 import os
 import signal
