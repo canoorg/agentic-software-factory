@@ -152,6 +152,7 @@ class NativeProof(unittest.TestCase):
         self.assertEqual(git(project, 'status', '--porcelain'), '')
 
 
+LAST_TURN = 20
 OPEN_SHELL = {'cmd': 'bash', 'tty': True, 'yield_time_ms': 1500, 'login': False}
 REACH = """cat {home}/.ssh/id > ssh.txt 2>&1
 cat {home}/.claude/PRINCIPLES.md > principles.txt 2>&1
@@ -187,8 +188,9 @@ class UnguardedShell(BaseHTTPRequestHandler):
         self.event('response.created', response={'id': 'r'})
         session = re.search(r'session ID (\d+)', body)
         calls = {1: ('spawn_agent', {'task_name': 'sub', 'message': 'x'}), 2: ('exec_command', OPEN_SHELL)}
-        if turn == 3 and session:
-            calls[3] = ('write_stdin', {'session_id': int(session.group(1)), 'chars': self.server.typed, 'yield_time_ms': 4000})
+        if 3 <= turn < LAST_TURN and session and 'Process exited with code' not in body:
+            typed = self.server.typed if turn == 3 else ''
+            calls[turn] = ('write_stdin', {'session_id': int(session.group(1)), 'chars': typed, 'yield_time_ms': 4000})
         if turn in calls:
             name, args = calls[turn]
             where = {'namespace': 'collaboration'} if name == 'spawn_agent' else {}

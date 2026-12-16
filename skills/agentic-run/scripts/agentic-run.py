@@ -1389,12 +1389,13 @@ class Sessions:
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def codex_reads(self):
-        """What of the home a Codex session may read: the project, the rules of the installation, and the toolchains the
-        global defaults name for the provider."""
+        """What of the home a Codex session may read: the project, the rules of the installation, the git directories of its
+        worktrees, and the toolchains the global defaults name for the provider."""
         installation = os.path.join(HOME, ".claude")
         named = self.c.get("providers", {}).get("codex", {}).get("reads", [])
         return [os.path.realpath(os.path.expanduser(path)) for path in [
-            self.project, os.path.join(installation, "PRINCIPLES.md"), os.path.join(installation, "skills"), *named]]
+            self.project, os.path.join(installation, "PRINCIPLES.md"), os.path.join(installation, "skills"),
+            *map(common_dir, self.worktrees), *named]]
 
     def start_codex(self, cli, prompt, agent, model, effort, role, env):
         from codex_guard import configure
@@ -1521,6 +1522,21 @@ class Sessions:
 
 
     def check(self, prompt, round_no, kept, checkers, wt_repos, wanted):
+        """`judge`, on fresh checkouts when the model of the worker, as status.json names it, runs in the sandbox of Codex."""
+        worker = (load_json(os.path.join(self.run, "status.json")) or {}).get("model")
+        if session_provider(self.c, worker)[0] != "codex":
+            return self.judge(prompt, round_no, kept, checkers, wt_repos, wanted)
+        own = self.cwd, self.worktrees
+        with fresh_checkouts(self.run, wt_repos) as judged:
+            for (_, _, wt), (_, _, fresh) in zip(wt_repos, judged):
+                prompt = prompt.replace(wt, fresh)
+            self.cwd, self.worktrees = judged[0][2], [fresh for _, _, fresh in judged]
+            try:
+                return self.judge(prompt, round_no, kept, checkers, judged, wanted)
+            finally:
+                self.cwd, self.worktrees = own
+
+    def judge(self, prompt, round_no, kept, checkers, wt_repos, wanted):
         """One check of the heads of the worktrees: an acceptance and a review session where no kept verdict of this
         process still holds for them, each with its (model, effort) from `checkers`, then the gate on the verdicts as
         read the moment each session ended. Returns the problems, findings, criteria and failed criteria of the gate,
@@ -1588,12 +1604,40 @@ def worktree(project, tid, name, path, branch, main):
         failed = "" if git(path, "rev-parse", "--verify", "-q", branch, check=False) else clean_git(
             view(clean, path), "update-ref", "refs/heads/" + branch, git(path, "rev-parse", "--verify", main), "")[0]
         if not failed:
-            git(path, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--no-checkout", wt, branch)
-            at, env = at_checkout(clean, wt)
-            failed = clean_git(at, "--work-tree=" + wt, "reset", "-q", "--hard", env=env)[0]
+            failed = check_out(clean, path, wt, wt, branch)
     if failed:
         die("Worktree %s of %s not made: %s" % (wt, branch, failed), 4, "worktree")
     return wt
+
+
+def check_out(clean, path, wt, *added):
+    """A new worktree of the repo of `path` at `wt` (`git worktree add` with `added`) and its files, through the borrowed
+    repo `clean`. Returns '' or what git says."""
+    git(path, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--no-checkout", *added)
+    at, env = at_checkout(clean, wt)
+    return clean_git(at, "--work-tree=" + wt, "reset", "-q", "--hard", env=env)[0]
+
+
+@contextlib.contextmanager
+def fresh_checkouts(run, wt_repos):
+    """The repos of a ticket with their heads checked out anew under <run>/judged, for the time of one check. No session
+    of a worker in a sandbox may write there, so a process it left running changes nothing that is judged."""
+    judged = [(name, cfg, os.path.join(os.path.realpath(run), "judged", name)) for name, cfg, _ in wt_repos]
+
+    def remove():
+        for (_, _, wt), (_, _, fresh) in zip(wt_repos, judged):
+            remove_worktree(wt, fresh)
+
+    remove()
+    try:
+        for (name, _, wt), (_, _, fresh) in zip(wt_repos, judged):
+            with borrowed(wt) as clean:
+                failed = check_out(clean, wt, fresh, "--force", "--detach", fresh, "HEAD")
+            if failed:
+                die("No checkout of %s to judge: %s" % (name, failed), 4, "worktree")
+        yield judged
+    finally:
+        remove()
 
 
 def align_with_main(wt, main):
