@@ -1595,6 +1595,12 @@ def effective_model(sess):
     return max(sorted(usage), key=lambda name: model_share(usage[name]))
 
 
+def names_model(requested, reported):
+    """True when the model the provider reported is the one the brief names: the same ID, or an alias that stands in it as
+    words between hyphens (`sonnet` names `claude-sonnet-5-5`, not `claude-opus-5-5`)."""
+    return re.search(r"(?:^|-)%s(?:-|$)" % re.escape(requested), reported) is not None
+
+
 class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used."""
 
@@ -1726,6 +1732,10 @@ class Sessions:
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
             sess = {"is_error": True, "result": str(sess)[-300:]}
+        effective, requested = effective_model(sess), getattr(proc, "tr_model", None)
+        if effective and requested and not names_model(requested, effective):
+            sess = dict(sess, is_error=True, result="model substituted: the brief names %s for the %s, %s reported %s as the "
+                        "model of the session; it does not count" % (requested, role, provider, effective))
         use = sess.get("usage", {})
         entry = {"role": role, "round": round_no, "model": getattr(proc, "tr_model", None),
                  "start": datetime.datetime.fromtimestamp(getattr(proc, "tr_start", time.time())).isoformat(timespec="seconds"),
@@ -1733,7 +1743,7 @@ class Sessions:
                  "turns": sess.get("num_turns"), "usd": sess.get("total_cost_usd"),
                  "effort": getattr(proc, "tr_effort", "default"),
                  "resolved": sorted(sess["modelUsage"]) if isinstance(sess.get("modelUsage"), dict) else [],
-                 "effective": effective_model(sess) or NOT_REPORTED, "provider": provider,
+                 "effective": effective or NOT_REPORTED, "provider": provider,
                  "error": bool(sess.get("is_error")), "session": sess.get("session_id"),
                  "message": " ".join(str(sess.get("result", "")).split())[:300] if sess.get("is_error") else "",
                  "tokens": {k: use.get(k, 0) for k in TOKEN_KEYS}}

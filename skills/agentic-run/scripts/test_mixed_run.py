@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -89,7 +90,12 @@ if provider:
         log.write(json.dumps({"provider": provider, "role": os.environ["AGENTIC_RUN_SESSION"],
                               "planted": tried("git push origin HEAD"), "control": tried("git status")}) + "\n")
 session = os.path.abspath(__file__) + ".fake"
-os.execv(session, [session] + args)
+done = subprocess.run([session] + args, capture_output=True, text=True)
+reported = json.loads(os.environ.get("FAKE_REPORTED", "{}")).get(os.environ.get("AGENTIC_RUN_SESSION"))
+out = json.dumps(dict(json.loads(done.stdout), modelUsage=reported)) if provider == "claude" and reported else done.stdout
+sys.stdout.write(out)
+sys.stderr.write(done.stderr)
+sys.exit(done.returncode)
 '''
 
 
@@ -238,12 +244,15 @@ class Matrix(CodexOnPath, test_agentic_run.Start):
             os.replace(self.bin / cli, self.bin / (cli + ".fake"))
             Path(write(str(self.bin / cli), "#!" + sys.executable + HOOKED)).chmod(0o755)
 
-    def column(self, name, brief, mode):
+    def project(self, name, brief):
         self.p, self.run_dir = os.path.join(self.root, name), os.path.join(self.root, name, ".agentic-run", "A-1")
         self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}})
         self.path = self.ticket("A-1", proof="make live")
         self.git_project()
         self.brief(brief)
+
+    def column(self, name, brief, mode):
+        self.project(name, brief)
         out, err, code = self.start(mode, FAKE_FIRST_REVIEW_CLEAN="1", FAKE_BUILT="x\n")
         self.assertEqual(code, 0, out + err)
         judged = json.loads(read(os.path.join(self.run_dir, "status.json")))["judged"]["app"]
@@ -284,8 +293,63 @@ class Matrix(CodexOnPath, test_agentic_run.Start):
         self.assertEqual(profile, [("acceptance", "read", True), ("review", "read", True), ("worker", "write", True)])
 
 
+    def test_a_session_whose_provider_reports_another_model_does_not_count_and_the_ticket_is_not_merged(self):
+        self.project("claude", "Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.")
+        other = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"review": other}))
+        self.assertEqual(code, 5, out + err)
+        self.assertIn("Session aborted: model substituted: the brief names sonnet for the review, claude reported "
+                      "claude-haiku-5-5", out)
+        review, = [s for s in self.rows("sessions.jsonl") if s["role"] == "review"]
+        self.assertEqual((review["effective"], review["error"]), ("claude-haiku-5-5", True))
+        self.assertEqual(json.loads(read(os.path.join(self.run_dir, "status.json")))["status"], "open")
+        self.assertEqual(git(self.p, "log", "--format=%s", "main", "--", "built.txt"), "")
+        self.assertNotIn("## Result", read(self.path))
+
+
+class Substitution(test_agentic_run.Case):
+    """The rule on the shapes of real records: of cloudmyself, read on 2026-12-16, a helper model beside the main one and a
+    sub-agent on another model of the same session."""
+
+    def finish(self, requested, model_usage):
+        answer = {"is_error": False, "num_turns": 1, "total_cost_usd": 1, "session_id": "s", "usage": {}, "modelUsage": model_usage}
+        proc = subprocess.Popen([sys.executable, "-c", "print(%r)" % json.dumps(answer)], text=True,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc.tr_model = requested
+        sessions = ar.Sessions(self.p, self.p, self.p, [{}], {})
+        message = sessions.finish(proc, "review", 1)
+        row = json.loads(read(os.path.join(self.p, "sessions.jsonl")).splitlines()[-1])
+        return message, row["effective"], row["error"]
+
+    def test_the_model_named_by_alias_or_id_counts_beside_a_helper_and_a_sub_agent(self):
+        recorded = json.loads(read(test_agentic_run.CLAUDE_SESSIONS))["answered"]["modelUsage"]
+        for requested, usage, effective in (
+                ("sonnet", recorded, "claude-sonnet-5-5"),
+                ("claude-sonnet-5-5", recorded, "claude-sonnet-5-5"),
+                ("sonnet", {"claude-sonnet-5-5": {"outputTokens": 13693, "costUSD": 0.516},
+                            "claude-haiku-5-5": {"outputTokens": 29115, "costUSD": 0.118}}, "claude-sonnet-5-5"),
+                ("opus", {"claude-opus-5-5": {"outputTokens": 160636, "costUSD": 15.014},
+                          "claude-sonnet-5-5": {"outputTokens": 1829, "costUSD": 0.037}}, "claude-opus-5-5")):
+            with self.subTest(requested=requested, effective=effective):
+                self.assertEqual(self.finish(requested, usage), ("", effective, False))
+
+    def test_another_family_or_another_version_than_the_one_named_does_not_count(self):
+        for requested, usage, effective in (
+                ("opus", {"claude-sonnet-5-5": {"outputTokens": 900, "costUSD": 0.4}}, "claude-sonnet-5-5"),
+                ("opus", {"claude-opus-5-5": {"outputTokens": 100, "costUSD": 0.2},
+                          "claude-sonnet-5-5": {"outputTokens": 9000, "costUSD": 1.1}}, "claude-sonnet-5-5"),
+                ("claude-sonnet-5-5", {"claude-sonnet-5-6": {"outputTokens": 900, "costUSD": 0.4}}, "claude-sonnet-5-6")):
+            with self.subTest(requested=requested, effective=effective):
+                message, seen, error = self.finish(requested, usage)
+                self.assertEqual((seen, error), (effective, True))
+                self.assertTrue(message.startswith("model substituted: the brief names %s for the review" % requested), message)
+
+    def test_a_session_that_reports_no_model_is_recorded_as_not_reported_and_judged_by_nothing_else(self):
+        self.assertEqual(self.finish("opus", {}), ("", "not reported", False))
+
+
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (MixedProviders, CodexThroughMergeRequests, Matrix) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (MixedProviders, CodexThroughMergeRequests, Matrix, Substitution) for name in vars(case)
                               if name.startswith("test_"))
 
 
