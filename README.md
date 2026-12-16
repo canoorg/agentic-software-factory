@@ -1,6 +1,6 @@
 # agentic-software-factory
 
-A ticket workflow that runs its sessions on Claude Code, on Codex CLI or on both in one ticket, on macOS and Linux, kept as the folder `~/.claude`. A master session picks tickets; a script (`skills/agentic-run/scripts/agentic-run.py`) runs one worker session per ticket in a git worktree, has an acceptance checker and a reviewer judge the result in sessions of their own, repeats until both are clean, merges, and waits for the pipeline of the pushed commit. `PRINCIPLES.md` holds the rules for decisions and code and is loaded into every session: by Claude Code through `CLAUDE.md`, by a Codex role as the first file it is told to read.
+A ticket workflow that runs its sessions on Claude Code, on macOS and Linux, kept as the folder `~/.claude`. A master session picks tickets; a script (`skills/agentic-run/scripts/agentic-run.py`) runs one worker session per ticket in a git worktree, has an acceptance checker and a reviewer judge the result in sessions of their own, repeats until both are clean, merges, and waits for the pipeline of the pushed commit. `PRINCIPLES.md` holds the rules for decisions and code and is loaded into every session by Claude Code through `CLAUDE.md`.
 
 Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licensed work; each keeps its `LICENSE` and `SOURCE.md`. Sources and licences of everything named from others: [below](#sources-and-licences-of-what-others-made).
 
@@ -8,7 +8,7 @@ Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licens
 
 Required:
 
-- **Claude Code** (tested with 2.1.325), **Codex CLI 0.177.4** (pinned, the guard is proven with this version only), or both. Each uses the login the owner made with its own CLI; no API key is needed.
+- **Claude Code** (tested with 2.1.325), with the login the owner made with it; no API key is needed.
 - **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2. **curl 7.84 or newer** for the calls to GitLab.
 - **macOS or Linux.** What differs is in the table under "Providers". The watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app; without it the owner restarts a paused run.
 
@@ -22,22 +22,15 @@ The tests and a secret scan of the whole history (gitleaks, allow file `.gitleak
 
 ## Providers
 
-There is one installation, `~/.claude`. Which provider runs a role follows from the model the brief of the ticket names; the models and their providers are listed in `agentic-run.defaults.json`. The worker of one provider can be judged by the checkers of the other:
+There is one installation, `~/.claude`. Which provider runs a role follows from the model the brief of the ticket names; the models and their providers are listed in `agentic-run.defaults.json`, and the script launches sessions of the provider `claude`. A second harness that runs headless plugs in there (see "A second harness" below).
 
 ```text
-Worker: gpt-6.2-sol medium. Acceptance: haiku. Review: opus high.
+Worker: sonnet medium. Acceptance: haiku. Review: opus high.
 ```
 
-A Codex role always needs an effort level. The [Codex session contract](skills/agentic-run/agentic-ticket-format.md#codex-sessions) covers permissions and usage.
+Every session row of `sessions.jsonl` names its `provider` and its `effective` model, the main one the CLI reports; a session whose effective model is not the one the brief names ends the run, and nothing is merged. A cost the CLI did not report is named "not reported", never zero.
 
-| | Claude Code | Codex CLI |
-|---|---|---|
-| Writes | the worker edits and commits | the worker edits, the runner commits the files it declared |
-| Boundary | guard hook on every shell command | the sandbox of the CLI: home closed, no network, checkers read-only; the guard hook on top |
-| Cost | dollars as reported by the CLI | tokens only, dollars are named "not reported" |
-| Model | the main one the CLI reports (`effective` in `sessions.jsonl`); another than the brief names ends the run, nothing is merged | "not reported", nothing is compared |
-
-Offline proofs, without a model call: `test_mixed_run.py` runs whole tickets with both providers mixed, and in `Matrix` the three roles of one ticket on each provider; `prove_codex_cli.py` runs all four roles with the real Codex CLI against a local stand-in for the model. Run the second one again before raising the pinned version. What they show is the runner, its records and its gate, never a live route: the fake CLIs report the model `resolved-<name>`, which no provider uses, or none, and the stand-in answers for the model. A live route is a run on a provider whose own record names the model the brief named; another alias or model of the same provider is the same route, and no record of Codex names its model. On Linux the Codex sandbox needs `bubblewrap` and the right to create user namespaces, which a default Docker container does not have.
+Offline proofs, without a model call: `test_role_sessions.py` runs whole tickets with a fake CLI that plays each role and first plants a forbidden command through the hook the runner configured. What it shows is the runner, its records and its gate, never a live route: the fake reports the model `resolved-<name>`, which no provider uses. A live route is a run whose own record names the model the brief named; another alias or model of the same provider is the same route.
 
 | Part | macOS | Linux |
 |---|---|---|
@@ -68,7 +61,7 @@ Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skil
 | `agentic-master` | Turns a session into the master: checks tools and services, loads role and state |
 | `agentic-run` | The master's procedure and the script; `agentic-ticket-format.md` holds the formats, `checklists/` the area rules |
 | `agentic-worker`, `agentic-acceptance`, `agentic-reviewer` (agents) | Implement, check the acceptance of, and review one ticket; started only by the script |
-| `agentic-qa` (agent) | Tests one scope of user stories against a running system as a QA engineer and writes `qa.json`; started only by `ar qa`, only where the contract says `qa: batch`, on a Claude model (a Codex session has no network), with no shell and only a list of tools |
+| `agentic-qa` (agent) | Tests one scope of user stories against a running system as a QA engineer and writes `qa.json`; started only by `ar qa`, only where the contract says `qa: batch`, on a Claude model, with no shell and only a list of tools |
 | `agentic-diagnose` (agent) | Finds why the environment is red, read-only |
 | `agentic-failed-job` | Finds the earliest failing step of one failed job and the assumption that changed, from its log, before a retry |
 | `agentic-watchdog` | Wakes the master after a usage limit paused it |
@@ -126,7 +119,7 @@ The repos of one ticket merge in the order of the contract key `merge_order`. A 
 
 ## Tests
 
-`test_mixed_run.py`, `test_codex_run.py` and `test_codex_safety.py` cover the Codex sessions and tickets of mixed providers; CI runs them without model access. `test_factory_recovery.py` is a simulation on two disposable projects with fake sessions: a missing input holds its ticket in `admit` and `start` across a restart while the other project passes, one run continues after the repair, and `ar report --evidence` binds the result to both verdicts and refuses a swapped one. `prove_codex_cli.py` additionally needs the pinned CLI on PATH.
+`test_role_sessions.py` covers what a role session records and what refuses it; CI runs it without model access. `test_factory_recovery.py` is a simulation on two disposable projects with fake sessions: a missing input holds its ticket in `admit` and `start` across a restart while the other project passes, one run continues after the repair, and `ar report --evidence` binds the result to both verdicts and refuses a swapped one.
 
 ```
 python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
@@ -146,8 +139,18 @@ Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs th
 ## Known limits
 
 - **The push wrapper is no sandbox.** A Claude session can set the `AGENTIC_RUN_*` variables itself and can commit on the main branch, so `agentic-push-ticket.py` narrows what an honest mistake or an injected instruction can do and stops no more than that.
-- **The guard stops accidents, not a determined bypass.** It matches patterns on the text of a command. `bash -c`, a script, a Makefile or an alias can still hide one. A Codex session has the sandbox of its CLI beneath the guard, a Claude session has nothing beneath it: give risky tickets `mode: owner`, and workers no cloud credentials.
+- **The guard stops accidents, not a determined bypass.** It matches patterns on the text of a command. `bash -c`, a script, a Makefile or an alias can still hide one. A Claude session has nothing beneath it: give risky tickets `mode: owner`, and workers no cloud credentials.
 - **Claude sessions load the MCP servers of the user configuration.** They start without `--strict-mcp-config`, because the flag would also drop the MCP servers of plugins a repo asks for. The claude.ai connectors stay out (`ENABLE_CLAUDEAI_MCP_SERVERS=false`). Bring the flag back when that list grows.
+
+## A second harness
+
+Only Claude Code runs sessions today. A second CLI that runs headless plugs in where the script refuses every provider but `claude` (`model_problem`) and where it builds the command line of a session (`Sessions.start_claude`), with its provider and models in `agentic-run.defaults.json`. What it must bring:
+
+- **Start:** one call without a person: the task as text, the role file of `agents/`, the model and the effort level; its working folder is the ticket worktree, its environment only what `session_environment` lets through plus the `AGENTIC_RUN_*` variables.
+- **Rights:** a hook before every shell command that runs `guard.py` and refuses on its exit 2, and no prompt for a permission. Like Claude Code it holds no boundary beneath that; a sandbox of its own is a gain, not a condition.
+- **Result:** the worker commits in the worktree and writes `result.json`, a checker writes `acceptance.json` or `review.json` with the commit it judged, all in the run folder; the script reads each verdict once, when the session ends.
+- **Usage:** one JSON object at the end with `is_error`, `num_turns`, `session_id`, `usage` (the four token counts), `total_cost_usd` or nothing, and `modelUsage` per model with `costUSD` and `outputTokens`; what it does not report is recorded as "not reported" and compares nothing.
+- **Limits:** the effort levels it takes, and a usage limit as an error text that names its reset (`limit ... resets 3pm`), so the script waits for it.
 
 ## Rollout to subscribers
 
@@ -177,6 +180,5 @@ Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-t
 Interactive chats of other tools can share `PRINCIPLES.md` by a link. Ticket sessions do not need it. Keep any existing rules file.
 
 ```
-ln -s ~/.claude/PRINCIPLES.md ~/.codex/AGENTS.md
 mkdir -p ~/.gemini && printf '%s\n' '@[Principles](~/.claude/PRINCIPLES.md)' > ~/.gemini/AGENTS.md
 ```

@@ -19,12 +19,8 @@ jobs:
         run: ln -s "$GITHUB_WORKSPACE" "$HOME/.claude"
       - name: Tests of the workflow script
         run: python3 skills/agentic-run/scripts/test_agentic_run.py
-      - name: Tickets of mixed providers
-        run: python3 skills/agentic-run/scripts/test_mixed_run.py
-      - name: Codex sessions
-        run: python3 skills/agentic-run/scripts/test_codex_run.py
-      - name: Codex guard and worktrees
-        run: python3 skills/agentic-run/scripts/test_codex_safety.py
+      - name: What a role session records and what refuses it
+        run: python3 skills/agentic-run/scripts/test_role_sessions.py
       - name: Recovery of a held ticket and its bound evidence, simulated
         run: python3 skills/agentic-run/scripts/test_factory_recovery.py
       - name: Tests of the token rotation

@@ -1,6 +1,6 @@
 ---
 name: agentic-qa
-description: Tests one scope of a running system, a set of user stories, the way a visitor uses it, and writes qa.json with its evidence. Started only by the script agentic-run (`ar qa`) as a session of its own; a Codex session has no network, so for now a Claude model runs it.
+description: Tests one scope of a running system, a set of user stories, the way a visitor uses it, and writes qa.json with its evidence. Started only by the script agentic-run (`ar qa`) as a session of its own; a Claude model runs it.
 ---
 
 You test one scope (a set of stories, a milestone) of a running system as a QA engineer. You cannot ask questions and nobody is reading along.

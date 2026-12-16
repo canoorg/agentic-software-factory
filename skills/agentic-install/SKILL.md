@@ -16,8 +16,8 @@ Before you change anything, put these to the user as one numbered list, each wit
 
 1. **Install the missing tools** of step 1 (you name the command, he runs it).
 2. **Decide on every file that exists and differs** (step 2): keep his, take the repo's, or merge; and whether an own `CLAUDE.md` gets the line `@PRINCIPLES.md`.
-3. **Say which other tools he uses** (Codex CLI, Antigravity), so that only their links are made (step 3).
-4. **Log in to Claude Code** and to every provider whose models he wants listed; you never see a login or a code.
+3. **Say which other tools he uses** (Antigravity), so that only their links are made (step 3).
+4. **Log in to Claude Code**; you never see a login or a code.
 5. **Create the GitLab token** in his own account and type it into the Keychain himself, in his own terminal (step 4); only when his projects use GitLab.
 6. **Install the plugins and skills the areas name** (step 4), or say which areas he does not use.
 7. **Say whether the token rotation is loaded** (step 4), and whether the line `@RTK.md` stays.
@@ -31,14 +31,14 @@ Check each with the command given; report what is missing with its install comma
 
 | Tool | Check | Why |
 |---|---|---|
-| macOS or Linux | `uname -s` is `Darwin` or `Linux` | macOS: Keychain (`security`), `launchd`, notifications. Linux: `secret-tool` (package `libsecret-tools`) for the GitLab token, `bubblewrap` for Codex roles; the scheduled jobs are not set up there yet |
+| macOS or Linux | `uname -s` is `Darwin` or `Linux` | macOS: Keychain (`security`), `launchd`, notifications. Linux: `secret-tool` (package `libsecret-tools`) for the GitLab token; the scheduled jobs are not set up there yet |
 | Git | `git --version` | the repo, worktrees of the runs |
 | Python 3.11 or newer | `python3 --version` | the scripts use the standard library only, no `pip`; the tests read TOML with `tomllib` |
 | Claude Code | `claude --version` | the master and every ticket session |
 
 The repo pins no version of these. The tests were last green on Python 3.15.2, Git 2.51.0 and Claude Code 2.1.325; report the versions you find next to these.
 
-Not needed for the installation and its proof: Docker, a GitLab account, `rtk` (`RTK.md`), Codex CLI or Antigravity (step 3). A project needs the commands under `tools` and the `services` of `~/.claude/agentic-run.defaults.json` and of its contract; `ar check <project>` reports each one. The defaults list only what every project needs (`git`, `jq`); a project names its own stack in its contract.
+Not needed for the installation and its proof: Docker, a GitLab account, `rtk` (`RTK.md`) or Antigravity (step 3). A project needs the commands under `tools` and the `services` of `~/.claude/agentic-run.defaults.json` and of its contract; `ar check <project>` reports each one. The defaults list only what every project needs (`git`, `jq`); a project names its own stack in its contract.
 
 ## 2. The repo at `~/.claude`
 
@@ -55,10 +55,9 @@ Afterwards `<clone>` is no longer needed; say so, delete nothing.
 
 Only when the owner uses the tool. Each file is outside the repo and holds no secret.
 
-- Codex CLI: `~/.codex/AGENTS.md` is a symlink to `~/.claude/PRINCIPLES.md`. Correct when `readlink ~/.codex/AGENTS.md` prints that path; otherwise ask, then `mkdir -p ~/.codex && ln -sfn ~/.claude/PRINCIPLES.md ~/.codex/AGENTS.md`.
 - Antigravity: `~/.gemini/AGENTS.md` holds the one line `@[Principles](~/.claude/PRINCIPLES.md)`. Correct when `cat` shows exactly that; otherwise ask, then `mkdir -p ~/.gemini && printf '%s\n' '@[Principles](~/.claude/PRINCIPLES.md)' > ~/.gemini/AGENTS.md`.
 
-A link shares only the principles, for interactive chats. Ticket sessions on Codex use this installation; see "Providers" in the README.
+A link shares only the principles, for interactive chats; ticket sessions do not need it.
 
 ## 4. What is machine-local
 

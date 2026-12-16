@@ -81,10 +81,8 @@ import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import codex_session  # noqa: E402
 from guard import QA_BUILTIN_TOOLS, QA_REFUSED_TOOLS, QA_TOOLS, blocked, reads_owner_credential  # noqa: E402
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
-from sandbox_processes import end_processes  # noqa: E402
 
 HOME = os.path.expanduser("~")
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -98,7 +96,6 @@ HOLDS_REPOS = {WAITING_MERGE: "waits for its merge request", WAITING: "waits at 
 SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance", "agentic-reviewer": "review"}
 POLL_SECONDS = 15
 DIED_LINES = 40
-WORK = "work-"
 GATE_MINUTES = 180
 MERGE_MINUTES = 60
 LIMIT_STEP_SECONDS = POLL_SECONDS
@@ -855,7 +852,7 @@ def commit_files(path, main, files, message):
         if tree == git(clean, "rev-parse", head + "^{tree}"):
             return
         changed = step(clean, "diff-tree", "-r", "--no-renames", "--name-only", "-z", head, tree).split("\0")
-        others = set(filter(None, changed)) - {os.path.normpath(file.removeprefix(":(literal)")) for file in files}
+        others = set(filter(None, changed)) - {os.path.normpath(file) for file in files}
         if others:
             die("Bookkeeping of %s not committed: %s was not named" % (path, ", ".join(sorted(others))))
         sha = step(clean, "commit-tree", tree, "-p", head, "-m", message, env=identity(path))
@@ -1052,10 +1049,8 @@ def model_problem(c, model):
     cli = provider.get("cli", "")
     if not isinstance(cli, str) or not shutil.which(cli):
         return "Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, cli, name), "model-not-listed"
-    if name not in ("claude", "codex"):
+    if name != "claude":
         return "Model '%s': the script has no session launch for provider '%s'" % (model, name), "model-not-listed"
-    if name == "codex" and c.get("resume"):
-        return "Codex ticket sessions are fresh; remove resume: true from the contract or defaults", "codex-resume-unavailable"
     return None
 
 
@@ -1593,8 +1588,8 @@ def model_share(use):
 
 
 def effective_model(sess):
-    """The model that did the most of a session by the provider's own report (`modelUsage`), or None where it reported none,
-    as Codex never does. A helper model Claude Code runs beside the main one does less."""
+    """The model that did the most of a session by the provider's own report (`modelUsage`), or None where it reported none.
+    A helper model Claude Code runs beside the main one does less."""
     usage = sess.get("modelUsage")
     if not isinstance(usage, dict) or not usage:
         return None
@@ -1612,11 +1607,10 @@ class Sessions:
 
     own_group = False
 
-    def __init__(self, cwd, project, run, cfgs, c, recheck=False, worktrees=()):
+    def __init__(self, cwd, project, run, cfgs, c, recheck=False):
         """Each session stands alone: nothing in its environment ties it to the calling session."""
         self.cwd, self.run, self.total, self.limited, self.recheck = cwd, run, {}, None, recheck
         self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
-        self.worktrees = worktrees or (cwd,)
         self.env = session_environment(os.environ)
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
@@ -1635,15 +1629,10 @@ class Sessions:
             cmd += ["--effort", effort]
         return cmd
 
-    def start(self, prompt, agent, model, extra=(), effort="", session_role=None, worktrees=None):
+    def start(self, prompt, agent, model, extra=(), effort="", session_role=None):
         """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one."""
         provider, cli = session_provider(self.c, model)
-        role = session_role or SESSION_ROLES[agent]
-        if provider == "codex":
-            env = dict(self.env, AGENTIC_RUN_ROLE="worker" if role == "worker" else "checker", AGENTIC_RUN_SESSION=role)
-            proc = self.start_codex(cli, prompt, agent, model, effort, role, env, worktrees or self.worktrees)
-        else:
-            proc = self.start_claude(cli, prompt, agent, model, extra, effort)
+        proc = self.start_claude(cli, prompt, agent, model, extra, effort)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
         proc.tr_provider = provider
         return proc
@@ -1663,44 +1652,6 @@ class Sessions:
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=self.own_group)
 
-    def codex_reads(self, worktrees):
-        """What of the home a Codex session may read: the project, the rules of the installation, the git directories of its
-        worktrees, and the toolchains the global defaults name for the provider."""
-        installation = os.path.join(HOME, ".claude")
-        named = self.c.get("providers", {}).get("codex", {}).get("reads", [])
-        return [os.path.realpath(os.path.expanduser(path)) for path in [
-            self.project, os.path.join(installation, "PRINCIPLES.md"), os.path.join(installation, "skills"),
-            *map(common_dir, worktrees), *named]]
-
-    def start_codex(self, cli, prompt, agent, model, effort, role, env, worktrees):
-        from codex_guard import configure
-
-        schema_path = own_tmp = None
-        try:
-            if effort not in MODEL_EFFORTS:
-                raise ValueError("Codex requires an explicit reasoning effort for every role")
-            flags = configure(env, worktrees[0], cli, model, effort)
-            role_file = os.path.join(HOME, ".claude", "agents", agent + ".md")
-            task = codex_session.prompt(prompt, role, role_file)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="agentic-codex-", delete=False) as schema:
-                schema_path = schema.name
-                json.dump(codex_session.SCHEMAS[role], schema)
-            cmd = codex_session.command(cli, model, effort, role, worktrees, schema_path)
-            own_tmp = os.path.realpath(tempfile.mkdtemp(prefix="tmp-%s-" % role, dir=self.run))
-            env["TMPDIR"] = own_tmp
-            cmd += codex_session.permissions(role, self.codex_reads(worktrees), own_tmp)
-            proc = subprocess.Popen(cmd + flags + ["--", task], cwd=worktrees[0], env=env, text=True,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            proc.tr_schema, proc.tr_tmp = schema_path, own_tmp
-            return proc
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            if schema_path:
-                os.remove(schema_path)
-            if own_tmp:
-                shutil.rmtree(own_tmp)
-            message = str(error) if isinstance(error, ValueError) else "Codex CLI or role instructions could not be opened"
-            return SimpleNamespace(tr_out=("", ""), tr_launch_error=message, returncode=1)
-
     @staticmethod
     def wait(procs):
         """Wait for sessions that run in parallel; each one's end is stamped when it really ends."""
@@ -1708,7 +1659,7 @@ class Sessions:
             if not getattr(proc, "tr_out", None):
                 proc.tr_out = proc.communicate()
             proc.tr_end = time.time()
-            if getattr(proc, "tr_file", None) and getattr(proc, "tr_provider", "claude") != "codex":
+            if getattr(proc, "tr_file", None):
                 proc.tr_verdict = read_verdict(proc.tr_file)
         threads = [threading.Thread(target=one, args=(proc,)) for proc in procs]
         for th in threads:
@@ -1727,14 +1678,11 @@ class Sessions:
         out, err = getattr(proc, "tr_out", None) or proc.communicate()
         end = datetime.datetime.fromtimestamp(getattr(proc, "tr_end", time.time())).isoformat(timespec="seconds")
         provider = getattr(proc, "tr_provider", "claude")
-        if provider == "codex":
-            sess = self.finish_codex(proc, role, round_no, out, err)
-        else:
-            try:
-                sess = json.loads(out)
-            except ValueError:
-                sess = {"is_error": True, "result": self.died(proc, role, round_no, out, err)}
-                self.total["unreported_cost"] = True
+        try:
+            sess = json.loads(out)
+        except ValueError:
+            sess = {"is_error": True, "result": self.died(proc, role, round_no, out, err)}
+            self.total["unreported_cost"] = True
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
             sess = {"is_error": True, "result": str(sess)[-300:]}
@@ -1764,8 +1712,6 @@ class Sessions:
         for k, v in entry["tokens"].items():
             self.total[k] = self.total.get(k, 0) + (v or 0)
         self.total["usd"] = self.total.get("usd", 0) + (entry["usd"] or 0)
-        if provider == "codex" and not getattr(proc, "tr_launch_error", None):
-            self.total["unreported_cost"] = True
         self.total["turns"] = self.total.get("turns", 0) + (entry["turns"] or 0)
         return entry["message"] or ("no message" if entry["error"] else "")
 
@@ -1779,37 +1725,6 @@ class Sessions:
                 "\n".join(text.splitlines()[-DIED_LINES:]) for text in (out, err))))
         return " ".join(filter(None, [(err or out).strip()[-150:], "%s of round %d ended without a result, %s; its last output "
                                       "is in %s" % (role, round_no, how, name)]))
-
-    def finish_codex(self, proc, role, round_no, out, err):
-        if getattr(proc, "tr_launch_error", None):
-            return {"is_error": True, "result": proc.tr_launch_error}
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(proc.tr_schema)
-        try:
-            end_processes(proc.tr_tmp)
-        except TimeoutError as error:
-            return {"is_error": True, "result": str(error)}
-        shutil.rmtree(proc.tr_tmp, ignore_errors=True)
-        sess, result = codex_session.parse(out, proc.returncode, role)
-        if result is None:
-            if proc.returncode:
-                self.died(proc, role, round_no, out, err)
-            return sess
-        if role == "worker":
-            write_session_result(os.path.join(self.run, "state.md"), result["state"])
-            blocker = os.path.join(self.run, "blocker.md")
-            if result["result"]["status"] == "blocked":
-                write_session_result(blocker, result["blocker"])
-            else:
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(blocker)
-            write_session_result(os.path.join(self.run, "result.json"), json.dumps(result["result"], indent=2) + "\n")
-        if role in ("acceptance", "review"):
-            raw = json.dumps(result, indent=2).encode("utf-8") + b"\n"
-            proc.tr_verdict = hashlib.sha256(raw).hexdigest(), raw
-        proc.tr_result = result
-        return sess
-
 
     def check(self, prompt, round_no, kept, checkers, wt_repos, wanted):
         """One check of the heads of the worktrees: an acceptance and a review session where no kept verdict of this
@@ -1850,14 +1765,9 @@ def wait_for_reset(sessions, aborted):
 
 
 def limit_wait(text, now=None):
-    """Seconds until a usage limit named in an error text resets, 0 if the text names no time of day. Claude Code names
-    the time of day, Codex the time of day or a date with it."""
+    """Seconds until a usage limit named in an error text resets, 0 if the text names no time of day."""
     now = now or datetime.datetime.now()
-    dated = re.search(r"limit.*again at ([A-Z][a-z]{2} \d{1,2})(?:st|nd|rd|th), (\d{4} \d{1,2}:\d{2} [AP]M)", text)
-    if dated:
-        reset = datetime.datetime.strptime(" ".join(dated.groups()), "%b %d %Y %I:%M %p")
-        return max(int((reset - now).total_seconds()), 0) + 120
-    m = re.search(r"limit.*(?:resets|again at) (\d{1,2})(?::(\d{2}))?\s*(am|pm)", text, re.I)
+    m = re.search(r"limit.*resets (\d{1,2})(?::(\d{2}))?\s*(am|pm)", text, re.I)
     if not m:
         return 0
     hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
@@ -1896,48 +1806,6 @@ def fill(clean, wt):
     """Index and files of the checkout `wt` as its HEAD holds them. Returns '' or what git says."""
     at, env = at_checkout(clean, wt)
     return clean_git(at, "--work-tree=" + wt, "reset", "-q", "--hard", env=env)[0]
-
-
-def work_checkouts(run, wt_repos):
-    """A checkout of every repo of the ticket under a new folder of the run, for one session of a worker in a sandbox. The
-    worktrees of the ticket stay out of its reach, so what the checkers, the gate and the merge read or run is the commit,
-    whatever a process of the worker that runs on does in its own checkout."""
-    root = os.path.realpath(tempfile.mkdtemp(prefix=WORK, dir=run))
-    for name, _, wt in wt_repos:
-        fresh = os.path.join(root, name)
-        with borrowed(wt) as clean:
-            failed = check_out(clean, wt, fresh, "--force", fresh, git(wt, "rev-parse", "--abbrev-ref", "HEAD"))
-        if failed:
-            die("No checkout of %s for the worker: %s" % (name, failed), 4, "worktree")
-    return [(name, cfg, os.path.join(root, name)) for name, cfg, _ in wt_repos]
-
-
-def take_over(project, c, work, wt_repos, commit):
-    """`commit` makes the commit of the ticket branch from the checkouts of the worker; the worktrees of the ticket then
-    take its files and the checkouts go. ValueError before any commit when a worktree changed since the worker started."""
-    unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
-    if unsaved:
-        raise ValueError("Uncommitted changes appeared in the worktree of %s" % ", ".join(unsaved))
-    try:
-        commit()
-    finally:
-        for name, _, wt in wt_repos:
-            with borrowed(wt) as clean:
-                failed = fill(clean, wt)
-            if failed:
-                die("The worktree of %s does not take the commit of the worker: %s" % (name, failed), 4, "worktree")
-    drop_work(wt_repos, os.path.dirname(work[0][2]))
-
-
-def drop_old_work(run, wt_repos):
-    for root in glob.glob(os.path.join(run, WORK + "*")):
-        drop_work(wt_repos, root)
-
-
-def drop_work(wt_repos, root):
-    for name, _, wt in wt_repos:
-        remove_worktree(wt, os.path.join(root, name))
-    shutil.rmtree(root, ignore_errors=True)
 
 
 def align_with_main(wt, main):
@@ -2231,13 +2099,7 @@ def preflight(sessions, t, run, ptr, model, effort):
             os.remove(path)
         proc = sessions.start(PREFLIGHT.format(**ptr), AGENTS[1], model, effort=effort, session_role="preflight")
         error = sessions.finish(proc, "preflight", 0)
-        if proc.tr_provider == "codex":
-            if error:
-                raise SessionAborted(error, sessions)
-            verdict = proc.tr_result
-            if [item["n"] for item in verdict["criteria"]] != list(range(1, len(acceptance_items(t)) + 1)):
-                raise SessionAborted("Codex preflight did not cover every acceptance criterion in order", sessions)
-        elif error:
+        if error:
             return []
         else:
             verdict = load_json(path) or {}
@@ -2513,14 +2375,7 @@ def run_refusals(project, c, t, model):
     choices = session_choices(t, c, model, project)
     yield from unlisted_refusals(c, [chosen for chosen, _ in choices])
     for chosen, effort in choices:
-        provider = c.get("models", {}).get(chosen, {}).get("provider", "claude")
-        if provider == "codex" and not effort:
-            yield "Brief of %s: a role on the Codex model %s needs an effort level" % (t["id"], chosen), "brief", []
-        elif provider == "codex":
-            problem = codex_choice_problem(c, project, chosen, effort)
-            if problem:
-                yield "Brief of %s: %s" % (t["id"], problem), "brief", []
-        elif effort and effort not in CLAUDE_EFFORTS:
+        if effort and effort not in CLAUDE_EFFORTS:
             yield ("Brief of %s: Claude Code takes no effort level '%s' (%s); it takes %s" % (
                 t["id"], effort, chosen, ", ".join(CLAUDE_EFFORTS)), "brief", [])
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
@@ -2537,20 +2392,6 @@ def run_refusals(project, c, t, model):
             yield problem, "", []
     yield from forbidden_refusals(c, t.get("proof"), c.get("runner_hours"), *[cfg.get("check") for _, cfg, _ in repos],
                                   *[resource_command(c, name, "start") for name in lock_names(t, c)])
-
-
-def codex_choice_problem(c, project, model, effort):
-    """Why the Codex CLI cannot run the model at the effort, read from the model catalog it bundles as its launch reads it,
-    or None."""
-    from codex_guard import compact_limit
-
-    try:
-        compact_limit(session_provider(c, model)[1], model, effort, project, session_environment(os.environ))
-    except ValueError as error:
-        return str(error)
-    except (OSError, subprocess.SubprocessError):
-        return "the Codex CLI could not list its models"
-    return None
 
 
 def input_refusals(project, t):
@@ -2631,7 +2472,7 @@ def start_ticket(a, ctx):
     if restart:
         add_lines(os.path.join(run, "brief.md"), restart)
     ptr = pointers(project, c, t, wt_repos, main)
-    sessions = Sessions(wt_of[repos[0][0]], project, run, cfgs, c, worktrees=[path for _, _, path in wt_repos])
+    sessions = Sessions(wt_of[repos[0][0]], project, run, cfgs, c)
     sid = str(uuid.uuid4())
     started = time.time()
     res, problems, findings, crit, failed, round_no, aborted = {}, ["not run"], [], [], [], 0, ""
@@ -2670,35 +2511,13 @@ def start_ticket(a, ctx):
             AGAIN.format(round=round_no, problems="\n".join("- " + p for p in problems), **ptr)
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
-        work, own_checkouts = wt_repos, session_provider(c, worker)[0] == "codex"
-        if own_checkouts:
-            unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
-            if unsaved:
-                die("Uncommitted changes in %s: a Codex worker starts from the commit and would not see them. Commit "
-                    "them, or drop them when a run was killed while it took over a commit" % ", ".join(unsaved), 4, "repo-state", unsaved)
-        drop_old_work(run, wt_repos)
-        if own_checkouts:
-            work = work_checkouts(run, wt_repos)
-            for (_, _, wt), (_, _, own) in zip(wt_repos, work):
-                prompt = prompt.replace(wt, own)
-        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort, worktrees=[path for _, _, path in work])
+        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if aborted:
             break
         res = load_json(os.path.join(run, "result.json")) or res
         if res.get("status") == "blocked":
             break
-        if proc.tr_provider == "codex":
-            from codex_worktree import finalize
-
-            try:
-                take_over(project, c, work, wt_repos, lambda: finalize(work, project, t["id"], res, commit_files))
-            except ValueError as error:
-                why = "%s. The files of the worker stay in %s until the next start" % (str(error).rstrip("."), os.path.dirname(work[0][2]))
-                res = {"status": "blocked", "summary": why}
-                write_session_result(os.path.join(run, "result.json"), json.dumps(res, indent=2) + "\n")
-                write_session_result(os.path.join(run, "blocker.md"), why + "\n")
-                break
         wip = [name for name, _, path in wt_repos if dirty(path, project, c)]
         if wip:
             problems, cause = ["uncommitted changes in " + ", ".join(wip)], ["none"]
@@ -3778,8 +3597,7 @@ def recheck(project, c, t, run, wt_of, rounds):
     _, *checkers = session_choices(t, c, project=project)
     refuse_unlisted(c, (model for model, _ in checkers))
     wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in ticket_repos(t, c, project)]
-    sessions = Sessions(wt_repos[0][2], project, run, [cfg for _, cfg, _ in wt_repos], c, recheck=True,
-                        worktrees=[path for _, _, path in wt_repos])
+    sessions = Sessions(wt_repos[0][2], project, run, [cfg for _, cfg, _ in wt_repos], c, recheck=True)
     round_no = int(rounds) if str(rounds).isdigit() else 1
     ptr = pointers(project, c, t, wt_repos, "origin/" + c.get("main_branch", "main"))
     started = time.time()
@@ -5793,10 +5611,7 @@ def cmd_qa(a):
         die("The contract says qa: %s; a QA pass runs only with qa: batch" % c["qa"], 4)
     if not a.model:
         die("ar qa needs --model: the master names the calibrated model", 4)
-    provider, cli = session_provider(c, a.model)
-    if provider != "claude":
-        die("Model '%s' is a %s model: its sessions run with the network closed and cannot reach a site (agentic-ticket-format.md, "
-            "section `ar qa`, known limits); name a Claude model" % (a.model, provider), 4, "model-not-listed", [a.model])
+    refuse_unlisted(c, (a.model,))
     stories = qa_stories(project)
     scope, ids = qa_scope(a.scope, stories)
     origins = qa_origins(a.hosts.split(","))
