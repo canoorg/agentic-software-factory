@@ -33,7 +33,7 @@ A Codex role always needs an effort level. The [Codex session contract](skills/a
 | | Claude Code | Codex CLI |
 |---|---|---|
 | Writes | the worker edits and commits | the worker edits, the runner commits the files it declared |
-| Boundary | guard hook on every shell command | the same guard as a hook, and the sandbox of the CLI: checkers read-only, no network |
+| Boundary | guard hook on every shell command | the sandbox of the CLI: home closed, no network, checkers read-only; the guard hook on top |
 | Cost | dollars as reported by the CLI | tokens only, dollars are named "not reported" |
 
 Offline proofs, without a model call: `test_mixed_run.py` runs whole tickets with both providers mixed, `prove_codex_cli.py` runs all four roles with the real Codex CLI against a local stand-in for the model. Run the second one again before raising the pinned version. On Linux the Codex sandbox needs `bubblewrap` and the right to create user namespaces, which a default Docker container does not have.

@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import uuid
 
@@ -40,15 +41,26 @@ OUTPUT_INSTRUCTIONS = {
 }
 
 
+RESET = re.compile(r"try again at ((?:[A-Z][a-z]{2} \d{1,2}(?:st|nd|rd|th), \d{4} )?\d{1,2}:\d{2} [AP]M)", re.I)
 PRINCIPLES = "Read ~/.claude/PRINCIPLES.md completely before anything else. It holds the rules of this installation.\n\n"
 
 
+def permissions(role, home, readable):
+    """The boundary of a Codex role is the sandbox of the CLI: its hook does not see what is typed into a running shell.
+    The system is readable, the home is closed but for the paths named, and only a worker writes, in its worktrees."""
+    rules = {":root": "read", home: "deny", "/run": "deny"}
+    rules.update({path: "read" for path in readable})
+    rules[":workspace_roots"] = "write" if role == "worker" else "read"
+    present = {path: rule for path, rule in rules.items() if path.startswith(":") or os.path.exists(path)}
+    table = ",".join("%s=%s" % (json.dumps(path), json.dumps(rule)) for path, rule in present.items())
+    return ["-c", 'default_permissions="factory"', "-c", "permissions.factory.filesystem={%s}" % table,
+            "-c", "permissions.factory.network.enabled=false", "-c", "agents.enabled=false"]
+
+
 def command(cli, model, effort, role, worktrees, schema_path):
-    worker = role == "worker"
-    cmd = [cli, "--ask-for-approval", "never", "exec", "--json", "--ephemeral", "--sandbox",
-           "workspace-write" if worker else "read-only", "--model", model, "-c",
+    cmd = [cli, "--ask-for-approval", "never", "exec", "--json", "--ephemeral", "--model", model, "-c",
            "model_reasoning_effort=" + json.dumps(effort), "--output-schema", schema_path]
-    if worker:
+    if role == "worker":
         for path in worktrees[1:]:
             cmd.extend(("--add-dir", path))
     return cmd
@@ -150,6 +162,9 @@ def failure_message(events, returncode):
         error = event.get("error") if event["type"] == "turn.failed" else event
         if isinstance(error, dict) and isinstance(error.get("message"), str):
             message = error["message"].lower()
+            reset = RESET.search(error["message"])
+            if "usage limit" in message and reset:
+                return "Codex: Usage limit, try again at " + reset.group(1)
             for phrase in ("service unavailable", "rate limit", "usage limit", "authentication"):
                 if phrase in message:
                     return "Codex: " + phrase.capitalize()

@@ -13,7 +13,7 @@ CLI_VERSION = 'codex-cli 0.177.4'
 HOOK = """hooks.PreToolUse=[{matcher="Bash",hooks=[{type="command",command='exec "$AGENTIC_RUN_PYTHON" -I "$AGENTIC_RUN_GUARD"',timeout=10,onFailure="block"}]}]"""
 TRUST = ('hooks.state={"/<session-flags>/config.toml:pre_tool_use:0:0"='
          '{trusted_hash="sha256:e85101b71866817e333bb778f5b83d156d699cd955f3376c71a56792320d2353"}}')
-DENIED = [r'^(?:claude|security|secret-tool|codex)\b', r'\bagentic-push-ticket\.py\b', r'\bgit\s+push\b']
+DENIED = [r'^(?:claude|security|secret-tool|codex)\b', r'\bagentic-push-ticket\.py\b', r'\bgit\b[^|;&\n]*\bpush\b']
 
 
 def policy(env):
@@ -48,8 +48,8 @@ def configure(env, cwd, cli, model):
         raise ValueError('The command guard requires ' + CLI_VERSION)
     limit = compact_limit(cli, model, cwd, env)
     return ['--ignore-user-config', '-c', f'model_auto_compact_token_limit={limit}',
-            '--enable', 'hooks', '-c', 'approval_policy="never"', '-c', HOOK, '-c', TRUST,
-            '-c', 'sandbox_workspace_write.network_access=false', '-c', 'web_search="disabled"',
+            '--enable', 'hooks', '--disable', 'plugins', '--disable', 'apps', '-c', 'approval_policy="never"', '-c', HOOK, '-c', TRUST,
+            '-c', 'web_search="disabled"',
             '-c', 'allow_login_shell=false', '-c', 'shell_environment_policy.inherit="core"']
 
 

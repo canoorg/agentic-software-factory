@@ -115,7 +115,9 @@ The isolated CLI ignores user configuration. For every role the runner reads the
 
 The worker can edit ticket worktrees. It returns an explicit list of changed files per repository in `result.files`. The runner checks the named worktrees, repository identities, branches and exact paths before committing. For repositories with `merge: request`, the runner uses the existing ticket push wrapper. Starting such a ticket can trigger a real pipeline. Obtain any required approval before starting.
 
-Preflight, acceptance and review run read-only. Report checks blocked by the sandbox as unproven. Shell network access is disabled. The pinned CLI loads a session-specific PreToolUse hook for Bash with a trusted definition hash. The hook checks command text and does not provide complete isolation from scripts or file reads. Keep sensitive data outside the session's reach. The Claude desktop watchdog, Claude plugins and session resume are unavailable here.
+The boundary of a Codex role is the sandbox of the CLI, not the hook: the hook sees a command that starts, and never what is typed into a shell that already runs (`write_stdin`, read on 0.177.4). So the sandbox closes the home directory and the network. Readable are the system, the project, `PRINCIPLES.md` and the skills of this installation, and the toolchain paths the global defaults name under `providers.codex.reads`. Only a worker writes, in its worktrees; the temporary directory is writable for every role. Sub-agents, plugins and apps are off. The guard hook still refuses a forbidden command that is started directly. `prove_codex_cli.py` shows both with the real CLI.
+
+What a Codex role cannot do follows from that. It installs no dependency and reads no pipeline, and a checker runs no check that writes into the worktree: name a Claude model for the acceptance of a ticket whose criteria need a build, or for a worker that needs the network. A usage limit of Codex is waited for like one of Claude Code when it resets within six hours; otherwise the ticket ends aborted and open.
 
 ## Claude Code sessions
 

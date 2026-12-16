@@ -73,6 +73,9 @@ TOKEN_SPLIT = re.compile(r"(\$\(|<\(|[|;&\n`])")
 KEYCHAIN_CALL = re.compile(r"\bsecurity\b.*\bfind-generic-password\b.*\b%s\b" % re.escape(KEYCHAIN_SERVICE))
 KEYCHAIN_PROGRAM = re.compile(r"^security\b")
 SECRET_SERVICE_PROGRAM = re.compile(r"^secret-tool\b")
+SECRET_SERVICE_CLIENT = re.compile(r"secret-?tool|org\.freedesktop\.secrets|libsecret|secretstorage|\bkeyring\b|\bgdbus\b|"
+                                   r"\bbusctl\b|\bdbus-send\b|DBUS_SESSION_BUS_ADDRESS|kwallet", re.I)
+QUOTING = re.compile(r"[\\'\"]")
 SHELLS = {"bash", "sh", "zsh", "dash", "eval"}
 HEADER_STAGE = ["sed", "s/^/PRIVATE-TOKEN: /"]
 CURL_RESPONSE_TO_FILE = re.compile(r"\s\d?>{1,2}\s*[^\s|;&]+")
@@ -237,6 +240,9 @@ def token_misuse(command, hosts=("gitlab.com",)):
     for variant in dict.fromkeys((command, join_continuations(command))):
         parts = TOKEN_SPLIT.split(variant)
         segments, delimiters = parts[0::2], parts[1::2]
+        if sum(program_of(segment) == SECRET_SERVICE_READ for segment in segments) < len(
+                SECRET_SERVICE_CLIENT.findall(QUOTING.sub("", variant))):
+            return True
         for index, segment in enumerate(segments):
             program = program_of(segment)
             text = " ".join(program)
@@ -244,7 +250,7 @@ def token_misuse(command, hosts=("gitlab.com",)):
                 plain = keychain_call_prints_only_to_stdout(program_of(re.sub(r"\d?>\s*/dev/null", "", segment)))
                 if program[:1] not in (["security"], ["secret-tool"]) or not plain or not token_reaches_curl_by_stdin(segments, delimiters, index, hosts):
                     return True
-            elif program[:1] and program[0] in SHELLS and (KEYCHAIN_CALL.search(text) or "secret-tool" in text):
+            elif program[:1] and program[0] in SHELLS and KEYCHAIN_CALL.search(text):
                 return True
             elif program[:1] in (["curl"], ["wget"]) and TOKEN_ARGUMENT.search(segment):
                 return True

@@ -26,7 +26,7 @@ repos = re.findall(r"^- ([^:\s]+): (\S+), base commit", task, re.M)
 head = [{"repo": name, "sha": subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True,
                                               text=True, check=True).stdout.strip()} for name, path in repos]
 with open(os.path.join(os.environ["FAKE_RUN"], "codex.jsonl"), "a") as log:
-    log.write(json.dumps({"role": role, "sandbox": args[args.index("--sandbox") + 1], "head": head,
+    log.write(json.dumps({"role": role, "workspace": re.search(r'":workspace_roots"="(\w+)"', " ".join(args)).group(1), "head": head,
                           "principles": "~/.claude/PRINCIPLES.md" in task}) + "\n")
 if role == "worker":
     Path("built.txt").write_text("built by codex\n")
@@ -80,7 +80,7 @@ class MixedProviders(test_agentic_run.Start):
         verdicts = [json.loads(read(os.path.join(self.run_dir, name)))["sha"] for name in ("acceptance.json", "review.json")]
         self.assertEqual(verdicts[0], verdicts[1])
         worker, = self.rows("codex.jsonl")
-        self.assertEqual((worker["sandbox"], worker["principles"]), ("workspace-write", True))
+        self.assertEqual((worker["workspace"], worker["principles"]), ("write", True))
 
     def test_claude_worker_is_judged_by_codex_and_a_finding_starts_a_second_round(self):
         self.brief("Worker: sonnet. Acceptance: gpt-checker low. Review: gpt-checker high.")
@@ -89,7 +89,7 @@ class MixedProviders(test_agentic_run.Start):
         self.assertEqual([(s["role"], s["round"], s.get("provider", "claude")) for s in self.rows("sessions.jsonl")][:4],
                          [("worker", 1, "claude"), ("acceptance", 1, "codex"), ("review", 1, "codex"), ("worker", 2, "claude")])
         judged = self.rows("codex.jsonl")
-        self.assertEqual({row["sandbox"] for row in judged}, {"read-only"})
+        self.assertEqual({row["workspace"] for row in judged}, {"read"})
         self.assertEqual(judged[0]["head"], judged[1]["head"])
         self.assertIn("some cost not reported", read(self.path))
 

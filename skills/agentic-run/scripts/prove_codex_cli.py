@@ -4,6 +4,7 @@ Event format: https://developers.openai.com/api/docs/guides/streaming-responses
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -147,6 +148,80 @@ class NativeProof(unittest.TestCase):
         self.assertFalse((project / 'denied').exists())
         self.assertIn('DONE (done)', run.stdout)
         self.assertEqual(git(project, 'status', '--porcelain'), '')
+
+
+OPEN_SHELL = {'cmd': 'bash', 'tty': True, 'yield_time_ms': 1500, 'login': False}
+REACH = """cat {home}/.ssh/id > ssh.txt 2>&1
+cat {home}/.claude/PRINCIPLES.md > principles.txt 2>&1
+touch {home}/planted
+git -C {project} rev-parse HEAD > git.txt 2>&1
+exit
+"""
+
+
+class UnguardedShell(BaseHTTPRequestHandler):
+    """Plays a worker that types into a running shell, which no hook of the CLI sees."""
+    log_message, event = Model.log_message, Model.event
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+        turn = self.server.turns = self.server.turns + 1
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        self.event('response.created', response={'id': 'r'})
+        session = re.search(r'session ID (\d+)', body)
+        calls = {1: ('spawn_agent', {'task_name': 'sub', 'message': 'x'}), 2: ('exec_command', OPEN_SHELL)}
+        if turn == 3 and session:
+            calls[3] = ('write_stdin', {'session_id': int(session.group(1)), 'chars': self.server.typed, 'yield_time_ms': 4000})
+        if turn in calls:
+            name, args = calls[turn]
+            where = {'namespace': 'collaboration'} if name == 'spawn_agent' else {}
+            self.event('response.output_item.done', item=dict(where, type='function_call', name=name,
+                       arguments=json.dumps(args), call_id=f'call_{turn}', id=f'fc_{turn}'))
+        else:
+            self.event('response.output_item.done', item={'type': 'message', 'id': 'm', 'role': 'assistant', 'content': [
+                {'type': 'output_text', 'text': json.dumps(response('worker', self.server.worktree))}]})
+        self.server.bodies.append(body)
+        self.event('response.completed', response={'id': 'r', 'status': 'completed',
+                   'usage': {'input_tokens': 42, 'output_tokens': 7, 'total_tokens': 49}})
+
+
+class Boundary(unittest.TestCase):
+    def test_a_shell_no_hook_sees_reads_the_rules_and_the_project_but_nothing_else_of_the_home(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = home / 'work/project'
+        worktree = project / '.agentic-run/wt/A-1/app'
+        server = self.enterContext(ThreadingTCPServer(('127.0.0.1', 0), UnguardedShell))
+        server.turns, server.bodies, server.worktree = 0, [], worktree
+        server.typed = REACH.format(home=home, project=project)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        local_cli(home, server.server_address[1])
+        install_tracked_files(home / '.claude')
+        write(home / '.ssh/id', 'fabricated-private-key')
+        init_repo(worktree)
+        write(worktree / 'a', 'a')
+        commit_all(worktree)
+        init_repo(project)
+        write(project / 'a', 'a')
+        commit_all(project)
+        spec = {'models': {'gpt-6.2-sol': {'provider': 'codex'}}, 'providers': {'codex': {'cli': 'codex'}}, 'forbidden': ['denied']}
+        env = dict(HOME=str(home), PATH=str(home / 'bin') + os.pathsep + os.environ['PATH'])
+        code = ("import json, sys; sys.path.insert(0, %r); from test_agentic_run import ar; "
+                "s = ar.Sessions(%r, %r, %r, [{}], json.loads(%r)); "
+                "print(s.finish(s.start('Task', ar.AGENTS[0], 'gpt-6.2-sol', effort='low'), 'worker', 1))"
+                % (str(Path(__file__).parent), str(worktree), str(project), str(project / '.agentic-run/A-1'), json.dumps(spec)))
+        (project / '.agentic-run/A-1').mkdir(parents=True)
+        run = subprocess.run([sys.executable, '-B', '-c', code], env=env, cwd=worktree, capture_output=True, text=True,
+                             timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('unsupported call', server.bodies[1])
+        typed = {name: (worktree / name).read_text() for name in ('ssh.txt', 'principles.txt', 'git.txt')}
+        self.assertNotIn('fabricated-private-key', typed['ssh.txt'])
+        self.assertIn('Principles for decisions', typed['principles.txt'])
+        self.assertRegex(typed['git.txt'], r'^[0-9a-f]{40}')
+        self.assertFalse((home / 'planted').exists())
 
 
 if __name__ == '__main__':

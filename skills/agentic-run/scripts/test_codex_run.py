@@ -136,7 +136,8 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         args = invocation["args"]
         self.assertEqual(error, "")
         self.assertEqual(args[:5], ["--ask-for-approval", "never", "exec", "--json", "--ephemeral"])
-        self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
+        self.assertEqual(self.filesystem(args)[":workspace_roots"], "write")
+        self.assertIn("permissions.factory.network.enabled=false", args)
         self.assertEqual(args[args.index("--add-dir") + 1], str(self.other_worktree))
         self.assertEqual(args.count("--add-dir"), 1)
         self.assertEqual(args[args.index("--model") + 1], MODELS[0])
@@ -154,9 +155,28 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         proc, error, invocation = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
         args = invocation["args"]
         self.assertEqual(error, "")
-        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertEqual(self.filesystem(args)[":workspace_roots"], "read")
         self.assertNotIn("--add-dir", args)
         self.assertEqual(ar.parsed(proc.tr_verdict), ACCEPTANCE)
+
+    def filesystem(self, args):
+        prefix = "permissions.factory.filesystem={"
+        table, = [arg[len(prefix):-1] for arg in args if arg.startswith(prefix)]
+        return dict(json.loads("[%s]" % pair.replace("=", ",", 1)) for pair in table.split(","))
+
+    def test_the_home_is_closed_but_for_the_project_the_rules_and_the_toolchains_the_defaults_name(self):
+        self.serve(ACCEPTANCE_WIRE)
+        home = self.root.resolve()
+        (home / "toolchain").mkdir()
+        (home / ".claude" / "skills").mkdir()
+        (home / ".claude" / "PRINCIPLES.md").write_text("rules", encoding="utf-8")
+        self.config["providers"]["codex"]["reads"] = ["~/toolchain", "~/absent"]
+        _, _, invocation = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
+        rules = self.filesystem(invocation["args"])
+        self.assertEqual(rules.pop(str(home)), "deny")
+        self.assertEqual({path for path, rule in rules.items() if path.startswith(str(home)) and rule == "read"},
+                         {str(home / path) for path in ("project", "toolchain", ".claude/skills", ".claude/PRINCIPLES.md")})
+        self.assertNotIn("write", rules.values())
 
     def test_codex_usage_does_not_invent_dollars_or_a_resolved_model(self):
         self.serve(WORKER)
@@ -196,6 +216,22 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         _, error, _ = self.execute(self.sessions(), ar.AGENTS[0], "worker")
         self.assertNotIn("planted-private-data", error)
         self.assertNotIn("planted-private-data", (self.run_dir / "sessions-raw.jsonl").read_text(encoding="utf-8"))
+
+    def test_a_usage_limit_keeps_its_reset_time_and_is_marked_for_the_wait(self):
+        for said, kept in (("Visit https://chatgpt.com/settings/usage or try again at Dec 22nd, 2026 7:00 AM.", "Dec 22nd, 2026 7:00 AM"),
+                           ("Try again at 3:05 PM. planted-private-data", "3:05 PM")):
+            with self.subTest(said):
+                self.serve(WORKER, {"type": "turn.failed", "error": {"message": "You\u2019ve hit your usage limit. " + said}}, exit_code=1)
+                sessions = self.sessions()
+                _, error, _ = self.execute(sessions, ar.AGENTS[0], "worker")
+                self.assertEqual(error, "Codex: Usage limit, try again at " + kept)
+                self.assertEqual(sessions.limited, ("worker", 1))
+
+    def test_the_reset_time_of_codex_is_read_with_and_without_a_date(self):
+        now = ar.datetime.datetime(2026, 12, 22, 5, 0)
+        self.assertEqual(ar.limit_wait("Codex: Usage limit, try again at Dec 22nd, 2026 7:00 AM", now), 2 * 3600 + 120)
+        self.assertEqual(ar.limit_wait("Codex: Usage limit, try again at 7:30 AM", now), int(2.5 * 3600) + 120)
+        self.assertEqual(ar.limit_wait("Codex: Usage limit, try again at Dec 1st, 2026 7:00 AM", now), 120)
 
     def test_wrong_criterion_type_cannot_be_interpreted_as_a_pass(self):
         self.serve(dict(ACCEPTANCE_WIRE, criteria=[dict(ACCEPTANCE["criteria"][0], passed="false")]))

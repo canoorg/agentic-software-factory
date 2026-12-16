@@ -980,6 +980,12 @@ def refuse_unlisted(c, models):
                 "codex-resume-unavailable", [model])
 
 
+def refuse_codex_without_effort(c, tid, choices):
+    for model, effort in choices:
+        if c.get("models", {}).get(model, {}).get("provider") == "codex" and not effort:
+            die("Brief of %s: a role on the Codex model %s needs an effort level" % (tid, model), 4, "brief")
+
+
 def over_budget(c, effort, usd):
     """True when the cost is more than overrun_factor times the budget of the effort; never without both."""
     budget, factor = c.get("budget_usd", {}).get(effort), c.get("overrun_factor")
@@ -1171,8 +1177,9 @@ def cmd_check(a):
         if ok is False:
             bad.append(what)
 
-    for provider, settings in sorted((c.get("providers") or {"claude": {"cli": "claude"}}).items()):
-        row(bool(shutil.which(settings.get("cli", ""))), provider + " CLI")
+    providers = c.get("providers") or {"claude": {"cli": "claude"}}
+    installed = [name for name in sorted(providers) if shutil.which(providers[name].get("cli", ""))]
+    row(bool(installed), "CLI of a provider", "installed: " + (", ".join(installed) or "none of " + ", ".join(sorted(providers))))
     for agent in AGENTS:
         row(os.path.isfile(os.path.join(HOME, ".claude", "agents", agent + ".md")), "Agent " + agent)
     row(len(load_tickets(project, c)) > 0, "Tickets readable")
@@ -1380,6 +1387,14 @@ class Sessions:
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
+    def codex_reads(self):
+        """What of the home a Codex session may read: the project, the rules of the installation, and the toolchains the
+        global defaults name for the provider."""
+        installation = os.path.join(HOME, ".claude")
+        named = self.c.get("providers", {}).get("codex", {}).get("reads", [])
+        return [os.path.realpath(os.path.expanduser(path)) for path in [
+            self.project, os.path.join(installation, "PRINCIPLES.md"), os.path.join(installation, "skills"), *named]]
+
     def start_codex(self, cli, prompt, agent, model, effort, role, env):
         from codex_guard import configure
 
@@ -1394,6 +1409,7 @@ class Sessions:
                 schema_path = schema.name
                 json.dump(codex_session.SCHEMAS[role], schema)
             cmd = codex_session.command(cli, model, effort, role, self.worktrees, schema_path)
+            cmd += codex_session.permissions(role, os.path.realpath(HOME), self.codex_reads())
             proc = subprocess.Popen(cmd + flags + ["--", task], cwd=self.cwd, env=env, text=True,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             proc.tr_schema = schema_path
@@ -1533,11 +1549,16 @@ def wait_for_reset(sessions, aborted):
 
 
 def limit_wait(text, now=None):
-    """Seconds until a usage limit named in an error text resets, 0 if the text names no time of day."""
-    m = re.search(r"limit.*resets (\d{1,2})(?::(\d{2}))?\s*(am|pm)", text, re.I)
+    """Seconds until a usage limit named in an error text resets, 0 if the text names no time of day. Claude Code names
+    the time of day, Codex the time of day or a date with it."""
+    now = now or datetime.datetime.now()
+    dated = re.search(r"limit.*again at ([A-Z][a-z]{2} \d{1,2})(?:st|nd|rd|th), (\d{4} \d{1,2}:\d{2} [AP]M)", text)
+    if dated:
+        reset = datetime.datetime.strptime(" ".join(dated.groups()), "%b %d %Y %I:%M %p")
+        return max(int((reset - now).total_seconds()), 0) + 120
+    m = re.search(r"limit.*(?:resets|again at) (\d{1,2})(?::(\d{2}))?\s*(am|pm)", text, re.I)
     if not m:
         return 0
-    now = now or datetime.datetime.now()
     hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
     reset = now.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
     if reset <= now:
@@ -2095,6 +2116,7 @@ def start_ticket(a, ctx):
             "brief")
     (worker, worker_effort), *checkers = session_choices(t, c, a.model, project)
     refuse_unlisted(c, (worker, *(model for model, _ in checkers)))
+    refuse_codex_without_effort(c, t["id"], ((worker, worker_effort), *checkers))
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
         die("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]), 4,
             "no-check", [t["id"]])

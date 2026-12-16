@@ -12,7 +12,8 @@
     },
     "codex": {
       "cli": "codex",
-      "session": "codex exec --json --ephemeral --model <model> <role instructions and task>"
+      "session": "codex exec --json --ephemeral --model <model> <role instructions and task>",
+      "reads": ["~/.nvm/versions", "~/.sdkman/candidates", "~/.m2/repository"]
     }
   },
   "models": {
