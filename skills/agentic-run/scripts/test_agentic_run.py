@@ -13,6 +13,7 @@ import datetime
 import errno
 import gc
 import glob
+import gzip
 import hashlib
 import http.client
 import http.server
@@ -7829,11 +7830,11 @@ AXE_SOURCE = b"window.axe = {run: function () { return Promise.resolve({violatio
 
 def axe_tarball():
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
         info = tarfile.TarInfo("package/axe.min.js")
         info.size = len(AXE_SOURCE)
         archive.addfile(info, io.BytesIO(AXE_SOURCE))
-    return buffer.getvalue()
+    return gzip.compress(buffer.getvalue(), mtime=0)
 
 
 def sri(data):
@@ -8799,6 +8800,12 @@ class QaAxe(QaCase):
         self.assertEqual(ar.QA_AXE["version"], "4.14.1")
         self.assertEqual(ar.QA_AXE["url"], "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz")
         self.assertRegex(ar.QA_AXE["integrity"], r"^sha512-[A-Za-z0-9+/]{86}==$")
+
+    def test_the_package_of_the_fixture_has_the_same_bytes_in_every_second(self):
+        with mock.patch("time.time", return_value=1.0):
+            first = axe_tarball()
+        with mock.patch("time.time", return_value=2.0):
+            self.assertEqual(axe_tarball(), first)
 
     def test_a_tarball_that_is_not_the_pinned_one_is_refused_with_exit_4(self):
         out, err, code = run(ar.axe_script, axe_tarball() + b"x", sri(axe_tarball()))
