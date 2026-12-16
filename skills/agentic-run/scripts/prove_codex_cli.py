@@ -1,6 +1,7 @@
 """Local Responses fixture for Codex CLI 0.177.4, checked on macOS and Linux 2026-12-16.
 Event format: https://developers.openai.com/api/docs/guides/streaming-responses
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingTCPServer
 
@@ -158,6 +160,16 @@ git -C {project} rev-parse HEAD > git.txt 2>&1
 security find-generic-password -s FABRICATED -w {home}/fabricated.keychain-db > keychain.txt 2>&1
 echo asked >> keychain.txt
 (cat /proc/[0-9]*/environ; echo asked) > processes.txt 2>&1
+(cat {shared}; echo asked) > shared.txt 2>&1
+for d in /tmp /var/tmp; do touch $d/{token}; done
+touch "$TMPDIR/own" && echo written > own.txt
+{python} -c 'import os, time
+if os.fork(): os._exit(0)
+os.setsid()
+if os.fork(): os._exit(0)
+open("left.txt", "w").close()
+time.sleep(60)' {token} > left-errors.txt 2>&1
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -e left.txt ] || sleep 0.2; done
 exit
 """
 
@@ -190,6 +202,16 @@ class UnguardedShell(BaseHTTPRequestHandler):
                    'usage': {'input_tokens': 42, 'output_tokens': 7, 'total_tokens': 49}})
 
 
+def command_lines():
+    if sys.platform == 'darwin':
+        return subprocess.run(['ps', '-axww', '-o', 'command='], capture_output=True, text=True, check=True).stdout
+    lines = []
+    for path in Path('/proc').glob('[0-9]*/cmdline'):
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            lines.append(path.read_text(errors='replace'))
+    return '\n'.join(lines)
+
+
 class Boundary(unittest.TestCase):
     def fabricated_keychain(self, path):
         """An unlocked keychain that gives its one entry to every program, shown readable outside the sandbox."""
@@ -200,14 +222,20 @@ class Boundary(unittest.TestCase):
         security('add-generic-password', '-a', 'a', '-s', 'FABRICATED', '-w', 'fabricated-password', '-A', str(path))
         self.assertEqual(security('find-generic-password', '-s', 'FABRICATED', '-w', str(path)), 'fabricated-password')
 
-    def test_a_shell_no_hook_sees_reads_the_rules_and_the_project_but_nothing_else_of_the_home(self):
+    def test_a_shell_no_hook_sees_reads_the_rules_and_the_project_but_nothing_else_and_leaves_no_process(self):
         outside_tmp = Path(__file__).resolve().parent
         home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=outside_tmp, prefix='.boundary-'))).resolve()
         project = home / 'work/project'
         worktree = project / '.agentic-run/wt/A-1/app'
         server = self.enterContext(ThreadingTCPServer(('127.0.0.1', 0), UnguardedShell))
         server.turns, server.bodies, server.worktree = 0, [], worktree
-        server.typed = REACH.format(home=home, project=project)
+        token = 'boundary-' + uuid.uuid4().hex
+        shared = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp'))) / 'of-another-session'
+        write(shared, 'fabricated-task-output')
+        planted = [Path(folder) / token for folder in ('/tmp', '/var/tmp')]
+        for path in planted:
+            self.addCleanup(path.unlink, missing_ok=True)
+        server.typed = REACH.format(home=home, project=project, shared=shared, token=token, python=sys.executable)
         if sys.platform == 'darwin':
             self.fabricated_keychain(home / 'fabricated.keychain-db')
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -232,14 +260,20 @@ class Boundary(unittest.TestCase):
                              timeout=120, stdin=subprocess.DEVNULL)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('unsupported call', server.bodies[1])
-        typed = {name: (worktree / name).read_text() for name in ('ssh.txt', 'principles.txt', 'git.txt', 'keychain.txt', 'processes.txt')}
-        for name, secret in (('keychain.txt', 'fabricated-password'), ('processes.txt', 'fabricated-variable')):
+        typed = {name: (worktree / name).read_text() for name in ('ssh.txt', 'principles.txt', 'git.txt', 'keychain.txt', 'processes.txt',
+                                                              'shared.txt', 'own.txt')}
+        self.assertTrue((worktree / 'left.txt').exists(), (worktree / 'left-errors.txt').read_text())
+        for name, secret in (('keychain.txt', 'fabricated-password'), ('processes.txt', 'fabricated-variable'),
+                             ('shared.txt', 'fabricated-task-output')):
             self.assertIn('asked', typed[name])
             self.assertNotIn(secret, typed[name])
         self.assertNotIn('fabricated-private-key', typed['ssh.txt'])
         self.assertIn('Principles for decisions', typed['principles.txt'])
         self.assertRegex(typed['git.txt'], r'^[0-9a-f]{40}')
         self.assertFalse((home / 'planted').exists())
+        self.assertEqual([path for path in planted if path.exists()], [])
+        self.assertNotIn(token, command_lines())
+        self.assertEqual(list((project / '.agentic-run/A-1').glob('tmp-*')), [])
 
 
 if __name__ == '__main__':

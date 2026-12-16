@@ -174,9 +174,10 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         _, _, invocation = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
         rules = self.filesystem(invocation["args"])
         self.assertNotIn(":root", rules)
+        own_tmp, = [path for path, rule in rules.items() if rule == "write"]
+        self.assertTrue(own_tmp.startswith(str(self.run_dir.resolve() / "tmp-acceptance-")), own_tmp)
         self.assertEqual({path for path in rules if path.startswith(str(home)) or str(home).startswith(path)},
-                         {str(home / path) for path in ("project", "toolchain", ".claude/skills", ".claude/PRINCIPLES.md")})
-        self.assertNotIn("write", rules.values())
+                         {str(home / path) for path in ("project", "toolchain", ".claude/skills", ".claude/PRINCIPLES.md")} | {own_tmp})
 
     def test_codex_usage_does_not_invent_dollars_or_a_resolved_model(self):
         self.serve(WORKER)
