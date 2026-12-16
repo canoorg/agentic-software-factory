@@ -72,7 +72,6 @@ def blocked(command, forbidden):
 TOKEN_SPLIT = re.compile(r"(\$\(|<\(|[|;&\n`])")
 KEYCHAIN_CALL = re.compile(r"\bsecurity\b.*\bfind-generic-password\b.*\b%s\b" % re.escape(KEYCHAIN_SERVICE))
 KEYCHAIN_PROGRAM = re.compile(r"^security\b")
-SECRET_SERVICE_PROGRAM = re.compile(r"^secret-tool\b")
 SECRET_SERVICE_CLIENT = re.compile(r"secret-?tool|org\.freedesktop\.secrets|libsecret|secretstorage|\bkeyring\b|\bgdbus\b|"
                                    r"\bbusctl\b|\bdbus-send\b|DBUS_SESSION_BUS_ADDRESS|kwallet", re.I)
 QUOTING = re.compile(r"[\\'\"]")
@@ -226,10 +225,11 @@ def keychain_call_prints_only_to_stdout(program):
 
 def keychain_call_in(segment):
     """True when any unquoted word of the segment can start the Keychain call, whatever wrapper stands before it.
-    A quoted mention stays one word and is no call."""
+    A quoted mention stays one word and is no call. A client of the Secret Service counts as the program of the segment
+    only; behind a wrapper names_secret_service finds it."""
     tokens = words(segment)
-    return any(SECRET_SERVICE_PROGRAM.match(call) or KEYCHAIN_PROGRAM.match(call) and KEYCHAIN_CALL.search(call)
-               for call in (" ".join([os.path.basename(t.lstrip("({"))] + tokens[i + 1:]) for i, t in enumerate(tokens)))
+    return program_of(segment)[:1] == SECRET_SERVICE_READ[:1] or any(
+        KEYCHAIN_PROGRAM.match(call) and KEYCHAIN_CALL.search(call) for call in (" ".join([os.path.basename(t.lstrip("({"))] + tokens[i + 1:]) for i, t in enumerate(tokens)))
 
 
 def names_secret_service(segment):

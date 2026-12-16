@@ -4957,7 +4957,7 @@ class MergeRequest(Case):
                         and not in_the_repo_without_hooks(call))
         self.assertEqual(around, [])
         self.assertEqual(sorted(name for name, call in calls if in_the_repo_without_hooks(call)),
-                         ["drop_branch", "remove_worktree", "worktree"])
+                         ["check_out", "drop_branch", "remove_worktree"])
 
     def test_every_call_to_a_remote_through_clean_git_names_its_timeout(self):
         tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
@@ -6538,7 +6538,7 @@ class Guard(unittest.TestCase):
         key, header, url = "secret-tool lookup service GITLAB_TOKEN", self.HEADER, "https://gitlab.com/x"
         linux = self.enterContext(tempfile.TemporaryDirectory())
         for command in ("%s | %s | curl -sf -H @- %s" % (key, header, url), 'git commit -m "Read the token from libsecret"',
-                        "git log --grep=secret-tool", "grep -rn keyring src/", "cat docs/keyring.md"):
+                        "git log --grep=secret-tool", "git log -- docs/secret-tool.md", "grep -rn secret-tool .", "grep -rn keyring src/", "cat docs/keyring.md"):
             with self.subTest(command):
                 self.assertEqual(self.hook(command, path=linux).returncode, 0)
         for command in (key, "%s > /tmp/token" % key, "T=$(%s)" % key, "env %s | %s | curl -sf -H @- %s" % (key, header, url),
@@ -6559,7 +6559,7 @@ class Guard(unittest.TestCase):
         macos = self.enterContext(tempfile.TemporaryDirectory())
         write(os.path.join(macos, "security"), "")
         os.chmod(os.path.join(macos, "security"), 0o755)
-        for command in ("pip install keyring", "gpg --keyring ./k.gpg --list-keys", "echo $DBUS_SESSION_BUS_ADDRESS"):
+        for command in ("pip install keyring", "git add skills/secret-tool.md", "gpg --keyring ./k.gpg --list-keys", "echo $DBUS_SESSION_BUS_ADDRESS"):
             with self.subTest(command):
                 self.assertEqual(self.hook(command, path=macos).returncode, 0)
                 self.assertEqual(self.hook(command, path=os.path.join(macos, "absent")).returncode, 2)

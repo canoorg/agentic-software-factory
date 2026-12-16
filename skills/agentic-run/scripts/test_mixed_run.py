@@ -26,16 +26,22 @@ repos = re.findall(r"^- ([^:\s]+): (\S+), base commit", task, re.M)
 head = [{"repo": name, "sha": subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True,
                                               text=True, check=True).stdout.strip()} for name, path in repos]
 with open(os.path.join(os.environ["FAKE_RUN"], "codex.jsonl"), "a") as log:
-    log.write(json.dumps({"role": role, "workspace": re.search(r'":workspace_roots"="(\w+)"', " ".join(args)).group(1), "head": head,
+    log.write(json.dumps({"role": role, "at": [path for _, path in repos], "built": Path(repos[0][1], "built.txt").exists()
+                          and Path(repos[0][1], "built.txt").read_text(), "reads": args, "workspace": re.search(r'":workspace_roots"="(\w+)"', " ".join(args)).group(1), "head": head,
                           "principles": "~/.claude/PRINCIPLES.md" in task}) + "\n")
+late = Path(os.environ["FAKE_RUN"], "..", "wt", "A-1", repos[0][0], "built.txt")
 if role == "worker":
     Path("built.txt").write_text("built by codex\n")
     answer = {"state": "Built.", "blocker": "", "result": {
         "status": "ready", "summary": "built it", "commit": "add built", "leftovers": [], "decisions": [],
         "files": [{"repo": repos[0][0], "paths": ["built.txt"]}]}}
 elif role == "acceptance":
+    if os.environ["FAKE_MODE"] == "codex-left":
+        late.write_text("changed by a process the worker left\n")
     answer = {"sha": head, "criteria": [{"text": "c", "passed": True, "evidence": "ran it", "environment": False}]}
 else:
+    if os.environ["FAKE_MODE"] == "codex-left":
+        late.write_text("changed by a process the worker left\n")
     planted = os.environ["FAKE_MODE"] == "codex-finds" and not Path(os.environ["FAKE_RUN"], "review-r1.json").exists()
     answer = {"sha": head, "round": 1, "findings": [{
         "severity": "major", "file": "built.txt", "line": 1, "problem": "wrong", "scenario": "always",
@@ -93,13 +99,18 @@ class MixedProviders(test_agentic_run.Start):
         self.assertEqual(judged[0]["head"], judged[1]["head"])
         self.assertIn("some cost not reported", read(self.path))
 
-    def test_a_run_of_codex_alone_needs_no_claude_cli(self):
+    def test_a_run_of_codex_alone_needs_no_claude_cli_and_judges_the_commit_whatever_a_process_left_behind_writes(self):
         (self.bin / "claude").unlink()
         self.path_env = os.pathsep.join([str(self.bin), os.path.dirname(test_agentic_run.shutil.which("git")), "/usr/bin", "/bin"])
         self.brief("Worker: gpt-worker high. Acceptance: gpt-checker low. Review: gpt-checker high.")
-        out, err, code = self.start("codex")
+        out, err, code = self.start("codex-left")
         self.assertEqual(code, 0, out + err)
         self.assertEqual({s["provider"] for s in self.rows("sessions.jsonl")}, {"codex"})
+        worker, *checkers = [row for row in self.rows("codex.jsonl")]
+        self.assertEqual([row["built"] for row in checkers], ["built by codex\n"] * 2)
+        self.assertEqual({path for row in checkers for path in row["at"]}, {os.path.join(os.path.realpath(self.run_dir), "judged", "app")})
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "judged", "app")))
+        self.assertEqual(read(os.path.join(self.p, "built.txt")), "built by codex\n")
         self.assertIn("- %s · done · gpt-worker · 1 round(s)" % TODAY, read(self.path))
 
     def test_codex_without_a_command_policy_does_not_start(self):
