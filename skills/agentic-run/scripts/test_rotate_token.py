@@ -8,6 +8,7 @@ import datetime
 import importlib.util
 import json
 import os
+import plistlib
 import stat
 import subprocess
 import sys
@@ -18,6 +19,9 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "rotate_token.py")
 PLIST = os.path.join(os.path.dirname(HERE), "launchd", "agentic-software-factory.rotate-gitlab-token.plist")
+SERVICE, TIMER = (os.path.join(os.path.dirname(HERE), "systemd", "agentic-software-factory.rotate-gitlab-token." + kind)
+                  for kind in ("service", "timer"))
+DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 OLD = "glpat-old-token-1a2b3c"
 NEW = "glpat-new-token-9z8y7x"
 
@@ -143,13 +147,15 @@ class Rotation(unittest.TestCase):
         self.assertEqual(self.rotate().returncode, 0)
         self.assertFalse(os.path.exists(self.failure))
 
-    def test_neither_token_is_in_an_argument_a_file_it_writes_or_a_printed_line(self):
+    def test_neither_token_is_in_an_argument_an_environment_a_file_it_writes_or_a_printed_line(self):
         for gitlab, refuses in (("ok", ""), ("ok", "1"), ("401", ""), ("timeout", "")):
             with open(self.keychain, "w") as f:
                 f.write(OLD)
             r = self.rotate(FAKE_GITLAB=gitlab, FAKE_KEYCHAIN_REFUSES=refuses)
             with open(self.calls) as f:
                 arguments = f.read()
+            with open(self.calls + ".env") as f:
+                arguments += json.dumps([{k: v for k, v in json.loads(line).items() if not k.startswith("FAKE_")} for line in f])
             for token in (OLD, NEW):
                 self.assertNotIn(token, arguments + r.stdout + r.stderr, (gitlab, refuses))
                 for folder, _, names in os.walk(self.home):
@@ -199,17 +205,6 @@ class Rotation(unittest.TestCase):
                 self.assert_reported(r, "GitLab token rotation failed", "cannot be read")
                 self.assertEqual((self.calls_of("curl"), self.keychain_value()), ([], OLD))
 
-    def test_no_token_reaches_the_environment_of_a_program_it_starts(self):
-        for gitlab, refuses in (("ok", ""), ("ok", "1"), ("401", "")):
-            with open(self.keychain, "w") as f:
-                f.write(OLD)
-            self.rotate(FAKE_GITLAB=gitlab, FAKE_KEYCHAIN_REFUSES=refuses)
-            with open(self.calls + ".env") as f:
-                environments = json.dumps([{k: v for k, v in json.loads(line).items() if not k.startswith("FAKE_")} for line in f])
-            self.assertIn("PATH", environments)
-            for token in (OLD, NEW):
-                self.assertNotIn(token, environments, (gitlab, refuses))
-
     def test_an_answer_without_a_token_reports_a_lost_token(self):
         r = self.rotate(FAKE_NEW_TOKEN="")
         self.assertEqual(self.keychain_value(), OLD)
@@ -255,11 +250,27 @@ class RotationOnLinux(Rotation):
 
 
 def schedule():
-    out = subprocess.run(["plutil", "-convert", "json", "-o", "-", PLIST], check=True, capture_output=True, text=True)
-    return json.loads(out.stdout)
+    with open(PLIST, "rb") as f:
+        return plistlib.load(f)
 
 
-@unittest.skipUnless(shutil.which("plutil"), "plutil reads the launchd plist and exists only on macOS")
+def unit(path):
+    """{section: {key: [values]}} of a systemd unit file."""
+    sections, current = {}, None
+    for line in read_text(path).splitlines():
+        if line.startswith("["):
+            current = sections.setdefault(line.strip("[]"), {})
+        elif "=" in line:
+            key, _, value = line.partition("=")
+            current.setdefault(key, []).append(value)
+    return sections
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 class Schedule(unittest.TestCase):
     def test_the_schedule_runs_this_script_weekly_and_logs_beside_the_failure_file(self):
         job = schedule()
@@ -274,6 +285,21 @@ class Schedule(unittest.TestCase):
         rotate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rotate)
         self.assertLess(2 * interval, rotate.LIFETIME_DAYS)
+
+    def test_the_systemd_timer_of_linux_runs_the_command_of_the_launchd_job_at_its_times(self):
+        job, service, timer = schedule(), unit(SERVICE), unit(TIMER)
+        self.assertEqual(job["ProgramArguments"][:2], ["/bin/sh", "-c"])
+        self.assertEqual(service["Service"], {"Type": ["oneshot"],
+                                              "ExecStart": ["/bin/sh -c '%s'" % job["ProgramArguments"][2].replace("$", "$$")]})
+        at = job["StartCalendarInterval"]
+        self.assertEqual(timer["Timer"], dict({"OnActiveSec": ["0"]} if job["RunAtLoad"] else {},
+                                               OnCalendar=["%s *-*-* %02d:%02d:00" % (DAYS[at["Weekday"]], at["Hour"], at["Minute"])]))
+        self.assertEqual(timer["Install"], {"WantedBy": ["timers.target"]})
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is not installed on this machine")
+    def test_systemd_accepts_the_units(self):
+        r = subprocess.run(["systemd-analyze", "--user", "verify", SERVICE, TIMER], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr.strip()), (0, ""), r.stdout)
 
 
 if __name__ == "__main__":

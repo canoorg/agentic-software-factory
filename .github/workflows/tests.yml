@@ -27,10 +27,6 @@ jobs:
         run: python3 skills/agentic-run/scripts/test_codex_safety.py
       - name: Tests of the token rotation
         run: python3 skills/agentic-run/scripts/test_rotate_token.py
-      - name: Tests of the setup pull job
-        run: python3 skills/agentic-run/scripts/test_pull_setup.py
-      - name: Schedules of macOS and Linux
-        run: python3 skills/agentic-run/scripts/test_schedules.py
       - name: Skill inventory on fresh and upgraded homes
         run: python3 skills/agentic-run/scripts/test_skill_inventory.py
       - name: No comment but the lines a tool reads

@@ -1,9 +1,0 @@
-[Unit]
-Description=Pull the setup of agentic-software-factory at login and every 15 minutes
-
-[Timer]
-OnActiveSec=0
-OnUnitActiveSec=900s
-
-[Install]
-WantedBy=timers.target
