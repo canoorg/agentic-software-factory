@@ -8037,6 +8037,12 @@ class QaGuard(unittest.TestCase):
 
 
 class QaSupervisor(QaCase):
+    def test_a_group_of_which_only_an_exited_process_is_left_is_ended_without_an_error(self):
+        proc = subprocess.Popen(["true"], start_new_session=True)
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        ar.end_session(proc)
+        self.assertEqual(proc.wait(timeout=5), 0)
+
     def test_a_session_that_never_ends_is_ended_at_the_minute_budget_and_its_run_folder_is_kept(self):
         started = time.time()
         out, err, code = self.qa("hang", minutes=0.02)
@@ -8499,10 +8505,16 @@ class QaLines(QaCase):
         for good in ("journey|/|visitor|wake-button", "a|b|c|d", "state|/scenarios/thread-race|signed-in|run:1", "usability|/en/legal|visitor|h1#title"):
             self.assertEqual(ar.qa_problems(one_finding_changed(fingerprint=good)), [], good)
         for bad in ("journey|/|visitor", "a|b|c|d|e", "a||c|d", "a|b|c| d", "a|b|c|`d`", "a|b|c|d\n## x", "a|b|c|\x1b[31md", "a|b|c|d‮",
-                    "a|b|c|" + "d" * 61, "a b|b|c|d", "a|b|c|d;ls", "a|b|c|<d>", "", None, 3):
+                    "a|b|c|" + "d" * 61, "a b|b|c|d", "a|b|c|d;ls", "a|b|c|<d>", "https://evil.example/x|a|b|c", "a|b|c|ftp://evil.example",
+                    "www.evil.example|a|b|c", "a|WWW.evil.example|b|c", "", None, 3):
             problems = ar.qa_problems(one_finding_changed(fingerprint=bad))
             self.assertEqual(len(problems), 1, (bad, problems))
             self.assertIn("findings[0].fingerprint", problems[0])
+
+    def test_the_id_of_a_finding_is_f_and_a_number_so_it_carries_no_link_and_a_later_duplicate_can_name_it(self):
+        for bad in ("F 1", "[F-1](https://evil.example/x)", "www.evil.example", "F-", "F-1\n## x", "", None, 1):
+            problems = ar.qa_problems(one_finding_changed(id=bad))
+            self.assertTrue(any("findings[0].id" in p for p in problems), (bad, problems))
 
     def test_every_text_of_a_finding_is_one_line_without_control_characters(self):
         for field in ("expected", "actual", "oracle", "id", "story"):

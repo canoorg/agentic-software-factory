@@ -1367,10 +1367,11 @@ QA_FIELDS = ("sha", "env", "base_url", "stories", "findings", "budget", "unprove
 QA_FINDING_FIELDS = ("id", "severity", "class", "story", "steps", "expected", "actual", "oracle", "evidence", "reproduced",
                      "fingerprint", "duplicate_of", "becomes")
 QA_LINE_LIMIT = 500
-QA_FINGERPRINT = re.compile(r"[\w./:#-]{1,60}(?:\|[\w./:#-]{1,60}){3}", re.ASCII)
+QA_FINGERPRINT = re.compile(r"(?!.*(?:://|(?i:www\.)))[\w./:#-]{1,60}(?:\|[\w./:#-]{1,60}){3}", re.ASCII)
 QA_DUPLICATE = re.compile(r"[\w+][\w.+-]*/[\w+][\w.-]*", re.ASCII)
+QA_FINDING_ID = re.compile(r"F-[0-9]+")
 QA_STORY = re.compile(r"[A-Z]+-[0-9]+")
-QA_FINDING_LINES = ("id", "expected", "actual", "oracle")
+QA_FINDING_LINES = ("expected", "actual", "oracle")
 QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 QA_UNKNOWN_COST = "unknown"
 QA_TASK_PARTS = ("stories", "expected", "targets", "budget", "folder")
@@ -1442,6 +1443,8 @@ def qa_finding_problems(n, f, scope):
     if not isinstance(f, dict):
         return [where + " is not an object"]
     problems = [where + ".%s is missing" % key for key in QA_FINDING_FIELDS if key not in f]
+    if "id" in f and not (isinstance(f["id"], str) and QA_FINDING_ID.fullmatch(f["id"])):
+        problems.append(where + ".id must be F- and a number")
     for key in QA_FINDING_LINES:
         if key in f:
             problems += qa_line_problems(where + "." + key, f[key])
@@ -1452,7 +1455,7 @@ def qa_finding_problems(n, f, scope):
     if "story" in f:
         problems += qa_story_problems(where + ".story", f["story"], scope)
     if "fingerprint" in f and not (isinstance(f["fingerprint"], str) and QA_FINGERPRINT.fullmatch(f["fingerprint"])):
-        problems.append(where + ".fingerprint must be four parts class|page|role|element of letters, digits and _ . / : # -, each up to 60")
+        problems.append(where + ".fingerprint must be four parts class|page|role|element of letters, digits and _ . / : # -, each up to 60, and no address")
     if "duplicate_of" in f and f["duplicate_of"] is not None and not (
             isinstance(f["duplicate_of"], str) and QA_DUPLICATE.fullmatch(f["duplicate_of"])):
         problems.append(where + ".duplicate_of must be null or <run folder>/<finding id>")
@@ -3581,7 +3584,7 @@ def clean_git(repo, *args, env=None, data="", seconds=None):
         try:
             code = proc.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            signal_group(proc.pid, signal.SIGKILL)
             proc.wait()
             return "no answer within %d s" % seconds, ""
         out.seek(0)
@@ -5313,20 +5316,26 @@ class QaSessions(Sessions):
         return cmd + (["--effort", effort] if effort else [])
 
 
+def signal_group(pid, number):
+    """Whether a process of the group took the signal. A group of exited processes nobody has collected yet takes none: macOS
+    answers it with EPERM, Linux takes it until they are collected."""
+    try:
+        os.killpg(pid, number)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
 def end_session(proc):
     """Ends the process group of the session: SIGTERM first, which lets the browser close itself (a SIGKILL of the group leaves
     the browser running), and what still lives after QA_GRACE_SECONDS is killed. Only the group this command started."""
     for number, grace in ((signal.SIGTERM, QA_GRACE_SECONDS), (signal.SIGKILL, 0)):
-        try:
-            os.killpg(proc.pid, number)
-        except ProcessLookupError:
+        if not signal_group(proc.pid, number):
             return
         deadline = time.time() + grace
         while time.time() < deadline:
             proc.poll()
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
+            if not signal_group(proc.pid, 0):
                 return
             time.sleep(0.05)
 

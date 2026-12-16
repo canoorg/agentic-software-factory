@@ -45,7 +45,7 @@ Severity and what a finding becomes at the pass of the close:
 - `minor`: a heuristic finding without a broken story, or wording. A ticket, or one line in the record saying why it stays.
 - `owner`: content, flow, what a visitor should see. It goes to the owner's list and never blocks.
 
-`becomes` is `test`, `ticket`, `owner` or `record`. Write a `fingerprint` of exactly four parts, `class|page|role|element`, each of up to 60 letters, digits and `_ . / : # -` (no spaces: `journey|/|visitor|wake-button`), and write `duplicate_of` as null: the script sets it from the verdicts of earlier runs and discards what you write there. Write at most ten findings, the most severe first, ordered blocker, major, minor, owner.
+`becomes` is `test`, `ticket`, `owner` or `record`. Write a `fingerprint` of exactly four parts, `class|page|role|element`, each of up to 60 letters, digits and `_ . / : # -` (no spaces and no address with `://` or `www.`: `journey|/|visitor|wake-button`), number the `id` of the findings `F-1`, `F-2` and so on, and write `duplicate_of` as null: the script sets it from the verdicts of earlier runs and discards what you write there. Write at most ten findings, the most severe first, ordered blocker, major, minor, owner.
 
 ## Never
 
