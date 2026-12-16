@@ -2583,7 +2583,7 @@ def gitlab_call(url, method="GET", data=None):
 def gitlab_read(url, retry_minutes=GITLAB_RETRY_MINUTES):
     """The body of one GitLab API read, which is idempotent. A read GitLab answers with 500 or above or that times out is
     asked READ_ATTEMPTS times at most, within 60 seconds in all. One without a connection is asked again every
-    POLL_SECONDS until `retry_minutes` have passed (cause no-connection). Any other answer ends the command at once; a
+    POLL_SECONDS until `retry_minutes` have passed (cause no-answer). Any other answer ends the command at once; a
     429 names the wait GitLab asks for."""
     deadline, unanswered = time.time() + retry_minutes * 60, 0
     while True:
