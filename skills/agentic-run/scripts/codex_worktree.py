@@ -33,9 +33,9 @@ def git(path, *args):
         raise ValueError('Could not verify the ticket checkout') from error
 
 
-def verify(worktree, expected, source, branch, paths):
-    if worktree.resolve() != expected or not (worktree / '.git').is_file():
-        raise ValueError('Expected a linked ticket worktree')
+def verify(worktree, run, source, branch, paths):
+    if worktree.resolve() != worktree or worktree.parent.parent != run or not (worktree / '.git').is_file():
+        raise ValueError('Expected a linked checkout of the worker in the run folder')
 
     common = ('rev-parse', '--path-format=absolute', '--git-common-dir')
     if git(worktree, *common) != git(source, *common):
@@ -61,7 +61,7 @@ def push(project, ticket, path):
 def finalize(repos, project, ticket, result, commit_files):
     if not re.fullmatch(r'[A-Z]+-[0-9]+', ticket):
         raise ValueError('Invalid ticket ID')
-    base = Path(project).resolve() / '.agentic-run' / 'wt' / ticket
+    state = Path(project).resolve() / '.agentic-run'
     branch = 'ticket/' + ticket
     changes = declared_files(result.get('files'), {name for name, _, _ in repos})
     message = result.get('commit')
@@ -71,10 +71,10 @@ def finalize(repos, project, ticket, result, commit_files):
         if name in ('.', '..') or not re.fullmatch(r'[\w.-]+', name):
             raise ValueError('Invalid worktree name')
         source = Path(project) / cfg.get('path', '.')
-        verify(Path(path), base / name, source, branch, changes.get(name, []))
+        verify(Path(path), state / ticket, source, branch, changes.get(name, []))
     for name, _, path in repos:
         if changes.get(name):
             commit_files(path, branch, [':(literal)' + p for p in changes[name]], ticket + ': ' + message)
-    for _, cfg, path in repos:
+    for name, cfg, _ in repos:
         if cfg.get('merge') == 'request':
-            push(project, ticket, path)
+            push(project, ticket, str(state / 'wt' / ticket / name))

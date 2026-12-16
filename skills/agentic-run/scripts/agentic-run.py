@@ -79,6 +79,7 @@ STATUSES = ("open", "in-progress", "checked", WAITING_MERGE, WAITING, DONE, "blo
 HOLDS_REPOS = {WAITING_MERGE: "waits for its merge request", WAITING: "waits at the pipeline gate"}
 SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance", "agentic-reviewer": "review"}
 POLL_SECONDS = 15
+WORK = "work-"
 GATE_MINUTES = 180
 MERGE_MINUTES = 60
 LIMIT_STEP_SECONDS = POLL_SECONDS
@@ -1363,13 +1364,13 @@ class Sessions:
             cmd += ["--effort", effort]
         return cmd
 
-    def start(self, prompt, agent, model, extra=(), effort="", session_role=None):
+    def start(self, prompt, agent, model, extra=(), effort="", session_role=None, worktrees=None):
         provider, cli = session_provider(self.c, model)
         # Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one.
         role = session_role or SESSION_ROLES[agent]
         if provider == "codex":
             env = dict(self.env, AGENTIC_RUN_ROLE="worker" if role == "worker" else "checker", AGENTIC_RUN_SESSION=role)
-            proc = self.start_codex(cli, prompt, agent, model, effort, role, env)
+            proc = self.start_codex(cli, prompt, agent, model, effort, role, env, worktrees or self.worktrees)
         else:
             proc = self.start_claude(cli, prompt, agent, model, extra, effort)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
@@ -1388,33 +1389,33 @@ class Sessions:
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def codex_reads(self):
+    def codex_reads(self, worktrees):
         """What of the home a Codex session may read: the project, the rules of the installation, the git directories of its
         worktrees, and the toolchains the global defaults name for the provider."""
         installation = os.path.join(HOME, ".claude")
         named = self.c.get("providers", {}).get("codex", {}).get("reads", [])
         return [os.path.realpath(os.path.expanduser(path)) for path in [
             self.project, os.path.join(installation, "PRINCIPLES.md"), os.path.join(installation, "skills"),
-            *map(common_dir, self.worktrees), *named]]
+            *map(common_dir, worktrees), *named]]
 
-    def start_codex(self, cli, prompt, agent, model, effort, role, env):
+    def start_codex(self, cli, prompt, agent, model, effort, role, env, worktrees):
         from codex_guard import configure
 
         schema_path = own_tmp = None
         try:
             if effort not in MODEL_EFFORTS:
                 raise ValueError("Codex requires an explicit reasoning effort for every role")
-            flags = configure(env, self.cwd, cli, model)
+            flags = configure(env, worktrees[0], cli, model)
             role_file = os.path.join(HOME, ".claude", "agents", agent + ".md")
             task = codex_session.prompt(prompt, role, role_file)
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="agentic-codex-", delete=False) as schema:
                 schema_path = schema.name
                 json.dump(codex_session.SCHEMAS[role], schema)
-            cmd = codex_session.command(cli, model, effort, role, self.worktrees, schema_path)
+            cmd = codex_session.command(cli, model, effort, role, worktrees, schema_path)
             own_tmp = os.path.realpath(tempfile.mkdtemp(prefix="tmp-%s-" % role, dir=self.run))
             env["TMPDIR"] = own_tmp
-            cmd += codex_session.permissions(role, self.codex_reads(), own_tmp)
-            proc = subprocess.Popen(cmd + flags + ["--", task], cwd=self.cwd, env=env, text=True,
+            cmd += codex_session.permissions(role, self.codex_reads(worktrees), own_tmp)
+            proc = subprocess.Popen(cmd + flags + ["--", task], cwd=worktrees[0], env=env, text=True,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             proc.tr_schema, proc.tr_tmp = schema_path, own_tmp
             return proc
@@ -1522,21 +1523,6 @@ class Sessions:
 
 
     def check(self, prompt, round_no, kept, checkers, wt_repos, wanted):
-        """`judge`, on fresh checkouts when the model of the worker, as status.json names it, runs in the sandbox of Codex."""
-        worker = (load_json(os.path.join(self.run, "status.json")) or {}).get("model")
-        if session_provider(self.c, worker)[0] != "codex":
-            return self.judge(prompt, round_no, kept, checkers, wt_repos, wanted)
-        own = self.cwd, self.worktrees
-        with fresh_checkouts(self.run, wt_repos) as judged:
-            for (_, _, wt), (_, _, fresh) in zip(wt_repos, judged):
-                prompt = prompt.replace(wt, fresh)
-            self.cwd, self.worktrees = judged[0][2], [fresh for _, _, fresh in judged]
-            try:
-                return self.judge(prompt, round_no, kept, checkers, judged, wanted)
-            finally:
-                self.cwd, self.worktrees = own
-
-    def judge(self, prompt, round_no, kept, checkers, wt_repos, wanted):
         """One check of the heads of the worktrees: an acceptance and a review session where no kept verdict of this
         process still holds for them, each with its (model, effort) from `checkers`, then the gate on the verdicts as
         read the moment each session ended. Returns the problems, findings, criteria and failed criteria of the gate,
@@ -1614,30 +1600,49 @@ def check_out(clean, path, wt, *added):
     """A new worktree of the repo of `path` at `wt` (`git worktree add` with `added`) and its files, through the borrowed
     repo `clean`. Returns '' or what git says."""
     git(path, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--no-checkout", *added)
+    return fill(clean, wt)
+
+
+def fill(clean, wt):
+    """Index and files of the checkout `wt` as its HEAD holds them. Returns '' or what git says."""
     at, env = at_checkout(clean, wt)
     return clean_git(at, "--work-tree=" + wt, "reset", "-q", "--hard", env=env)[0]
 
 
-@contextlib.contextmanager
-def fresh_checkouts(run, wt_repos):
-    """The repos of a ticket with their heads checked out anew under <run>/judged, for the time of one check. No session
-    of a worker in a sandbox may write there, so a process it left running changes nothing that is judged."""
-    judged = [(name, cfg, os.path.join(os.path.realpath(run), "judged", name)) for name, cfg, _ in wt_repos]
+def work_checkouts(run, wt_repos):
+    """A checkout of every repo of the ticket under a new folder of the run, for one session of a worker in a sandbox. The
+    worktrees of the ticket stay out of its reach, so what the checkers, the gate and the merge read or run is the commit,
+    whatever a process of the worker that runs on does in its own checkout. Those of an earlier session go first."""
+    for old in glob.glob(os.path.join(run, WORK + "*")):
+        drop_work(wt_repos, old)
+    root = os.path.realpath(tempfile.mkdtemp(prefix=WORK, dir=run))
+    for name, _, wt in wt_repos:
+        fresh = os.path.join(root, name)
+        with borrowed(wt) as clean:
+            failed = check_out(clean, wt, fresh, "--force", fresh, git(wt, "rev-parse", "--abbrev-ref", "HEAD"))
+        if failed:
+            die("No checkout of %s for the worker: %s" % (name, failed), 4, "worktree")
+    return [(name, cfg, os.path.join(root, name)) for name, cfg, _ in wt_repos]
 
-    def remove():
-        for (_, _, wt), (_, _, fresh) in zip(wt_repos, judged):
-            remove_worktree(wt, fresh)
 
-    remove()
+def take_over(work, wt_repos, commit):
+    """`commit` makes the commit of the ticket branch from the checkouts of the worker; the worktrees of the ticket then
+    take its files and the checkouts go."""
     try:
-        for (name, _, wt), (_, _, fresh) in zip(wt_repos, judged):
-            with borrowed(wt) as clean:
-                failed = check_out(clean, wt, fresh, "--force", "--detach", fresh, "HEAD")
-            if failed:
-                die("No checkout of %s to judge: %s" % (name, failed), 4, "worktree")
-        yield judged
+        commit()
     finally:
-        remove()
+        for name, _, wt in wt_repos:
+            with borrowed(wt) as clean:
+                failed = fill(clean, wt)
+            if failed:
+                die("The worktree of %s does not take the commit of the worker: %s" % (name, failed), 4, "worktree")
+    drop_work(wt_repos, os.path.dirname(work[0][2]))
+
+
+def drop_work(wt_repos, root):
+    for name, _, wt in wt_repos:
+        remove_worktree(wt, os.path.join(root, name))
+    shutil.rmtree(root, ignore_errors=True)
 
 
 def align_with_main(wt, main):
@@ -2259,7 +2264,16 @@ def start_ticket(a, ctx):
             AGAIN.format(round=round_no, problems="\n".join("- " + p for p in problems), **ptr)
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
-        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
+        work = wt_repos
+        if session_provider(c, worker)[0] == "codex":
+            unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
+            if unsaved:
+                die("Uncommitted changes in %s: a Codex worker starts from the commit and would not see them; commit or drop "
+                    "them" % ", ".join(unsaved), 4, "repo-state", unsaved)
+            work = work_checkouts(run, wt_repos)
+            for (_, _, wt), (_, _, own) in zip(wt_repos, work):
+                prompt = prompt.replace(wt, own)
+        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort, worktrees=[path for _, _, path in work])
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if aborted:
             break
@@ -2270,11 +2284,12 @@ def start_ticket(a, ctx):
             from codex_worktree import finalize
 
             try:
-                finalize(wt_repos, project, t["id"], res, commit_files)
+                take_over(work, wt_repos, lambda: finalize(work, project, t["id"], res, commit_files))
             except ValueError as error:
-                res = {"status": "blocked", "summary": str(error)}
+                why = "%s. The files of the worker stay in %s until the next start" % (error, os.path.dirname(work[0][2]))
+                res = {"status": "blocked", "summary": why}
                 write_session_result(os.path.join(run, "result.json"), json.dumps(res, indent=2) + "\n")
-                write_session_result(os.path.join(run, "blocker.md"), str(error) + "\n")
+                write_session_result(os.path.join(run, "blocker.md"), why + "\n")
                 break
         wip = [name for name, _, path in wt_repos if dirty(path, project, c)]
         if wip:  # nothing to check yet, and no tokens spent on checkers
