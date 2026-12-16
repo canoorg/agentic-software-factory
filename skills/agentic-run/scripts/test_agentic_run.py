@@ -4312,6 +4312,7 @@ class MergeRequest(Case):
         self.assertEqual({name: v for name, v in forced.items() if v},
                          {"push_with_lease": ["--force-with-lease=%s:%s"],
                           "remove_worktree": ["--force"],
+                          "work_checkouts": ["--force"],
                           "main": ["--force"]})
         self.assertEqual(sorted(name for name, values in held.items() if "push" in values),
                          ["delete_remote_branches", "push_new_branch", "push_with_lease"])
