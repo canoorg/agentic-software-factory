@@ -4,12 +4,13 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from test_agentic_run import ar, run
+from test_agentic_run import ar, init_repo, run
 
 
 THREAD = "01979a21-43a1-7053-b5a3-4fdb46bc5680"
@@ -71,6 +72,9 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
             "model_defaults": {effort: [[MODELS[0], "medium"], [MODELS[1], "low"], [MODELS[2], "high"]]
                                for effort in ("S", "M", "L")},
         }
+        for worktree in (self.worktree, self.other_worktree):
+            init_repo(str(worktree))
+        (self.root / "git").symlink_to(shutil.which("git"))
         self.enterContext(mock.patch.object(ar, "HOME", str(self.root)))
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "PATH": str(self.root),
                                                        "OPENAI_API_KEY": "excluded", "SSH_AUTH_SOCK": "excluded",
@@ -177,7 +181,13 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         own_tmp, = [path for path, rule in rules.items() if rule == "write"]
         self.assertTrue(own_tmp.startswith(str(self.run_dir.resolve() / "tmp-acceptance-")), own_tmp)
         self.assertEqual({path for path in rules if path.startswith(str(home)) or str(home).startswith(path)},
-                         {str(home / path) for path in ("project", "toolchain", ".claude/skills", ".claude/PRINCIPLES.md")} | {own_tmp})
+                         {str(home / path) for path in ("project", "toolchain", ".claude/skills", ".claude/PRINCIPLES.md")} | {own_tmp}
+                         | {str(path.resolve() / ".git") for path in (self.worktree, self.other_worktree)})
+
+    def test_a_session_that_ends_by_itself_without_a_result_leaves_how_it_ended(self):
+        self.serve_events([], exit_code=3)
+        self.execute(self.sessions(), ar.AGENTS[0], "worker")
+        self.assertTrue((self.run_dir / "died-worker-r1.txt").read_text(encoding="utf-8").startswith("exit 3\n"))
 
     def test_codex_usage_does_not_invent_dollars_or_a_resolved_model(self):
         self.serve(WORKER)

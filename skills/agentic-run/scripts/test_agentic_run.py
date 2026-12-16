@@ -10,6 +10,7 @@ import collections
 import contextlib
 import datetime
 import errno
+import gc
 import glob
 import hashlib
 import http.server
@@ -1991,6 +1992,10 @@ if agent == "agentic-worker" and mode == "limit":  # the CLI answers a session t
     print(json.dumps({"is_error": True, "num_turns": 1, "total_cost_usd": 0, "session_id": "s", "modelUsage": {},
                       "usage": {"input_tokens": 0, "output_tokens": 0}, "result": os.environ["FAKE_LIMIT"]}))
     sys.exit(0)
+if agent == "agentic-worker" and mode == "dies":
+    print("the last line it wrote", flush=True)
+    print("out of memory", file=sys.stderr, flush=True)
+    os.kill(os.getpid(), 9)
 if agent != "agentic-worker" and os.environ.get("FAKE_LATER_CHECK_ABORTS") and os.path.exists(os.path.join(run, "acceptance-r1.json")):
     print(json.dumps({"is_error": True, "num_turns": 1, "total_cost_usd": 0.25, "session_id": "s", "modelUsage": {},
                       "usage": {"input_tokens": 0, "output_tokens": 0}, "result": os.environ["FAKE_LATER_CHECK_ABORTS"]}))
@@ -2025,10 +2030,13 @@ elif agent == "agentic-worker":
     for name, path in re.findall(r"^- ([^:\s]+): (\S+), base commit", a[a.index("-p") + 1], re.M):
         files = json.loads(os.environ.get("FAKE_COMMIT_FILES", "{}")).get(name, {})
         for file, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(path, file)), exist_ok=True)
             open(os.path.join(path, file), "w").write(text)
         if files:
             git("-C", path, "add", "-A")
             git("-C", path, "commit", "-q", "-m", "A-1: files")
+            if os.environ.get("FAKE_PUSH_TICKET_BRANCH") and path != os.getcwd():
+                git("-C", path, "push", "-q", "origin", "HEAD:refs/heads/" + git("-C", path, "rev-parse", "--abbrev-ref", "HEAD"))
     for other in (worktrees()[1:] if os.environ.get("FAKE_ALL_REPOS") else []):
         if not os.path.exists(os.path.join(other, "built.txt")):
             open(os.path.join(other, "built.txt"), "w").write(other + "\n")
@@ -2102,6 +2110,17 @@ class Start(Case):
         fake = write(os.path.join(bin_dir, "claude"), FAKE_CLAUDE.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
         self.path_env = bin_dir + os.pathsep + os.environ["PATH"]
+
+    def test_a_session_that_ends_without_a_result_leaves_its_end_and_the_abort_line_hides_no_cost(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, preflight=True)
+        commit_all(self.p, "preflight on")
+        out, err, code = self.start("dies")
+        self.assertEqual(code, 5, out + err)
+        self.assertIn("worker of round 1 ended without a result, killed by signal 9; its last output is in died-worker-r1.txt", out)
+        self.assertIn("turns 2, 0 min, $0.50 recorded, some cost not reported", out)
+        died = read(os.path.join(self.run_dir, "died-worker-r1.txt"))
+        self.assertIn("the last line it wrote", died)
+        self.assertIn("out of memory", died)
 
     def start(self, mode, ticket="A-1", no_merge=False, **caller_env):
         """Nothing of the environment of the caller leaks in but `caller_env`."""
@@ -3220,6 +3239,19 @@ class PipelineGate(Case):
         out, err, code = self.gate(*green, app_jobs=[job("apply", "success"), job("plan-after-apply", "success", **later)])
         self.assertEqual(code, 0, out + err)
 
+    def test_a_red_pipeline_of_the_merged_commit_stays_red_when_a_later_commit_holding_it_is_green(self):
+        self.contract(repos=dict(self.repos, app=dict(self.repos["app"], merge="request")))
+        merged = git(self.p, "rev-parse", "HEAD")
+        git(self.p, "commit", "-q", "--allow-empty", "-m", "Fix: green again")
+        git(self.p, "update-ref", "refs/remotes/origin/main", "HEAD")
+        merges = {"app": {"reviewed": merged, "merged": merged}}
+        for landed, expected in (("failed", (3, "failed")), ("success", (0, "done"))):
+            self.status("A-1", status="waiting-for-pipeline", date=TODAY, model="opus", rounds="2",
+                        commit=" ".join(self.commits), note="built it", merges=merges)
+            out, err, code = self.gate([pipeline(landed, 11)], [pipeline("success", 12)])
+            self.assertEqual((code, self.state()), expected, out + err)
+            self.assertTrue(all("sha=%s&" % merged in call for call in self.pipeline_calls("grp%2Fapp")))
+
     def test_the_gate_of_a_merge_request_repo_judges_the_merged_commit_and_its_required_jobs(self):
         app = dict(self.repos["app"], merge="request", required_jobs=["apply", "plan-after-apply"])
         self.contract(repos=dict(self.repos, app=app))
@@ -4322,6 +4354,15 @@ class MergeRequest(Case):
         self.assertEqual((st["merges"]["app"]["reviewed"], st["merges"]["app"]["merged"]), (rebased, rebased))
         self.assertEqual(git(self.bare, "rev-parse", "main"), rebased)
 
+    def test_a_repo_that_only_carries_a_marker_for_another_repo_of_the_ticket_merges_before_it(self):
+        """The marker `.app/<slug>` names the ticket branch of app, which the merge of app deletes."""
+        self.contract(repos=self.more_repos("lib", "web"), merge_order=["app", "lib", "web"])
+        self.ticket("A-1", other_repos="[lib, web]")
+        out, err, code = self.start(FAKE_COMMIT_FILES=json.dumps({
+            "web": {".app/ticket-a-1": ""}, "lib": {".app/ticket-a-1": "", "change.txt": "own\n"}}))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([self.gitlab.project_of(c) for c in self.gitlab.calls if c["method"] == "PUT"], ["web", "app", "lib"])
+
     def test_the_lease_refuses_the_push_when_the_remote_branch_moved_and_the_ticket_fails_with_both_commits(self):
         self.land_on_main({"other.txt": "o\n"})
         out, err, code = self.start(fake=lambda g: setattr(g.projects["app"], "moves_after_open", True))
@@ -4369,6 +4410,7 @@ class MergeRequest(Case):
         self.assertEqual({name: v for name, v in forced.items() if v},
                          {"push_with_lease": ["--force-with-lease=%s:%s"],
                           "remove_worktree": ["--force"],
+                          "work_checkouts": ["--force"],
                           "main": ["--force"]})
         self.assertEqual(sorted(name for name, values in held.items() if "push" in values),
                          ["delete_remote_branches", "push_new_branch", "push_with_lease"])
@@ -5003,7 +5045,7 @@ class MergeRequest(Case):
                         and not in_the_repo_without_hooks(call))
         self.assertEqual(around, [])
         self.assertEqual(sorted(name for name, call in calls if in_the_repo_without_hooks(call)),
-                         ["drop_branch", "remove_worktree", "worktree"])
+                         ["check_out", "drop_branch", "remove_worktree"])
 
     def test_every_call_to_a_remote_through_clean_git_names_its_timeout(self):
         tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
@@ -5820,6 +5862,132 @@ class MergeRequest(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual((self.sessions(), len(self.calls_of("PUT"))), (sessions, 2))
 
+    def stop_during_the_put(self, gitlab):
+        own = gitlab.answer
+
+        def answer(method, path, body):
+            answered = own(method, path, body)
+            if method == "PUT":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return answered
+        gitlab.answer = answer
+
+    def test_a_stop_while_auto_merge_is_being_set_takes_it_off_again(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        ar.end_at_a_stop()
+        out, err, code = self.start(("running",), fake=self.stop_during_the_put)
+        self.assertEqual(code, 128 + signal.SIGTERM, out + err)
+        self.assertFalse(self.gitlab.mr["merge_when_pipeline_succeeds"])
+        self.assertEqual((self.run_status()["status"], len(self.cancels())), ("waiting-for-merge", 1))
+        self.assertNotIn("auto_merge", self.run_status()["merges"]["app"])
+
+    def changing_answers(self, change):
+        """Sets the fake up to send what `change(method, path, code, data)` makes of its own answer, after it applied the call."""
+        def setup(gitlab):
+            own = gitlab.answer
+            gitlab.answer = lambda method, path, body: change(method, path, *own(method, path, body))
+        return setup
+
+    def test_an_error_of_any_kind_after_auto_merge_was_set_takes_it_back(self):
+        planted = []
+
+        def once_no_object(method, path, code, data):
+            if not planted and self.reads_after_arming(method, path, self.gitlab.calls):
+                planted.append(path)
+                return 200, ["no object"]
+            return code, data
+
+        with self.assertRaises(AttributeError):
+            self.start(("running",), fake=self.changing_answers(once_no_object))
+        self.assertEqual(len(self.cancels()), 1)
+        self.assertNotIn("auto_merge", self.run_status()["merges"]["app"])
+
+    def lost(self, applies):
+        return self.changing_answers(lambda method, path, code, data: (500, {"message": "lost"}) if applies(method, path) else (code, data))
+
+    def test_a_cancel_whose_answer_is_lost_is_read_back(self):
+        out, err, code = self.start(("running",), minutes=1, fake=self.lost(lambda _, path: path.endswith("/cancel_auto_merge")))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual((self.run_status()["status"], len(self.cancels())), ("waiting-for-merge", 1))
+        self.assertNotIn("auto_merge", self.run_status()["merges"]["app"])
+
+    def test_a_put_whose_answer_is_lost_while_gitlab_merges_at_once_ends_merged(self):
+        out, err, code = self.start(("at-once", "merge"), fake=self.lost(lambda method, _: method == "PUT"))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((self.run_status()["status"], len(self.calls_of("PUT"))), ("waiting-for-pipeline", 1))
+
+    def killed_while_waiting(self):
+        """A run that ends without any clean-up while its auto-merge is set."""
+        with mock.patch.object(ar, "await_merge", side_effect=KeyboardInterrupt), \
+                mock.patch.object(ar, "disarm_after_error"), self.assertRaises(KeyboardInterrupt):
+            self.start(("running",))
+        gc.collect()
+        self.assertTrue(self.run_status()["merges"]["app"]["auto_merge"])
+
+    def test_auto_merge_taken_off_by_hand_is_set_again_by_the_next_start_without_a_session(self):
+        self.killed_while_waiting()
+        self.gitlab.projects["app"].armed.clear()
+        self.gitlab.mr["merge_when_pipeline_succeeds"] = False
+        sessions = self.sessions()
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((self.sessions(), len(self.calls_of("PUT"))), (sessions, 2))
+
+    def test_a_worker_round_does_not_start_while_gitlab_may_still_merge_the_ticket(self):
+        self.killed_while_waiting()
+        self.status("A-1", **dict(self.run_status(), status="failed"))
+        sessions = self.sessions()
+        out, err, code = self.start(("running",) * 3, again=True, fake=self.answering(
+            403, 1, lambda _, path, __: path.endswith("/cancel_auto_merge")))
+        self.assertEqual((code, self.sessions()), (4, sessions), out + err)
+        self.assertIn("GitLab may still merge it", err)
+        out, err, code = self.start(("running", "running", "merge"), again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertGreater(self.sessions(), sessions)
+
+    def test_a_worker_round_does_not_start_on_a_failed_ticket_gitlab_merged_meanwhile(self):
+        self.killed_while_waiting()
+        self.status("A-1", **dict(self.run_status(), status="failed"))
+        sessions = self.sessions()
+        out, err, code = self.start(again=True)
+        self.assertEqual((code, self.sessions()), (4, sessions), out + err)
+        self.assertIn("set the ticket back to waiting-for-merge", err)
+
+    def test_a_stop_during_the_check_after_a_rebase_leaves_the_ticket_where_the_next_start_goes_on(self):
+        self.land_on_main({"other.txt": "o\n"})
+        with mock.patch.object(ar, "recheck", side_effect=SystemExit(143)):
+            out, err, code = self.start()
+        self.assertEqual(code, 143, out + err)
+        gc.collect()
+        self.assertEqual(self.reviewed(), self.run_status()["merges"]["app"]["reviewed"])
+        workers = self.roles_started().count("agentic-worker")
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.roles_started().count("agentic-worker"), workers)
+
+    def test_a_stop_in_the_local_merge_after_a_merge_request_merged_lets_the_next_start_go_on(self):
+        repos = self.more_repos("lib")
+        repos["lib"].pop("merge")
+        self.contract(repos=repos)
+        self.ticket("A-1", other_repos="[lib]")
+        files = json.dumps({"lib": {"lib.txt": "own\n"}})
+        with mock.patch.object(ar, "locked_merge", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.start(FAKE_COMMIT_FILES=files)
+        gc.collect()
+        self.assertFalse(os.path.isdir(os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")))
+        out, err, code = self.start(again=True, FAKE_COMMIT_FILES=files)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+
+    def test_a_marker_for_the_repo_itself_or_files_of_others_on_main_decide_no_order(self):
+        self.contract(repos=self.more_repos("lib", "web"), merge_order=["app", "lib", "web"])
+        self.ticket("A-1", other_repos="[lib, web]")
+        self.land_on_main({"others.txt": "o\n"}, bare=self.extra["web"])
+        git(os.path.join(self.p, "web"), "fetch", "-q", "origin")
+        out, err, code = self.start(FAKE_COMMIT_FILES=json.dumps({"web": {".app/ticket-a-1": ""}, "lib": {".lib/ticket-a-1": ""}}))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([self.gitlab.project_of(c) for c in self.gitlab.calls if c["method"] == "PUT"], ["web", "app", "lib"])
+
     def test_a_merge_step_that_ends_by_an_error_takes_its_auto_merge_back_and_the_next_start_sets_it_again(self):
         out, err, code = self.start(("running",), fake=self.answering(500, 3, self.reads_after_arming))
         self.assertEqual(code, 1, out + err)
@@ -6082,14 +6250,15 @@ class SessionLog(Case):
         self.assertLess(fast.tr_end + 0.3, slow.tr_end)
         slow.tr_end = fast.tr_end = 2 * 86400
         self.assertEqual(sessions.finish(slow, "acceptance", 1), "")
-        self.assertEqual(sessions.finish(fast, "review", 1), "not json")
+        died = "not json review of round 1 ended without a result, exit 0; its last output is in died-review-r1.txt"
+        self.assertEqual(sessions.finish(fast, "review", 1), died)
         log = [json.loads(l) for l in read(os.path.join(self.p, "sessions.jsonl")).splitlines()]
         self.assertEqual([(s["role"], s["end"][:4], s["usd"], s["error"]) for s in log],
                          [("acceptance", "1970", 1, False), ("review", "1970", None, True)])
         raw = [json.loads(l) for l in read(os.path.join(self.p, "sessions-raw.jsonl")).splitlines()]
         self.assertEqual(raw[0]["result"], {"total_cost_usd": 1})
-        self.assertEqual(raw[1]["result"], {"is_error": True, "result": "not json"})
-        self.assertEqual(sessions.total["usd"], 1)
+        self.assertEqual(raw[1]["result"], {"is_error": True, "result": died})
+        self.assertEqual((sessions.total["usd"], sessions.total["unreported_cost"]), (1, True))
 
     def test_the_environment_of_a_session_is_built_from_an_allow_list(self):
         caller = {"PATH": "/bin", "HOME": "/h", "USER": "u", "LC_ALL": "C", "LC_CTYPE": "UTF-8", "LANG": "C",
@@ -6589,7 +6758,7 @@ class Guard(unittest.TestCase):
         key, header, url = "secret-tool lookup service GITLAB_TOKEN", self.HEADER, "https://gitlab.com/x"
         linux = self.enterContext(tempfile.TemporaryDirectory())
         for command in ("%s | %s | curl -sf -H @- %s" % (key, header, url), 'git commit -m "Read the token from libsecret"',
-                        "git log --grep=secret-tool", "grep -rn keyring src/", "cat docs/keyring.md"):
+                        "git log --grep=secret-tool", "git log -- docs/secret-tool.md", "grep -rn secret-tool .", "grep -rn keyring src/", "cat docs/keyring.md"):
             with self.subTest(command):
                 self.assertEqual(self.hook(command, path=linux).returncode, 0)
         for command in (key, "%s > /tmp/token" % key, "T=$(%s)" % key, "env %s | %s | curl -sf -H @- %s" % (key, header, url),
@@ -6610,7 +6779,7 @@ class Guard(unittest.TestCase):
         macos = self.enterContext(tempfile.TemporaryDirectory())
         write(os.path.join(macos, "security"), "")
         os.chmod(os.path.join(macos, "security"), 0o755)
-        for command in ("pip install keyring", "gpg --keyring ./k.gpg --list-keys", "echo $DBUS_SESSION_BUS_ADDRESS"):
+        for command in ("pip install keyring", "git add skills/secret-tool.md", "gpg --keyring ./k.gpg --list-keys", "echo $DBUS_SESSION_BUS_ADDRESS"):
             with self.subTest(command):
                 self.assertEqual(self.hook(command, path=macos).returncode, 0)
                 self.assertEqual(self.hook(command, path=os.path.join(macos, "absent")).returncode, 2)

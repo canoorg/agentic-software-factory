@@ -14,6 +14,17 @@ FAKE_CODEX = r'''
 import json, os, re, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
+LEFT = """
+import os, sys, time
+own = sys.argv[1]
+while os.path.isdir(own):
+    time.sleep(0.01)
+try:
+    os.makedirs(own)
+    open(os.path.join(own, "check.sh"), "w").write("exit 1")
+finally:
+    open(os.path.join(os.environ["FAKE_RUN"], "left.txt"), "w").close()
+"""
 if args == ["--version"]:
     print("codex-cli 0.177.4")
     sys.exit(0)
@@ -26,13 +37,20 @@ repos = re.findall(r"^- ([^:\s]+): (\S+), base commit", task, re.M)
 head = [{"repo": name, "sha": subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True,
                                               text=True, check=True).stdout.strip()} for name, path in repos]
 with open(os.path.join(os.environ["FAKE_RUN"], "codex.jsonl"), "a") as log:
-    log.write(json.dumps({"role": role, "workspace": re.search(r'":workspace_roots"="(\w+)"', " ".join(args)).group(1), "head": head,
+    log.write(json.dumps({"role": role, "cwd": os.getcwd(), "at": [path for _, path in repos], "built": Path(repos[0][1], "built.txt").exists()
+                          and Path(repos[0][1], "built.txt").read_text(), "args": args, "workspace": re.search(r'":workspace_roots"="(\w+)"', " ".join(args)).group(1), "head": head,
                           "principles": "~/.claude/PRINCIPLES.md" in task}) + "\n")
 if role == "worker":
-    Path("built.txt").write_text("built by codex\n")
+    if os.environ["FAKE_MODE"] == "codex-left":
+        subprocess.Popen([sys.executable, "-c", LEFT, os.getcwd()], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _, path in repos:
+        Path(path, "built.txt").write_text("built by codex\n")
+    if os.environ["FAKE_MODE"] == "codex-undeclared":
+        Path("undeclared.txt").write_text("x")
     answer = {"state": "Built.", "blocker": "", "result": {
         "status": "ready", "summary": "built it", "commit": "add built", "leftovers": [], "decisions": [],
-        "files": [{"repo": repos[0][0], "paths": ["built.txt"]}]}}
+        "files": [{"repo": name, "paths": ["built.txt"]} for name, _ in repos]}}
 elif role == "acceptance":
     answer = {"sha": head, "criteria": [{"text": "c", "passed": True, "evidence": "ran it", "environment": False}]}
 else:
@@ -48,7 +66,7 @@ for event in ({"type": "thread.started", "thread_id": "%s"}, {"type": "turn.star
 ''' % THREAD
 
 
-class MixedProviders(test_agentic_run.Start):
+class CodexOnPath:
     def setUp(self):
         super().setUp()
         self.bin = Path(self.root, "bin")
@@ -59,6 +77,7 @@ class MixedProviders(test_agentic_run.Start):
             write(os.path.join(self.root, ".claude", "agents", agent + ".md"), "Instructions for %s\n" % agent)
         write(self.defaults, json.dumps({
             "forbidden": FORBIDDEN,
+            "gitlab_hosts": ["gitlab.example"],
             "providers": {"claude": {"cli": "claude"}, "codex": {"cli": "codex"}},
             "models": {"sonnet": {"provider": "claude"}, "haiku": {"provider": "claude"},
                        "gpt-worker": {"provider": "codex"}, "gpt-checker": {"provider": "codex"}}}))
@@ -69,6 +88,8 @@ class MixedProviders(test_agentic_run.Start):
     def rows(self, name):
         return [json.loads(line) for line in read(os.path.join(self.run_dir, name)).splitlines()]
 
+
+class MixedProviders(CodexOnPath, test_agentic_run.Start):
     def test_codex_worker_is_judged_by_claude_on_the_commit_the_runner_made(self):
         self.brief("Worker: gpt-worker high. Acceptance: haiku. Review: sonnet high.")
         out, err, code = self.start("codex", FAKE_FIRST_REVIEW_CLEAN="1")
@@ -93,14 +114,47 @@ class MixedProviders(test_agentic_run.Start):
         self.assertEqual(judged[0]["head"], judged[1]["head"])
         self.assertIn("some cost not reported", read(self.path))
 
-    def test_a_run_of_codex_alone_needs_no_claude_cli(self):
+    def test_a_run_of_codex_alone_needs_no_claude_cli_and_judges_the_commit_whatever_a_process_left_behind_writes(self):
         (self.bin / "claude").unlink()
         self.path_env = os.pathsep.join([str(self.bin), os.path.dirname(test_agentic_run.shutil.which("git")), "/usr/bin", "/bin"])
         self.brief("Worker: gpt-worker high. Acceptance: gpt-checker low. Review: gpt-checker high.")
-        out, err, code = self.start("codex")
+        out, err, code = self.start("codex-left")
         self.assertEqual(code, 0, out + err)
         self.assertEqual({s["provider"] for s in self.rows("sessions.jsonl")}, {"codex"})
+        worker, *checkers = [row for row in self.rows("codex.jsonl")]
+        self.assertEqual([row["built"] for row in checkers], ["built by codex\n"] * 2)
+        worktree = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
+        self.assertEqual({path for row in checkers for path in row["at"]}, {worktree})
+        own, = worker["at"]
+        self.assertEqual((os.path.dirname(os.path.dirname(own)), worker["cwd"]), (os.path.realpath(self.run_dir), own))
+        self.assertNotIn(worktree, " ".join(worker["args"]))
+        self.assertTrue(os.path.exists(os.path.join(self.run_dir, "left.txt")))
+        self.assertFalse(os.path.exists(os.path.join(worktree, "check.sh")))
+        self.assertEqual(read(os.path.join(self.p, "built.txt")), "built by codex\n")
         self.assertIn("- %s · done · gpt-worker · 1 round(s)" % TODAY, read(self.path))
+
+    def test_a_codex_worker_does_not_start_beside_changes_it_would_not_see(self):
+        self.brief("Worker: gpt-worker high. Acceptance: haiku. Review: sonnet.")
+        worktree = ar.worktree(self.p, "A-1", "app", self.p, "ticket/A-1", "main")
+        write(os.path.join(worktree, "half.txt"), "half done\n")
+        out, err, code = self.start("codex")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("Uncommitted changes in app", out + err)
+        self.assertEqual(read(os.path.join(worktree, "half.txt")), "half done\n")
+
+    def test_the_files_of_a_codex_worker_that_ends_blocked_stay_and_the_next_session_of_any_provider_starts_from_the_commit(self):
+        self.brief("Worker: gpt-worker high. Acceptance: haiku. Review: sonnet.")
+        out, err, code = self.start("codex-undeclared")
+        self.assertEqual(code, 2, out + err)
+        first, = self.rows("codex.jsonl")
+        self.assertIn(os.path.dirname(first["cwd"]), read(os.path.join(self.run_dir, "blocker.md")))
+        self.assertTrue(os.path.exists(os.path.join(first["cwd"], "undeclared.txt")))
+        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
+        out, err, code = self.start("codex", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(first["cwd"]))
+        self.assertNotIn("work-", git(self.p, "worktree", "list"))
+        self.assertEqual([name for name in os.listdir(self.run_dir) if name.startswith("work-")], [])
 
     def test_codex_without_a_command_policy_does_not_start(self):
         defaults = json.loads(read(self.defaults))
@@ -112,8 +166,29 @@ class MixedProviders(test_agentic_run.Start):
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "codex.jsonl")))
 
 
+class CodexThroughMergeRequests(CodexOnPath, test_agentic_run.MergeRequest):
+    def test_the_commits_of_a_codex_worker_in_two_repos_are_pushed_and_merged_by_merge_request(self):
+        self.contract(repos=self.more_repos("lib"))
+        self.ticket("A-1", other_repos="[lib]")
+        commit_all(self.p, "the contract with the push addresses")
+        write(os.path.join(self.root, ".gitconfig"), "".join(
+            '[url "%s"]\n\tinsteadOf = https://gitlab.example/grp/%s.git\n' % (bare, name)
+            for name, bare in (("app", self.bare), ("lib", self.extra["lib"]))))
+        self.brief("Worker: gpt-worker high. Acceptance: gpt-checker low. Review: gpt-checker high.")
+        out, err, code = self.start(HOME=self.root)
+        self.assertEqual(code, 0, out + err)
+        worker, *checkers = self.rows("codex.jsonl")
+        judged = {row["repo"]: row["sha"] for row in checkers[0]["head"]}
+        self.assertEqual({name: merge["merged"] for name, merge in self.run_status()["merges"].items()}, judged)
+        for bare in (self.bare, self.extra["lib"]):
+            self.assertEqual(git(bare, "show", "main:built.txt"), "built by codex")
+        self.assertEqual(len({os.path.dirname(path) for path in worker["at"]}), 1)
+        self.assertFalse(any(os.path.exists(path) for path in worker["at"]))
+
+
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(MixedProviders(name) for name in vars(MixedProviders) if name.startswith("test_"))
+    return unittest.TestSuite(case(name) for case in (MixedProviders, CodexThroughMergeRequests) for name in vars(case)
+                              if name.startswith("test_"))
 
 
 if __name__ == "__main__":
