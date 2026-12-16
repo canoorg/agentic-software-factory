@@ -55,6 +55,7 @@ import http.server
 from html.parser import HTMLParser
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -5435,8 +5436,11 @@ def cmd_qa(a):
     runs = os.path.join(project, ".agentic-run", "qa")
     old = [base for base in (runs, os.path.join(runs, ".control")) if os.path.isdir(os.path.join(base, scope))]
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(os.path.getmtime(os.path.join(old[0], scope)))) if old else ""
+    names = itertools.chain(["%s-%s" % (scope, stamp)], ("%s-%s-%d" % (scope, stamp, n) for n in itertools.count(2)))
+    kept = next(name for name in names
+                if not any(os.path.exists(os.path.join(base, name)) for base in (runs, os.path.join(runs, ".control"))))
     for base in old:
-        os.rename(os.path.join(base, scope), "%s-%s" % (os.path.join(base, scope), stamp))
+        os.rename(os.path.join(base, scope), os.path.join(base, kept))
     folder, control = (os.path.join(base, scope) for base in (runs, os.path.join(runs, ".control")))
     os.makedirs(folder)
     os.makedirs(control)

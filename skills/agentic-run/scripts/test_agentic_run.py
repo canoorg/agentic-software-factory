@@ -8511,6 +8511,20 @@ class QaControl(QaCase):
         self.assertEqual(read(os.path.join(self.p, ".agentic-run", "qa", ".control", kept[0], "marker.txt")), "first")
         self.assertFalse(os.path.exists(os.path.join(self.control, "marker.txt")))
 
+    def test_earlier_runs_of_the_same_second_keep_their_folders_in_the_order_they_ran(self):
+        runs = os.path.join(self.p, ".agentic-run", "qa")
+        for n in ("first", "second", "third"):
+            self.qa("ok")
+            write(os.path.join(self.control, "marker.txt"), n)
+            for base in (runs, os.path.join(runs, ".control")):
+                os.utime(os.path.join(base, "milestone"), (1_800_000_000, 1_800_000_000))
+        self.qa("ok")
+        kept = sorted(d for d in os.listdir(os.path.join(runs, ".control")) if d.startswith("milestone-"))
+        self.assertEqual(kept, ["milestone-20270115T080000", "milestone-20270115T080000-2", "milestone-20270115T080000-3"])
+        self.assertEqual([read(os.path.join(runs, ".control", d, "marker.txt")) for d in kept], ["first", "second", "third"])
+        self.assertEqual(sorted(d for d in os.listdir(runs) if d.startswith("milestone-")), kept)
+
+
 class QaLines(QaCase):
     BAD_LINES = ("two\nlines", "carriage\rreturn", "esc\x1b[2Jscreen", "bell\x07", "nul\x00", "bidi‮override", "zero​width",
                  "sep line", "\n## 2026-12-16 · QA fake", "x" * 501, "", "   ", 7, None)
