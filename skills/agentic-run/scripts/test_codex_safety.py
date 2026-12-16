@@ -13,53 +13,6 @@ runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 
 
-class Profile(unittest.TestCase):
-    def test_staged_installation_has_independent_roles_defaults_and_native_entry_points(self):
-        from codex_install import stage
-        with tempfile.TemporaryDirectory() as folder:
-            target = Path(folder) / '.codex'
-            stage(target)
-            rules = (target / 'AGENTS.md').read_text()
-            self.assertIn('Codex is the technical architect', rules)
-            self.assertIn('~/.codex/agentic-run.defaults.json', rules)
-            self.assertNotIn('.claude', rules)
-            job = target / 'skills/agentic-run/launchd/agentic-software-factory.rotate-gitlab-token.plist'
-            self.assertIn('$HOME/.codex/skills/agentic-run/scripts/rotate_token.py', job.read_text())
-            self.assertNotIn('.claude', (target / 'skills/agentic-run/scripts/rotate_token.py').read_text())
-            self.assertTrue((target / 'skills/agentic-run/scripts/codex_guard.py').is_file())
-            for role in runner.AGENTS:
-                self.assertTrue((target / f'agents/{role}.md').is_file())
-            for path in target.glob('skills/*/SKILL.md'):
-                self.assertFalse('~/.claude' in path.read_text(), path.parent.name)
-            self.assertNotIn('re-arm', (target / 'skills/agentic-watchdog/SKILL.md').read_text())
-            self.assertIn('~/.codex/agents/', (target / 'skills/agentic-spec-master/SKILL.md').read_text())
-            self.assertNotIn('## Claude Code sessions', (target / 'skills/agentic-run/agentic-ticket-format.md').read_text())
-            self.assertIn('~/.codex/skills/agentic-run/scripts/agentic-run.py',
-                          (target / 'skills/agentic-master/SKILL.md').read_text())
-            (target / 'agentic-run.defaults.json').write_text('custom')
-            with self.assertRaises(FileExistsError):
-                stage(target)
-            self.assertEqual((target / 'agentic-run.defaults.json').read_text(), 'custom')
-
-    def test_codex_install_keeps_global_denials_and_has_only_native_roles(self):
-        from codex_install import profile
-        defaults = json.loads((HERE.parents[2] / 'agentic-run.defaults.json').read_text())
-        previous = json.loads(json.dumps(defaults))
-        config = profile(defaults)
-        self.assertEqual(defaults, previous)
-        self.assertEqual(config['forbidden'], defaults['forbidden'])
-        self.assertEqual(set(config['providers']), {'codex'})
-        self.assertEqual(set(config['model_defaults']), {'S', 'M', 'L'})
-        for area, checklist in config['checklists'].items():
-            self.assertNotIn('plugins', checklist)
-            self.assertEqual(checklist['skills'], defaults['checklists'][area]['skills'])
-        for row in config['model_defaults'].values():
-            self.assertEqual(len(row), 3)
-            for model, effort in row:
-                self.assertEqual(config['models'][model]['provider'], 'codex')
-                self.assertIn(effort, ('low', 'medium', 'high'))
-
-
 class Commands(unittest.TestCase):
     def check_hook(self, event, forbidden):
         env = dict(os.environ, AGENTIC_RUN_FORBIDDEN=json.dumps(forbidden), AGENTIC_RUN_GITLAB_HOSTS='["gitlab.com"]')

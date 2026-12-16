@@ -69,7 +69,6 @@ from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
 
 HOME = os.path.expanduser("~")
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CODEX_INSTALL = os.path.dirname(SKILL) == os.path.join(HOME, ".codex", "skills")
 CONTRACT = os.path.join(".claude", "agentic-run.json")
 MAX_ROUNDS = 10
 DONE = "done"
@@ -252,7 +251,7 @@ def load_json(path):
         return None
 
 
-DEFAULTS = os.path.join(HOME, ".codex" if CODEX_INSTALL else ".claude", "agentic-run.defaults.json")
+DEFAULTS = os.path.join(HOME, ".claude", "agentic-run.defaults.json")
 
 
 def legacy_keys(data):
@@ -276,8 +275,6 @@ def load_contract(project):
     if not isinstance(d, dict):  # a broken file must not make the forbidden list disappear
         if os.path.exists(DEFAULTS):
             die("Defaults file is not a JSON object: %s" % DEFAULTS, 4)
-        if CODEX_INSTALL:
-            die("Codex defaults file is missing: %s" % DEFAULTS, 4)
         d = {}
     if not isinstance(c, dict):
         die("Contract file is not a JSON object: %s" % path, 4)
@@ -301,16 +298,12 @@ def load_contract(project):
     c["services"] = list(services.values())
     for key in ("main_branch", "permissions", "forbidden", "parallel", "lanes", "proof_setup", "resume", "resource_commands",
                 "preflight", "budget_usd", "overrun_factor"):
-        if key not in c and key in d and not (key == "forbidden" and CODEX_INSTALL):
+        if key not in c and key in d:
             c[key] = d[key]
     c.setdefault("parallel", {"software": "auto", "platform": 1, "gib_per_lane": 2, "max": 4})
     try:  # a broken list must not switch the guard off
         if not isinstance(c.get("forbidden", []), list):
             raise TypeError("not a list")
-        if CODEX_INSTALL:
-            if not isinstance(d.get("forbidden"), list) or not d["forbidden"]:
-                raise TypeError("Codex defaults require a nonempty command policy")
-            c["forbidden"] = list(dict.fromkeys(d["forbidden"] + c.get("forbidden", [])))
         for pattern in c.get("forbidden", []):
             re.compile(pattern)
     except (TypeError, re.error) as e:
@@ -936,7 +929,7 @@ def session_choices(t, c, override=None, project=None):
         effort = "M"
     own = brief_choice(project, t["id"]) if project else {}
     configured = c.get("model_defaults")
-    if CODEX_INSTALL or configured is not None:
+    if configured is not None:
         defaults = configured.get(effort) if isinstance(configured, dict) else None
         if not (isinstance(defaults, list) and len(defaults) == len(SESSION_ROLES)
                 and all(isinstance(item, list) and len(item) == 2 and isinstance(item[0], str)
@@ -953,7 +946,7 @@ def session_choices(t, c, override=None, project=None):
 
 
 def session_provider(c, model):
-    if "models" not in c and not CODEX_INSTALL and not os.path.exists(DEFAULTS):
+    if "models" not in c and not os.path.exists(DEFAULTS):
         return "claude", "claude"
     refuse_unlisted(c, (model,))
     name = c["models"][model]["provider"]
@@ -965,21 +958,17 @@ def refuse_unlisted(c, models):
     """Every model of a run is listed under 'models' of the global defaults, its provider under 'providers' with an
     installed CLI, and the script launches sessions of that provider. Otherwise exit 4, before any session."""
     if "models" not in c:
-        if CODEX_INSTALL or os.path.exists(DEFAULTS):
+        if os.path.exists(DEFAULTS):
             die("No 'models' list in %s: name every model the workflow may use" % DEFAULTS, 4)
         return  # no defaults file at all: nothing is configured, as for the forbidden list
     for model in models:
         entry = c["models"].get(model) or die("Model '%s' is not listed under 'models' in %s" % (model, DEFAULTS), 4,
                                               "model-not-listed", [model])
         name = entry.get("provider")
-        if CODEX_INSTALL and name != "codex":
-            die("Model '%s': this Codex installation requires a Codex model" % model, 4, "model-not-listed", [model])
         provider = c.get("providers", {}).get(name) or die(
             "Model '%s': provider '%s' is not listed under 'providers' in %s" % (model, name, DEFAULTS), 4,
             "model-not-listed", [model])
         cli = provider.get("cli", "")
-        if CODEX_INSTALL and (not isinstance(cli, str) or os.path.basename(cli) != "codex"):
-            die("Model '%s': the Codex installation requires the codex CLI" % model, 4, "model-not-listed", [model])
         if not isinstance(cli, str) or not shutil.which(cli):
             die("Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, cli, name), 4,
                 "model-not-listed", [model])
@@ -1182,11 +1171,10 @@ def cmd_check(a):
         if ok is False:
             bad.append(what)
 
-    provider = "codex" if CODEX_INSTALL else "claude"
-    cli = c.get("providers", {}).get(provider, {}).get("cli", "" if CODEX_INSTALL else "claude")
-    row(bool(shutil.which(cli)), provider + " CLI")
+    for provider, settings in sorted((c.get("providers") or {"claude": {"cli": "claude"}}).items()):
+        row(bool(shutil.which(settings.get("cli", ""))), provider + " CLI")
     for agent in AGENTS:
-        row(os.path.isfile(os.path.join(HOME, "." + provider, "agents", agent + ".md")), "Agent " + agent)
+        row(os.path.isfile(os.path.join(HOME, ".claude", "agents", agent + ".md")), "Agent " + agent)
     row(len(load_tickets(project, c)) > 0, "Tickets readable")
     refuse_forbidden(c, *[d.get(k) for d in c.get("services", []) for k in ("check", "start")])
     main = c.get("main_branch", "main")
@@ -1400,7 +1388,7 @@ class Sessions:
             if effort not in MODEL_EFFORTS:
                 raise ValueError("Codex requires an explicit reasoning effort for every role")
             flags = configure(env, self.cwd, cli, model)
-            role_file = os.path.join(HOME, ".codex", "agents", agent + ".md")
+            role_file = os.path.join(HOME, ".claude", "agents", agent + ".md")
             task = codex_session.prompt(prompt, role, role_file)
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="agentic-codex-", delete=False) as schema:
                 schema_path = schema.name

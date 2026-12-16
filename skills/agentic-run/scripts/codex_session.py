@@ -40,6 +40,9 @@ OUTPUT_INSTRUCTIONS = {
 }
 
 
+PRINCIPLES = "Read ~/.claude/PRINCIPLES.md completely before anything else. It holds the rules of this installation.\n\n"
+
+
 def command(cli, model, effort, role, worktrees, schema_path):
     worker = role == "worker"
     cmd = [cli, "--ask-for-approval", "never", "exec", "--json", "--ephemeral", "--sandbox",
@@ -56,9 +59,7 @@ def prompt(task, role, role_file):
         instructions = f.read()
     if instructions.startswith("---\n"):
         instructions = instructions.split("\n---\n", 1)[-1]
-    text = instructions + "\n\n" + task
-    text = text.replace("~/.claude/PRINCIPLES.md", "~/.codex/AGENTS.md").replace("~/.claude/skills/", "~/.codex/skills/")
-    return text + "\n\nCodex session requirements override any conflicting role or task instructions. " + OUTPUT_INSTRUCTIONS[role]
+    return PRINCIPLES + instructions + "\n\n" + task + "\n\nCodex session requirements override any conflicting role or task instructions. " + OUTPUT_INSTRUCTIONS[role]
 
 
 def conforms(value, schema):

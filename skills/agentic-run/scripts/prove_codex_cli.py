@@ -1,4 +1,4 @@
-"""Local Responses fixture for Codex CLI 0.177.4, checked on macOS 2026-12-13.
+"""Local Responses fixture for Codex CLI 0.177.4, checked on macOS and Linux 2026-12-16.
 Event format: https://developers.openai.com/api/docs/guides/streaming-responses
 """
 import json
@@ -13,7 +13,6 @@ import unittest
 from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingTCPServer
 
-from codex_install import stage
 from test_agentic_run import commit_all, git, init_repo, write
 
 TICKET = """---
@@ -28,7 +27,7 @@ mode: auto
 ---
 # A-1
 
-**Why:** Prove the Codex installation in a temporary project.
+**Why:** Prove the Codex roles in a temporary project.
 
 **Acceptance:**
 - The file good exists.
@@ -84,6 +83,13 @@ class Model(BaseHTTPRequestHandler):
                    'usage': {'input_tokens': 42, 'output_tokens': 7, 'total_tokens': 49}})
 
 
+def install_tracked_files(target):
+    source = Path(__file__).resolve().parents[3]
+    for name in filter(None, git(source, 'ls-files', '-z').split('\0')):
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, target / name)
+
+
 def local_cli(home, port):
     cli = shutil.which('codex')
     if not cli:
@@ -118,8 +124,8 @@ class NativeProof(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         local_cli(home, server.server_address[1])
-        install = home / '.codex'
-        stage(install)
+        install = home / '.claude'
+        install_tracked_files(install)
         init_repo(project)
         contract = {'tickets': 'tickets', 'decisions': 'decisions.md', 'forbidden': ['denied'],
                     'repos': {'app': {'path': '.', 'checklist': 'core', 'pipeline': False, 'cluster': False}}}
@@ -127,6 +133,8 @@ class NativeProof(unittest.TestCase):
         write(project / '.gitignore', '.agentic-run/\n')
         write(project / 'tickets/A-1.md', TICKET)
         commit_all(project)
+        write(project / '.agentic-run/A-1/brief.md',
+              'Worker: gpt-6.2-sol low. Acceptance: gpt-6-luna medium. Review: gpt-6.2-astra medium.\n')
         env = dict(HOME=str(home), PATH=str(home / 'bin') + os.pathsep + os.environ['PATH'])
         runner = install / 'skills/agentic-run/scripts/agentic-run.py'
         run = subprocess.run([sys.executable, '-B', runner, 'start', project, 'A-1'], env=env, cwd=project,

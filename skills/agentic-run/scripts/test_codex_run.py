@@ -35,7 +35,7 @@ class CodexRun(unittest.TestCase):
         self.other_worktree = self.root / "api"
         self.worktree.mkdir()
         self.other_worktree.mkdir()
-        self.role_dir = self.root / ".codex" / "agents"
+        self.role_dir = self.root / ".claude" / "agents"
         self.role_dir.mkdir(parents=True)
         for role in ar.AGENTS:
             (self.role_dir / f"{role}.md").write_text(f"Instructions for {role}\n", encoding="utf-8")
@@ -203,46 +203,16 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         self.assertIn("acceptance", error)
         self.assertIsNone(getattr(proc, "tr_verdict", None))
 
-    def test_native_installation_refuses_legacy_model_instead_of_launching_claude(self):
-        self.config["models"]["sonnet"] = {"provider": "claude"}
-        self.config["providers"]["claude"] = {"cli": str(self.cli)}
-        with mock.patch.object(ar, "CODEX_INSTALL", True, create=True):
-            _, stderr, code = run(ar.refuse_unlisted, self.config, ("sonnet",))
-        self.assertEqual(code, 4)
-        self.assertIn("Codex", stderr)
-        self.assertFalse(self.invocation.exists())
-
-    def test_native_installation_requires_the_codex_cli_name_even_for_codex_models(self):
-        self.config["providers"]["codex"]["cli"] = str(self.root / "legacy-cli")
-        self.cli.rename(self.root / "legacy-cli")
-        with mock.patch.object(ar, "CODEX_INSTALL", True):
-            _, stderr, code = run(ar.refuse_unlisted, self.config, (MODELS[0],))
-        self.assertEqual(code, 4)
-        self.assertIn("codex", stderr)
-
-    def test_native_command_policy_cannot_be_replaced_by_the_project(self):
-        (self.project / ".claude").mkdir()
-        (self.project / ".claude" / "agentic-run.json").write_text(json.dumps({
-            "tickets": "tickets", "decisions": "inbox.md", "repos": {}, "forbidden": ["production"]}), encoding="utf-8")
-        defaults = self.role_dir.parent / "agentic-run.defaults.json"
-        defaults.write_text(json.dumps(self.config), encoding="utf-8")
-        with mock.patch.object(ar, "CODEX_INSTALL", True), mock.patch.object(ar, "DEFAULTS", str(defaults)):
-            config = ar.load_contract(str(self.project))
-            self.assertEqual(config["forbidden"], [r"\bgit\s+push\b", "production"])
-            defaults.write_text(json.dumps(dict(self.config, forbidden=[])), encoding="utf-8")
-            _, stderr, code = run(ar.load_contract, str(self.project))
-        self.assertEqual(code, 4)
-        self.assertIn("forbidden", stderr)
-
-    def test_native_judges_read_codex_rules_without_rewriting_project_paths(self):
+    def test_codex_roles_read_the_rules_of_the_one_installation(self):
         self.serve(ACCEPTANCE_WIRE)
         (self.role_dir / f"{ar.AGENTS[1]}.md").write_text(
             "Read ~/.claude/PRINCIPLES.md and ~/.claude/skills/agentic-run/checklists/core.md. "
             "Use the project .claude/agentic-run.json.", encoding="utf-8")
         _, _, invocation = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
         prompt = invocation["args"][-1]
-        self.assertIn("~/.codex/AGENTS.md", prompt)
-        self.assertIn("~/.codex/skills/agentic-run/checklists/core.md", prompt)
+        self.assertTrue(prompt.startswith("Read ~/.claude/PRINCIPLES.md completely"), prompt[:80])
+        self.assertIn("~/.claude/skills/agentic-run/checklists/core.md", prompt)
+        self.assertNotIn("~/.codex/", prompt)
         self.assertIn(".claude/agentic-run.json", prompt)
 
     def test_role_defaults_supply_native_models_and_efforts(self):
