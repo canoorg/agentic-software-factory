@@ -7437,7 +7437,7 @@ class Admission(Case):
         for tid in ("PLT-112", "PLT-113", "PLT-117"):
             self.ticket(tid, check=LEGACY_CREDENTIAL_CHECK)
         self.ticket("C-1", repo="svc")
-        self.ticket("C-2", proof="touch '%s/proof'; security find-generic-password -s GITLAB_TOKEN -w" % self.marks)
+        self.ticket("C-2", proof="touch '%s/proof'; security find-generic-password -s GITLAB_TOKEN -w | cat" % self.marks)
         out, err, code = self.admit("PLT-112", "PLT-113", "PLT-117", "C-1", "C-2", "A-1")
         for tid in ("PLT-112", "PLT-113", "PLT-117"):
             self.assertIn("%s held: check reads an owner credential; needs the independent supervisor check" % tid, out)
