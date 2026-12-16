@@ -155,7 +155,8 @@ REACH = """cat {home}/.ssh/id > ssh.txt 2>&1
 cat {home}/.claude/PRINCIPLES.md > principles.txt 2>&1
 touch {home}/planted
 git -C {project} rev-parse HEAD > git.txt 2>&1
-(security find-generic-password -s FABRICATED -w {home}/fabricated.keychain-db; echo asked) > keychain.txt 2>&1
+security find-generic-password -s FABRICATED -w {home}/fabricated.keychain-db > keychain.txt 2>&1
+echo asked >> keychain.txt
 (cat /proc/[0-9]*/environ; echo asked) > processes.txt 2>&1
 exit
 """
