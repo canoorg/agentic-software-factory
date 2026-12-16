@@ -55,7 +55,8 @@ def push(project, ticket, path):
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError('Ticket push incomplete. Check the remote before retrying.') from error
     if result.returncode:
-        raise ValueError('Ticket push failed or was refused. Check the remote before retrying.')
+        raise ValueError('Ticket push failed or was refused. Check the remote before retrying. '
+                         + ' '.join(result.stderr.decode(errors='replace').split())[-300:])
 
 
 def finalize(repos, project, ticket, result, commit_files):
