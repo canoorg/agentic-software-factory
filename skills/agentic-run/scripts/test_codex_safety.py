@@ -57,10 +57,10 @@ class Commit(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', '-C', self.repo, *args], text=True, timeout=10).strip()
 
-    def finish(self, files):
+    def finish(self, files, **contract):
         from codex_worktree import finalize
         res = {'files': files, 'commit': 'Change one file'}
-        finalize([('app', {'path': 'repo'}, str(self.wt))], str(self.root), 'A-1', res, runner.commit_files)
+        finalize([('app', dict(contract, path='repo'), str(self.wt))], str(self.root), 'A-1', res, runner.commit_files)
 
     def test_mismatched_repository_is_rejected_before_commit(self):
         from codex_worktree import finalize
@@ -89,6 +89,13 @@ class Commit(unittest.TestCase):
             self.finish([{'repo': 'app', 'paths': ['change.txt']}])
         self.assertIn('change.txt/undeclared.txt was not named', str(stopped.exception))
         self.assertEqual(self.git('rev-parse', 'ticket/A-1'), self.git('rev-parse', 'main'))
+
+    def test_a_refused_push_says_why(self):
+        import codex_worktree
+        refusing = self.root / 'push.py'
+        refusing.write_text('import sys; sys.exit("the remote\\nsaid no")')
+        with mock.patch.object(codex_worktree, 'PUSH', refusing), self.assertRaisesRegex(ValueError, 'the remote said no'):
+            self.finish([{'repo': 'app', 'paths': ['change.txt']}], merge='request')
 
     def test_only_ticket_branch_changes_and_index_is_clean(self):
         self.finish([{'repo': 'app', 'paths': ['change.txt']}])
