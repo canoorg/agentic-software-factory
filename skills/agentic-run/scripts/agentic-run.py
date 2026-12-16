@@ -3254,12 +3254,17 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
 
 @contextlib.contextmanager
 def stops_held():
-    """SIGTERM and Ctrl-C take effect after the block: what a push did and what the record says of it stay one step."""
-    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    """SIGTERM and Ctrl-C take effect after the block: what a push did and what the record says of it stay one step. They
+    are noted, not masked: a program started in the block would inherit the mask."""
+    held = []
+    before = {number: signal.signal(number, lambda caught, _: held.append(caught)) for number in (signal.SIGTERM, signal.SIGINT)}
     try:
         yield
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        for number, handler in before.items():
+            signal.signal(number, handler)
+        if held:
+            signal.raise_signal(held[0])
 
 
 def onto_held(clean, start, held, message, env):
@@ -3469,14 +3474,16 @@ def set_auto_merge(run, name, url, reviewed):
     """The one write that sets auto-merge, bound by `sha` to the reviewed commit, and what GitLab answered to it. A write
     whose answer is lost (no answer, a status of 500 or above) may have been applied: the merge request is read instead.
     The record holds `auto_merge` from before the write until GitLab is known not to have set it, so a command that ends
-    in between leaves nothing GitLab may merge unseen."""
+    in between leaves nothing GitLab may merge unseen; a refused write leaves the record as it was."""
+    held_before = recorded_merges(run)[name].get("auto_merge")
     note_merge(run, name, auto_merge=True)
     try:
         answer = gitlab_write("PUT", url + "/merge", {"sha": reviewed, "auto_merge": True})
     except GitLabRefused as e:
         answer = None if e.status.startswith("4") else gitlab_get(url)
         if not answer or not may_have_been_armed(answer, reviewed):
-            forget_auto_merge(run, name, "merges")
+            if not held_before:
+                forget_auto_merge(run, name, "merges")
             raise
     note_auto_merge(run, name, "merges", answer)
 
