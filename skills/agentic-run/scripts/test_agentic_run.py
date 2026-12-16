@@ -3222,6 +3222,15 @@ class PipelineGate(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.state(), "done")
 
+    def test_the_gate_records_the_named_jobs_it_judged_with_their_ids(self):
+        self.ticket("A-1", other_repos="[lib]", jobs="[smoke]")
+        out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)],
+                                   app_jobs=[job("smoke", "success", jid=31), job("lint", "success", jid=32)])
+        self.assertEqual(code, 0, out + err)
+        app, lib = self.run_status()["pipelines"]
+        self.assertEqual(app["jobs"], [{"name": "smoke", "id": 31, "status": "success", "finished_at": "2026-11-15T10:01:00Z"}])
+        self.assertNotIn("jobs", lib)
+
     def test_apply_followed_by_a_plan_with_changes_is_red(self):
         self.contract(repos=dict(self.repos, app=dict(self.repos["app"], required_jobs=["apply", "plan-after-apply"])))
         green = [pipeline("success", 11)], [pipeline("success", 12)]
@@ -3994,6 +4003,14 @@ class MergeRequest(Case):
         self.assertEqual((st["status"], st["commit"], st["merges"]["app"]["merged"]),
                          ("waiting-for-pipeline", reviewed[:7], reviewed))
         self.assertEqual(out.splitlines()[-1], "TICKET A-1: MERGED (waiting-for-pipeline)")
+
+    def test_the_merge_step_records_the_branch_pipeline_gitlab_merged_on_and_the_ticket_its_verdicts_judged(self):
+        out, err, code = self.start()
+        self.assertEqual(code, 0, out + err)
+        head = self.gitlab.mr["head_pipeline"]
+        st = self.run_status()
+        self.assertEqual(st["merges"]["app"]["pipeline"], {key: head[key] for key in ("id", "status", "finished_at")})
+        self.assertEqual((st["judged_id"], st["judged"]["app"]), ("A-1", st["merges"]["app"]["merged"]))
 
     def test_start_on_a_checked_ticket_whose_branches_stand_at_the_judged_commits_starts_no_session_and_opens_the_merge_request(self):
         out, err, code = self.start(no_merge=True)
@@ -6199,15 +6216,15 @@ class Report(Case):
             {"proof": "make p", "result": "failed", "date": TODAY, "minutes": 2.5},
             {"proof": "make p", "result": "passed", "date": TODAY}])
         write(os.path.join(self.p, ".agentic-run", "A-2", "sessions.jsonl"), "".join(j(e) + "\n" for e in (
-            {"role": "worker", "model": "sonnet"}, {"role": "review", "model": "opus"}, {"role": "worker", "model": "sonnet"},
-            {"role": "worker", "model": "opus"})) + "broken line\n")
+            {"role": "worker", "round": 1, "model": "sonnet"}, {"role": "review", "model": "opus"},
+            {"role": "worker", "round": 2, "model": "sonnet"}, {"role": "worker", "round": 3, "model": "opus"})) + "broken line\n")
         self.ticket("A-3")
         self.status("A-3", status="blocked", model="opus", rounds="1", usd=0.25, minutes=7)
         self.ticket("A-4", title="Fix: later")
         write(os.path.join(self.p, ".agentic-run", "A-4", "sessions.jsonl"),
               j({"role": "worker", "usd": 0.2}) + "\n" + j({"role": "review", "usd": 0.05}) + "\n")
         self.ticket("B-1", milestone="M2", title="Fix: other milestone")
-        a = argparse.Namespace(project=self.p, milestone="M1")
+        a = argparse.Namespace(project=self.p, milestone="M1", evidence=None)
         expect = [
             "ticket     status             worker         rounds    min      usd  e2e result(minutes)",
             "A-1        done               opus                2     45     1.68  –",
@@ -6220,12 +6237,13 @@ class Report(Case):
             "Effort S: 4 tickets with cost, median $0.96, no budget",
             "Fix tickets: 2",
             "  A-2        done               Fix: A-1 proof red",
-            "  A-4        open               Fix: later"]
+            "  A-4        open               Fix: later"] + THROUGHPUT_NOT_RECORDED + [
+            " scope: 4 tickets, S 4", "Forecast", " not triggered: 2 of 5 distinct completed tickets"]
         self.assertEqual(run(ar.cmd_report, a), ("\n".join(expect + MEASURES_NOT_RECORDED) + "\n", "", None))
         write(os.path.join(self.p, "docs", "workflow", "changelog.md"),
               "# Changelog\n\n- **not** an entry\n\n## A-1 · d · worker\n- **security** one\n- **gap** two\n\n"
               "## A-2 · d · master\n- **functional, waits for the owner** three\n- **functional** decided by the owner\n")
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0].splitlines()
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0].splitlines()
         self.assertEqual(out[-1], "Changelog: 4 entries, 1 functional waiting for the owner, in docs/workflow/changelog.md")
         self.assertIn("Tickets: 5 (blocked=1, done=2, open=2)", out)
         self.assertIn("Fix tickets: 3", out)
@@ -6238,7 +6256,7 @@ class Report(Case):
         self.status("A-2", status="failed", merges={"app": {"reviewed": "b" * 40, "merged": "c" * 40}})
         self.ticket("A-3")
         self.status("A-3", status="waiting-for-merge", merges={"app": {"reviewed": "d" * 40}})
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0].splitlines()
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0].splitlines()
         self.assertEqual([l for l in out if l.startswith(("Merged", "  merge request"))], [
             "  merge request A-1 app (done): reviewed %s, merged %s" % ("a" * 12, "a" * 12),
             "  merge request A-2 app (failed): reviewed %s, merged %s" % ("b" * 12, "c" * 12),
@@ -6247,7 +6265,7 @@ class Report(Case):
     def test_report_without_merge_requests_prints_no_line_of_them(self):
         self.contract()
         self.ticket("A-1", result_line())
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
         self.assertNotIn("merge request", out.lower())
 
     def test_a_quoted_and_an_unquoted_fix_title_count_two(self):
@@ -6255,7 +6273,7 @@ class Report(Case):
         self.ticket("A-1", title='"Fix: A-0 quoted"')
         self.ticket("A-2", title="Fix: A-0 plain")
         self.ticket("A-3", title='"Not a fix"')
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone="M1"))[0].splitlines()
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone="M1", evidence=None))[0].splitlines()
         fixes = out.index("Fix tickets: 2")
         self.assertEqual(out[fixes + 1:fixes + 3], ["  A-1        open               Fix: A-0 quoted",
                                            "  A-2        open               Fix: A-0 plain"])
@@ -6266,7 +6284,7 @@ class Report(Case):
                                  ("A-5", "L", 30.0), ("A-6", "S", 0)):
             self.ticket(tid, effort=effort)
             self.status(tid, status="failed", usd=usd)
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0].splitlines()
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0].splitlines()
         self.assertEqual([l for l in out if l.startswith("Effort ")], [
             "Effort S: 3 tickets with cost, median $2.00, budget $1.00, 1 over 2 times the budget",
             "Effort M: 1 tickets with cost, median $4.00, budget $5.00, 0 over 2 times the budget",
@@ -6396,18 +6414,32 @@ class FoundField(Case):
         self.assertEqual(ar.lint_ticket(dict(self.fix("A-2", "2026-12-09"), title="Not a fix")), [])
 
 
+NO_EFFORT = "not recorded (no session of the scope carries effort)"
+THROUGHPUT_NOT_RECORDED = [
+    "Throughput",
+    " sessions: " + NO_EFFORT,
+    " pauses on a usage limit: " + NO_EFFORT,
+    " run time by wait: not recorded (no events.jsonl in a run folder of the scope)",
+    " usage by model, effort and role: " + NO_EFFORT,
+    " pool: not recorded (no start recorded runner_hours); pipelines: not recorded (no status.json of the scope holds pipelines)",
+    " wake use: not recorded (no record of the installation holds a wake)",
+    " master: commands not recorded (no .agentic-run/_master/commands.jsonl); its own sessions: not recorded (they run outside "
+    "the script)",
+    " owner: its own minutes: not recorded (no record holds them)",
+    " capacity: not recorded (no .agentic-run/starts.jsonl)"]
 MEASURES_NOT_RECORDED = [
     "Measures",
-    " 1 state changes recorded: not recorded",
-    " 2 worker rounds caused by a verdict: not recorded",
-    " 3 starts recorded: not recorded",
-    " 4 fix tickets with found: not recorded",
-    " 5 first-round majors and blockers: not recorded",
-    " 6 first-round diffs kept: not recorded",
-    " 7 commands outside ticket sessions recorded: not recorded",
-    " 8 pauses on a usage limit: not recorded",
-    " 9 pipelines read: not recorded, runner hours left at the last start: not recorded",
-    "10 minutes from a red default-branch pipeline to its fix: not recorded"]
+    " 1 state changes recorded: not recorded (no events.jsonl in a run folder of the scope)",
+    " 2 worker rounds caused by a verdict: " + NO_EFFORT,
+    " 3 starts recorded: not recorded (no .agentic-run/starts.jsonl)",
+    " 4 fix tickets with found: not recorded (no fix ticket of the scope carries found)",
+    " 5 first-round majors and blockers: not recorded (no first-round review recorded findings)",
+    " 6 first-round diffs kept: " + NO_EFFORT,
+    " 7 commands outside ticket sessions recorded: not recorded (no .agentic-run/_master/commands.jsonl)",
+    " 8 pauses on a usage limit: " + NO_EFFORT,
+    " 9 pipelines read: not recorded (no status.json of the scope holds pipelines), runner hours left at the last start: not "
+    "recorded (no start recorded runner_hours)",
+    "10 minutes from a red default-branch pipeline to its fix: not recorded (no status.json of the scope holds red_at and fixed_at)"]
 
 
 class Measures(Case):
@@ -6415,7 +6447,7 @@ class Measures(Case):
         write(os.path.join(self.p, ".agentic-run", *path), "".join(json.dumps(r) + "\n" for r in rows))
 
     def report(self, milestone=None):
-        return run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=milestone))[0].splitlines()
+        return run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=milestone, evidence=None))[0].splitlines()
 
     def test_without_a_record_every_measure_is_not_recorded(self):
         self.contract()
@@ -6429,7 +6461,7 @@ class Measures(Case):
         self.ticket("A-2", title="Fix: A-1 red", deps="[A-1]", found="smoke")
         self.ticket("A-3", title="Fix: A-1 red again", deps="[A-1]")
         self.ticket("B-1", milestone="M2")
-        self.jsonl("A-1", "events.jsonl", rows=[{"state": "worker"}] * 3)
+        self.jsonl("A-1", "events.jsonl", rows=[{"time": "2026-12-08T09:0%d:00" % n, "state": "worker"} for n in range(3)])
         self.jsonl("A-1", "sessions.jsonl", rows=[
             {"role": "worker", "round": 1, "model": "sonnet", "effort": "high", "resolved": ["claude-sonnet-5-5"]},
             {"role": "review", "round": 1, "model": "opus", "effort": "high", "resolved": ["claude-opus-5"],
@@ -6443,8 +6475,10 @@ class Measures(Case):
                     runner_hours=[{"time": "2026-12-08T09:00:00", "hours": 41.5}, {"time": "2026-12-08T11:00:00", "hours": 40.0}],
                     red_at="2026-12-08T10:00:00.000Z", fixed_at="2026-12-08T11:45:00+01:00")
         self.jsonl("starts.jsonl", rows=[
-            {"ticket": "A-1", "outcome": "refused"}, {"ticket": "A-1", "outcome": "started"}, {"ticket": "A-1", "outcome": "started"},
-            {"ticket": "B-1", "outcome": "blocked"}])
+            {"time": "2026-12-08T09:00:00", "ticket": "A-1", "outcome": "refused"},
+            {"time": "2026-12-08T09:01:00", "ticket": "A-1", "outcome": "started"},
+            {"time": "2026-12-08T09:02:00", "ticket": "A-1", "outcome": "started"},
+            {"time": "2026-12-08T09:03:00", "ticket": "B-1", "outcome": "blocked"}])
         self.jsonl("_master", "commands.jsonl", rows=[{"subcommand": "next"}, {"subcommand": "gate"}])
         out = self.report("M1")
         self.assertEqual(out[out.index("Measures"):], [
@@ -6470,10 +6504,313 @@ class Measures(Case):
         self.contract()
         self.ticket("A-1")
         self.ticket("B-1", milestone="M2")
-        self.jsonl("B-1", "events.jsonl", rows=[{"state": "worker"}] * 4)
+        self.jsonl("B-1", "events.jsonl", rows=[{"time": "2026-12-08T09:0%d:00" % n, "state": "worker"} for n in range(4)])
         out = self.report("M1")
-        self.assertIn(" 1 state changes recorded: not recorded", out)
+        self.assertIn(" 1 state changes recorded: not recorded (no events.jsonl in a run folder of the scope)", out)
         self.assertIn(" 1 state changes recorded: 4", self.report("M2"))
+
+
+def at(clock):
+    return "2026-12-16T%s:00" % clock
+
+
+def tokens(*counts):
+    return dict(zip(("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"), counts))
+
+
+class Throughput(Case):
+    """The block Throughput of `ar report` replayed from the records of two tickets that ran at once, a refused start, two
+    pauses, a lock wait, a wait for the owner and a fix ticket."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract()
+        self.ticket("A-1", result_line(date=TODAY))
+        self.ticket("A-2", result_line(date=TODAY), effort="M")
+        self.ticket("A-3", title="Fix: A-1 red", deps="[A-1]", found="branch")
+        self.status("A-3", status="waiting-for-owner")
+        self.ticket("A-4", effort="L")
+        self.jsonl("A-1", "sessions.jsonl", rows=[
+            {"role": "worker", "round": 1, "model": "sonnet", "effort": "high", "start": at("10:00"), "end": at("10:20"),
+             "usd": 0.5, "tokens": tokens(10, 1, 100, 20)},
+            {"role": "acceptance", "round": 1, "model": "haiku", "effort": "low", "start": at("10:20"), "end": at("10:30"),
+             "usd": 0.1, "tokens": tokens(5, 0, 50, 5)},
+            {"role": "review", "round": 1, "model": "sonnet", "effort": "high", "start": at("10:20"), "end": at("10:35"),
+             "usd": 0.4, "tokens": tokens(8, 0, 80, 12), "findings": []},
+            {"role": "worker", "round": 1, "start": at("10:35"), "pause_minutes": 90}])
+        self.jsonl("A-2", "sessions.jsonl", rows=[
+            {"role": "worker", "round": 1, "model": "gpt-x", "effort": "high", "provider": "codex", "start": at("10:10"),
+             "end": at("10:40"), "usd": None, "tokens": tokens(30, 0, 300, 40)},
+            {"role": "review", "round": 1, "model": "sonnet", "effort": "high", "start": at("10:40"), "end": at("10:50"),
+             "usd": 0.3, "tokens": tokens(6, 0, 60, 9), "findings": []},
+            {"role": "worker", "round": 1, "start": at("11:00"), "pause_minutes": 30}])
+        self.events("A-1", ("10:00", "worker", "session:worker"), ("10:20", "checkers", "session:acceptance,session:review"),
+                    ("10:35", "waiting-for-lock", "lock:merge-app"), ("10:40", "merging", "merge"),
+                    ("10:45", "waiting-for-pipeline", "master"), ("11:15", "gating", "pipeline"), ("11:25", "done", "none"))
+        self.events("A-2", ("10:10", "worker", "session:worker"), ("10:40", "checkers", "session:review"),
+                    ("10:50", "waiting-for-merge", "merge"), ("11:20", "waiting-for-pipeline", "master"),
+                    ("11:30", "gating", "pipeline"), ("11:40", "done", "none"))
+        self.events("A-3", ("12:00", "waiting-for-owner", "owner"), ("12:30", "open", "master"))
+        self.status("A-1", status="done", runner_hours=[{"time": at("10:00"), "hours": 41.5}],
+                    pipelines=[{"repo": "app", "id": 5, "status": "success", "seconds": 600}])
+        self.status("A-2", status="done", runner_hours=[{"time": at("10:10"), "hours": 40.0}])
+        self.jsonl("starts.jsonl", rows=[
+            {"time": at("09:59"), "ticket": "A-2", "outcome": "refused", "cause": "lane-full", "named": ["software"]},
+            {"time": at("10:00"), "ticket": "A-1", "outcome": "started", "cause": "passed", "named": []},
+            {"time": at("10:05"), "ticket": "A-3", "outcome": "refused", "cause": "lock", "named": ["repo-app"]},
+            {"time": at("10:06"), "ticket": "A-3", "outcome": "refused", "cause": "input", "named": ["A-3"]},
+            {"time": at("10:10"), "ticket": "A-2", "outcome": "started", "cause": "passed", "named": []}])
+        self.jsonl("_master", "commands.jsonl", rows=[{"time": at("10:44"), "subcommand": "next"},
+                                                     {"time": at("11:14"), "subcommand": "gate"}])
+
+    def jsonl(self, *path, rows):
+        write(os.path.join(self.p, ".agentic-run", *path), "".join(json.dumps(r) + "\n" for r in rows))
+
+    def events(self, tid, *rows):
+        self.jsonl(tid, "events.jsonl", rows=[{"time": at(clock), "state": state, "round": 1, "waiting_for": waiting}
+                                              for clock, state, waiting in rows])
+
+    def block(self, name):
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0].splitlines()
+        start = out.index(name)
+        return out[start:start + next(i for i, line in enumerate(out[start + 1:], 1) if not line.startswith(" "))]
+
+    def test_the_block_separates_cumulative_and_wall_minutes_waits_usage_pool_people_capacity_and_scope(self):
+        self.assertEqual(self.block("Throughput"), [
+            "Throughput",
+            " sessions: 5, cumulative 85 min, wall 50 min",
+            " pauses on a usage limit: 2, cumulative 120 min, wall 90 min",
+            " run time by wait: session 75 min, lock 5 min, merge 35 min, pipeline 20 min, master 40 min, owner 30 min",
+            " usage gpt-x/high/worker: 1 sessions, 30 min, tokens input 30, cache new 0, cache read 300, output 40, cost not reported",
+            " usage haiku/low/acceptance: 1 sessions, 10 min, tokens input 5, cache new 0, cache read 50, output 5, $0.10",
+            " usage sonnet/high/review: 2 sessions, 25 min, tokens input 14, cache new 0, cache read 140, output 21, $0.70",
+            " usage sonnet/high/worker: 1 sessions, 20 min, tokens input 10, cache new 1, cache read 100, output 20, $0.50",
+            " pool: 1.5 runner hours used, 41.5 left at the first start, 40 at the last; pipelines: 1 read, 10 min",
+            " wake use: not recorded (no record of the installation holds a wake)",
+            " master: 2 commands outside ticket sessions; its own sessions: not recorded (they run outside the script)",
+            " owner: its own minutes: not recorded (no record holds them)",
+            " capacity: starts refused by cause: input 1, lane-full 1, lock 1",
+            " scope: 4 tickets, S 2, M 1, L 1"])
+
+    def test_a_replayed_receipt_changes_no_total(self):
+        before = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
+        for path in glob.glob(os.path.join(self.p, ".agentic-run", "**", "*.jsonl"), recursive=True):
+            write(path, read(path) * 2)
+        self.assertEqual(run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0], before)
+
+    def test_a_status_set_by_hand_is_a_state_change_waiting_for_the_owner_or_the_master(self):
+        for status in ("waiting-for-owner", "open"):
+            run(ar.cmd_record, argparse.Namespace(project=self.p, ticket="A-4", status=status, note=""))
+        events = [json.loads(line) for line in read(os.path.join(self.p, ".agentic-run", "A-4", "events.jsonl")).splitlines()]
+        self.assertEqual([(e["state"], e["waiting_for"]) for e in events], [("waiting-for-owner", "owner"), ("open", "master")])
+
+
+def completed(tid, days_ago, minutes, cost, effort):
+    date = (datetime.date.today() - datetime.timedelta(days=days_ago)).isoformat()
+    return dict(tid=tid, effort=effort, tail="\n## Result\n\n- %s · done · sonnet · 1 round(s) · commits `abc1234` · %d min · %s\n"
+                % (date, minutes, cost))
+
+
+class Forecast(Case):
+    """The block Forecast of `ar report`: after five distinct completed tickets, daily after that, with the reference of the
+    contract counted once and no price for Codex tokens."""
+
+    REFERENCE = {"usd": 776.28, "source": "M6 ticket status report, includes Claude model usage"}
+
+    def setUp(self):
+        super().setUp()
+        self.contract(forecast_reference=self.REFERENCE)
+        for done in (completed("F-1", 6, 40, "$1.00", "S"), completed("F-2", 5, 44, "$2.00", "S"),
+                     completed("F-3", 5, 50, "$3.00", "S"), completed("F-4", 4, 120, "$6.00", "M")):
+            self.ticket(done.pop("tid"), **done)
+        for tid, effort in (("O-1", "S"), ("O-2", "M"), ("O-3", "L")):
+            self.ticket(tid, effort=effort)
+
+    def block(self):
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0].splitlines()
+        start = out.index("Forecast")
+        return out[start:out.index("Measures")]
+
+    def test_four_completed_tickets_trigger_no_forecast(self):
+        self.assertEqual(self.block(), ["Forecast", " not triggered: 4 of 5 distinct completed tickets"])
+
+    def test_the_fifth_completed_ticket_triggers_it_and_every_day_after_counts_one(self):
+        for done in (completed("F-5", 3, 130, "$7.00", "M"), completed("F-6", 1, 140, "not reported", "M")):
+            self.ticket(done.pop("tid"), **done)
+        fifth = (datetime.date.today() - datetime.timedelta(days=3)).isoformat()
+        self.assertEqual(self.block(), [
+            "Forecast",
+            " trigger: the fifth distinct completed ticket on %s, daily since: 4 forecasts to %s" % (fifth, TODAY),
+            " pace: 6 completed in 7 days, 0.86 a day",
+            " medians: S 44 min $2.00 (3 tickets), M 130 min $6.50 (3 tickets, 1 without a reported cost)",
+            " remaining: 3 tickets (S 1, M 1, L 1): 174 min, $8.50 at the medians of their effort, about 4 days at the pace; "
+            "no completed sample: L 1",
+            " Codex: tokens only, no price is derived from them",
+            " reference: USD 776.28, M6 ticket status report, includes Claude model usage; counted once, added to no total, "
+            "never a price of Codex"])
+        before = self.block()
+        for path in glob.glob(os.path.join(self.p, "docs", "epics", "a", "F-*.md")):
+            write(os.path.join(self.p, ".agentic-run", os.path.basename(path)[:-3], "events.jsonl"),
+                  json.dumps({"time": at("10:00"), "state": "done", "round": 1, "waiting_for": "none"}) + "\n")
+        for path in glob.glob(os.path.join(self.p, ".agentic-run", "*", "events.jsonl")):
+            write(path, read(path) * 3)
+        self.assertEqual(self.block(), before)
+
+    def test_without_the_reference_in_the_contract_it_is_named_as_not_declared(self):
+        self.contract()
+        self.ticket(**completed("F-5", 3, 130, "$7.00", "M"))
+        self.assertEqual(self.block()[-1], " reference: not declared (no forecast_reference in the contract)")
+        self.assertEqual(run(self.contract, forecast_reference={"usd": "776.28"})[2], 4)
+
+
+REVIEWED, LIB_REVIEWED, LANDED_LIB = "a" * 40, "1" * 40, "2222222"
+
+
+class Evidence(Case):
+    """`ar report --evidence` on a fixture of two repos, one merged by merge request and one by the local squash merge: one
+    row per criterion and repo, bound to the commits both verdicts judged."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract(repos={"app": {"path": "app", "checklist": "core", "merge": "request", "required_jobs": ["e2e"],
+                                     "push_url": "https://gitlab.example/grp/app.git"},
+                             "lib": {"path": "lib", "checklist": "core"}})
+        self.ticket("A-1", other_repos="[lib]", check="make test", proof="make e2e",
+                    tail="- two [proof]\n\n## Result\n\n- %s · done · sonnet · 1 round(s) · commits `aaaaaaa` `%s`\n"
+                    % (TODAY, LANDED_LIB))
+        self.run_dir = os.path.join(self.p, ".agentic-run", "A-1")
+        self.verdicts(acceptance={"sha": {"app": REVIEWED, "lib": LIB_REVIEWED}, "criteria": [
+                          {"text": "one", "passed": True, "evidence": "make test: 4 passed"},
+                          {"text": "two", "passed": True, "evidence": "deferred"}]},
+                      review={"sha": {"app": REVIEWED, "lib": LIB_REVIEWED}, "findings": [
+                          {"severity": "minor", "file": "a.py", "line": 3, "problem": "the empty response is not handled"}],
+                          **CLEAN_REVIEW_FIELDS, "unproven": ["what only a live run shows"]})
+        self.record(status="done", commit="aaaaaaa " + LANDED_LIB, judged={"app": REVIEWED, "lib": LIB_REVIEWED},
+                    judged_id="A-1", merges={"app": {
+                        "reviewed": REVIEWED, "iid": 3, "url": "https://gitlab.example/grp/app/-/merge_requests/3",
+                        "merged": REVIEWED, "merged_at": "2026-12-16T10:00:00.000Z",
+                        "pipeline": {"id": 41, "status": "success", "finished_at": "2026-12-16T09:50:00.000Z"}}},
+                    pipelines=[{"repo": "app", "id": 42, "status": "success", "seconds": 60, "jobs": [
+                        {"name": "e2e", "id": 61, "status": "success", "finished_at": "2026-12-16T10:20:00.000Z"}]},
+                        {"repo": "lib", "id": 43, "status": "success", "seconds": 30}],
+                    e2e=[{"proof": "make e2e", "result": "passed", "date": "2026-12-16", "minutes": 3}])
+
+    def verdicts(self, **files):
+        for name, body in files.items():
+            write(os.path.join(self.run_dir, name + ".json"), json.dumps(body))
+
+    def hashes(self):
+        return {name: ar.read_verdict(os.path.join(self.run_dir, name))[0] for name in ar.VERDICTS}
+
+    def record(self, **fields):
+        st = ar.load_json(os.path.join(self.run_dir, "status.json")) or {}
+        self.status("A-1", **dict(st, judged_verdicts=self.hashes(), **fields))
+
+    def evidence(self, *tickets):
+        return run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=list(tickets)))
+
+    def refusals(self):
+        out, _, code = self.evidence()
+        return [line for line in out.splitlines() if " refused: " in line], code
+
+    def test_one_row_per_criterion_and_repo_bound_to_the_reviewed_commit_with_every_finding(self):
+        out, err, code = self.evidence()
+        h = {name: digest[:12] for name, digest in self.hashes().items()}
+        common = {"app": "reviewed %s, landed %s by merge request !3, branch pipeline 41 success, pipeline 42 success (e2e 61 "
+                         "success)" % (REVIEWED[:12], REVIEWED[:12]),
+                  "lib": "reviewed %s, landed %s by squash merge, no branch pipeline, pipeline 43 success" % (
+                      LIB_REVIEWED[:12], LANDED_LIB)}
+        self.assertEqual(out.splitlines(), [
+            "Evidence",
+            "A-1 1 app: %s, stage check, command make test, findings 1, omitted 1, passed: make test: 4 passed" % common["app"],
+            "A-1 1 lib: %s, stage check, command make test, findings 1, omitted 1, passed: make test: 4 passed" % common["lib"],
+            "A-1 2 app: %s, stage proof, command make e2e, findings 1, omitted 1, passed in the proof round 2026-12-16" % common["app"],
+            "A-1 2 lib: %s, stage proof, command make e2e, findings 1, omitted 1, passed in the proof round 2026-12-16" % common["lib"],
+            "A-1 finding minor a.py:3: the empty response is not handled",
+            "A-1 omitted: what only a live run shows",
+            "A-1: proven, acceptance %s and review %s judged the reviewed commits" % (h["acceptance.json"], h["review.json"]),
+            "Evidence: 1 proven, 0 not proven, 0 refused"])
+        self.assertEqual((err, code), ("", None))
+
+    def test_an_unproven_criterion_and_a_merge_without_its_gate_are_no_success(self):
+        self.record(status="waiting-for-pipeline", e2e=[{"proof": "make e2e", "result": "failed", "date": "2026-12-16"}])
+        out, _, code = self.evidence()
+        self.assertIn("A-1 2 app: reviewed %s" % REVIEWED[:12], out)
+        self.assertIn(", stage proof, command make e2e, findings 1, omitted 1, unproven: waits for the proof round\n", out)
+        self.assertIn("A-1 unproven: criterion 2 waits for the proof round\nA-1 unproven: status waiting-for-pipeline\n"
+                      "A-1: not proven", out)
+        self.assertEqual(code, 3)
+        self.verdicts(acceptance=dict(json.loads(read(os.path.join(self.run_dir, "acceptance.json"))), criteria=[
+            {"text": "one", "passed": False, "evidence": "make test: 1 failed"}, {"text": "two", "passed": True, "evidence": "deferred"}]))
+        self.record(status="done")
+        out, _, code = self.evidence()
+        self.assertIn("not passed: make test: 1 failed", out)
+        self.assertIn("A-1 unproven: criterion 1 not passed", out)
+
+    def test_a_rebase_the_merge_step_recorded_explains_the_new_commit(self):
+        self.record(merges=dict(self.recorded("merges"), app=dict(self.recorded("merges")["app"], rebased_from="9" * 40)))
+        out, _, code = self.evidence()
+        self.assertIn("landed %s by merge request !3 after a rebase from %s," % (REVIEWED[:12], "9" * 12), out)
+        self.assertEqual(code, None, out)
+
+    def recorded(self, key):
+        return json.loads(read(os.path.join(self.run_dir, "status.json")))[key]
+
+    def test_an_unexplained_change_of_the_commit_is_refused(self):
+        app = self.recorded("merges")["app"]
+        self.record(merges={"app": dict(app, merged="b" * 40)})
+        self.assertEqual(self.refusals(), (["A-1 refused: unexplained change: app landed %s, the verdicts judged %s" % (
+            "b" * 12, REVIEWED[:12])], 3))
+        self.record(merges={"app": dict(app, reviewed="b" * 40, merged="b" * 40)})
+        self.assertEqual(self.refusals()[0], ["A-1 refused: unexplained change: the merge request of app was reviewed at %s, "
+                                              "the verdicts judged %s" % ("b" * 12, REVIEWED[:12])])
+
+    def test_a_skipped_required_job_is_refused(self):
+        pipelines = self.recorded("pipelines")
+        pipelines[0]["jobs"][0]["status"] = "skipped"
+        self.record(pipelines=pipelines)
+        self.assertEqual(self.refusals(), (["A-1 refused: skipped required job: e2e of app skipped in pipeline 42"], 3))
+        pipelines[0]["jobs"] = []
+        self.record(pipelines=pipelines)
+        self.assertEqual(self.refusals()[0], ["A-1 refused: skipped required job: e2e of app not in pipeline 42"])
+
+    def test_a_missing_row_is_refused(self):
+        acceptance = json.loads(read(os.path.join(self.run_dir, "acceptance.json")))
+        self.verdicts(acceptance=dict(acceptance, criteria=acceptance["criteria"][:1]))
+        self.record()
+        self.assertEqual(self.refusals(), (["A-1 refused: missing row: acceptance.json holds 1 criteria for the 2 of the ticket"], 3))
+        self.verdicts(acceptance=acceptance)
+        self.record(judged={"app": REVIEWED})
+        self.assertEqual(self.refusals()[0], ["A-1 refused: missing row: lib has no judged commit"])
+
+    def test_a_late_retry_is_refused(self):
+        app = self.recorded("merges")["app"]
+        self.record(merges={"app": dict(app, pipeline=dict(app["pipeline"], finished_at="2026-12-16T10:05:00.000Z"))})
+        self.assertEqual(self.refusals(), (["A-1 refused: late retry: branch pipeline 41 of app ended at "
+                                            "2026-12-16T10:05:00.000Z, after the merge at 2026-12-16T10:00:00.000Z"], 3))
+        self.record(merges={"app": dict(app, pipeline=dict(app["pipeline"], status="running", finished_at=None))})
+        self.assertEqual(self.refusals()[0], ["A-1 refused: late retry: branch pipeline 41 of app was running at the merge at "
+                                              "2026-12-16T10:00:00.000Z"])
+
+    def test_a_swapped_verdict_or_report_is_refused(self):
+        review = read(os.path.join(self.run_dir, "review.json"))
+        write(os.path.join(self.run_dir, "review.json"), review.replace("the empty response", "another ticket's response"))
+        self.assertEqual(self.refusals(), (["A-1 refused: review.json is not the verdict recorded as clean"], 3))
+        write(os.path.join(self.run_dir, "review.json"), review.replace(REVIEWED, "c" * 40))
+        self.record()
+        self.assertEqual(self.refusals()[0], ["A-1 refused: review.json judged %s of app, the record %s" % ("c" * 12, REVIEWED[:12])])
+        write(os.path.join(self.run_dir, "review.json"), review)
+        self.record(judged_id="B-1")
+        self.assertEqual(self.refusals()[0], ["A-1 refused: the record is of ticket B-1"])
+
+    def test_a_ticket_without_a_judged_commit_is_refused_and_one_never_checked_is_left_out(self):
+        self.ticket("A-2")
+        self.ticket("A-3")
+        self.status("A-3", status="done")
+        out, _, code = self.evidence("A-3")
+        self.assertEqual(out.splitlines(), ["Evidence", "A-3 refused: the run recorded no commit the verdicts judged",
+                                            "A-3: refused", "Evidence: 0 proven, 0 not proven, 1 refused"])
+        self.assertNotIn("A-2", self.evidence()[0])
 
 
 class Records(Case):
@@ -6521,7 +6858,8 @@ class Records(Case):
         text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
         for word in ("events.jsonl", "starts.jsonl", "commands.jsonl", "gitlab-reads.jsonl", "round1.patch", "`cause`", "`effort`",
                      "`resolved`", "`pause_minutes`", "`pipelines`", "`runner_hours`", "`red_at`", "`fixed_at`", "`found`",
-                     "`findings`", "Measures", "recovered_after_seconds", "not recorded"):
+                     "`findings`", "Measures", "recovered_after_seconds", "not recorded", "`judged_id`", "`forecast_reference`",
+                     "--evidence", "Throughput", "Forecast", "## Evidence"):
             self.assertIn(word, text)
 
 

@@ -278,7 +278,7 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         (self.run_dir / "sessions.jsonl").write_text(json.dumps({"role": "worker", "model": MODELS[0], "provider": "codex",
                                                                  "usd": None}) + "\n", encoding="utf-8")
         with mock.patch.object(ar, "DEFAULTS", str(self.root / "missing.json")):
-            stdout, stderr, code = run(ar.cmd_report, argparse.Namespace(project=str(self.project), milestone=None))
+            stdout, stderr, code = run(ar.cmd_report, argparse.Namespace(project=str(self.project), milestone=None, evidence=None))
         self.assertIsNone(code, stderr)
         self.assertIn("Cost: not reported", stdout)
 
@@ -292,7 +292,7 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
                           "- 2026-12-13 · done · gpt-6.2-sol · 1 round(s) · commits `abc1234` · 4 min · not reported\n",
                           encoding="utf-8")
         with mock.patch.object(ar, "DEFAULTS", str(self.root / "missing.json")):
-            stdout, stderr, code = run(ar.cmd_report, argparse.Namespace(project=str(self.project), milestone=None))
+            stdout, stderr, code = run(ar.cmd_report, argparse.Namespace(project=str(self.project), milestone=None, evidence=None))
         self.assertIsNone(code, stderr)
         self.assertIn("Cost: not reported", stdout)
         self.assertIn("Minutes: 4 in runs", stdout)

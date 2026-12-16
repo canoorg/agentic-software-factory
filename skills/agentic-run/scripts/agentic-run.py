@@ -15,8 +15,11 @@
   proofs <project> [--only ID] [--long] [--setup|--skip-setup]
                                                      run the deferred e2e proofs against main, under the k3d lock
   down   <project>                                   stop every resource of the contract (end of the work, after a crash)
-  report <project> [--milestone M1-M4]               per ticket: status, model, rounds, minutes, cost, e2e; then the sums and
-                                                     the block Measures (the ten measures of the premortem)
+  report <project> [--milestone M1-M4] [--evidence [ID ...]]
+                                                     per ticket: status, model, rounds, minutes, cost, e2e; then the sums and
+                                                     the blocks Throughput, Forecast and Measures (the ten measures of the
+                                                     premortem); with --evidence one row per criterion and repo bound to the
+                                                     commits both verdicts judged, exit 3 unless every ticket is proven
   watchdog <project> [--session ID --task TEXT [--milestone M5] | --off]
                                                      set or clear the master's standing task; without flags one line:
                                                      WAKE <session> <reason> or IDLE <reason>
@@ -42,6 +45,7 @@ No session pushes with git; agentic-push-ticket.py pushes the ticket branch of a
 Formats: ../agentic-ticket-format.md
 """
 import argparse
+import collections
 import contextlib
 import fcntl
 import datetime
@@ -136,6 +140,7 @@ SESSION_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "TZ
                "JAVA_HOME", "DOCKER_HOST")
 SESSION_ENV_PREFIXES = ("LC_",)
 EFFORTS = ("S", "M", "L")
+TOKEN_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 FOUNDS = ("local", "branch", "default-branch", "smoke", "full-proof", "visitor")
 FOUND_REQUIRED_AFTER = "2026-12-08"
 SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
@@ -323,6 +328,9 @@ def load_contract(project):
     if "merge_minutes" in c and (isinstance(c["merge_minutes"], bool) or not isinstance(c["merge_minutes"], (int, float))
                                  or c["merge_minutes"] < 0):
         die("Contract key 'merge_minutes' must be a number of minutes", 4)
+    ref = c.get("forecast_reference")
+    if ref is not None and not (isinstance(ref, dict) and type(ref.get("usd")) in (int, float) and filled_text(ref.get("source"))):
+        die("Contract key 'forecast_reference' must be {\"usd\": <number>, \"source\": \"<what it measured>\"}", 4)
     for name, cfg in c["repos"].items():
         if cfg.get("merge", "request") != "request":
             die("Repo %s: 'merge' is \"request\" or absent (the local squash merge)" % name, 4)
@@ -1509,8 +1517,7 @@ class Sessions:
                  "resolved": sorted(sess["modelUsage"]) if isinstance(sess.get("modelUsage"), dict) else [],
                  "error": bool(sess.get("is_error")), "session": sess.get("session_id"),
                  "message": " ".join(str(sess.get("result", "")).split())[:300] if sess.get("is_error") else "",
-                 "tokens": {k: use.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens",
-                                                       "cache_read_input_tokens", "output_tokens")}}
+                 "tokens": {k: use.get(k, 0) for k in TOKEN_KEYS}}
         entry.update(more or {})
         if provider == "codex":
             entry["provider"] = provider
@@ -2163,9 +2170,10 @@ def cmd_start(a):
 
 
 def note_judged(run, t, wt_of):
-    """What the clean verdicts in the run folder judged: the head of every repo, the ticket and the verdicts themselves."""
+    """What the clean verdicts in the run folder judged: the head of every repo, the ticket by its ID and its text, and the
+    verdicts themselves."""
     amend_status(run, judged={name: git(path, "rev-parse", "HEAD") for name, path in wt_of.items()},
-                 judged_ticket=ticket_digest(t),
+                 judged_id=t["id"], judged_ticket=ticket_digest(t),
                  judged_verdicts={name: (read_verdict(os.path.join(run, name)) or ("",))[0] for name in VERDICTS})
 
 
@@ -2508,9 +2516,7 @@ def start_ticket(a, ctx):
     print("Model %s, rounds %d of %d, turns %d, %d min, %s" % (
         worker, round_no, MAX_ROUNDS, tot.get("turns", 0), (time.time() - started) // 60,
         cost_label(tot.get("usd"), tot.get("unreported_cost"))))
-    print("Tokens: input %d, cache new %d, cache read %d, output %d" % tuple(
-        tot.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
-                                "output_tokens")))
+    print("Tokens: input %d, cache new %d, cache read %d, output %d" % tuple(tot.get(k, 0) for k in TOKEN_KEYS))
     print("Acceptance %d of %d, review %d blocker, %d major, %d minor, commit %s" % (
         len(crit) - len(failed), len(crit), sev.count("blocker"), sev.count("major"), sev.count("minor"),
         " ".join(commits)))
@@ -2691,9 +2697,9 @@ def pushed_commit(name, path, short, main):
     return tip
 
 
-def jobs_verdict(api, p, jobs, ordered):
-    """'' when every named job ended success, and those of the contract in their order; else what is wrong."""
-    ran = {j.get("name"): j for j in gitlab_get("%s/pipelines/%s/jobs?per_page=100" % (api, p["id"]))}
+def jobs_verdict(ran, jobs, ordered):
+    """'' when every named job ended success, and those of the contract in their order; else what is wrong. `ran` holds the
+    jobs of the pipeline by name."""
     for name in jobs:
         if (ran.get(name) or {}).get("status") != "success":
             return "job %s %s" % (name, ran[name].get("status") if name in ran else "missing")
@@ -2715,9 +2721,11 @@ def pipeline_verdict(api, sha, main, jobs, ordered):
     text = "pipeline %s %s %s" % (p.get("id"), p.get("status"), p.get("web_url", ""))
     if p.get("status") in RUNNING_PIPELINE:
         return "wait", text, p
-    if p.get("status") != "success":
-        return "red", text, p
-    wrong = jobs_verdict(api, p, jobs, ordered) if jobs else ""
+    if p.get("status") != "success" or not jobs:
+        return "red" if p.get("status") != "success" else "green", text, p
+    ran = {j.get("name"): j for j in gitlab_get("%s/pipelines/%s/jobs?per_page=100" % (api, p["id"]))}
+    p = dict(p, jobs=[{key: ran[name].get(key) for key in ("name", "id", "status", "finished_at")} for name in jobs if name in ran])
+    wrong = jobs_verdict(ran, jobs, ordered)
     return ("red", "%s in %s" % (wrong, text), p) if wrong else ("green", text, p)
 
 
@@ -2727,10 +2735,11 @@ def gitlab_time(text):
 
 def pipeline_record(repo, p):
     """What the gate keeps of a pipeline it read: its duration from creation to its last update, which holds the time it
-    queued, as the list of pipelines gives no other."""
+    queued, as the list of pipelines gives no other, and the jobs it named and read, each with its ID."""
     created, updated = p.get("created_at"), p.get("updated_at")
     seconds = int((gitlab_time(updated) - gitlab_time(created)).total_seconds()) if created and updated else None
-    return {"repo": repo, "id": p.get("id"), "status": p.get("status"), "seconds": seconds}
+    return dict({"repo": repo, "id": p.get("id"), "status": p.get("status"), "seconds": seconds},
+                **({"jobs": p["jobs"]} if "jobs" in p else {}))
 
 
 def push_line(pushes, merge_pushes, branch):
@@ -3743,7 +3752,8 @@ def compare_merged(run, requested, main):
         if mr.get("state") != "merged":
             continue
         merged, reviewed = str(merged_commit(mr)), merges[name]["reviewed"]
-        note_merge(run, name, merged=merged, merged_at=mr.get("merged_at"))
+        note_merge(run, name, merged=merged, merged_at=mr.get("merged_at"),
+                   pipeline={key: (mr.get("head_pipeline") or {}).get(key) for key in ("id", "status", "finished_at")})
         print("Merge request %s: %s merged %s" % (name, mr.get("web_url"), merged[:12]))
         if merged != reviewed:
             differ.append("%s: GitLab merged %s, the checkers judged %s (%s)" % (
@@ -4732,16 +4742,18 @@ def from_ticket_session():
 
 
 def read_jsonl(path):
-    """The lines of a .jsonl record as dicts; None without the file. A line a crash cut short is no record."""
+    """The lines of a .jsonl record as dicts; None without the file. A line a crash cut short is no record, and a line that
+    repeats an earlier one of the file is the same receipt replayed, counted once: every line carries its time."""
     if not os.path.isfile(path):
         return None
-    rows = []
+    rows, seen = [], set()
     with open(path, encoding="utf-8") as f:
         for line in f:
             try:
-                rows.append(json.loads(line))
+                rows += [] if line in seen else [json.loads(line)]
             except ValueError:
                 continue
+            seen.add(line)
     return rows
 
 
@@ -4787,9 +4799,22 @@ def red_to_fix_minutes(project, tickets):
     return out
 
 
+def unrecorded(reason):
+    return "%s (%s)" % (NOT_RECORDED, reason)
+
+
+NO_EFFORT = unrecorded("no session of the scope carries effort")
+NO_EVENTS = unrecorded("no events.jsonl in a run folder of the scope")
+NO_STARTS = unrecorded("no .agentic-run/starts.jsonl")
+NO_COMMANDS = unrecorded("no .agentic-run/_master/commands.jsonl")
+NO_PIPELINES = unrecorded("no status.json of the scope holds pipelines")
+NO_HOURS = unrecorded("no start recorded runner_hours")
+
+
 def measures(project, scope):
-    """The ten measures of the premortem (spec m6, 5.11) as printed lines: a number, or `not recorded` where nothing was
-    recorded. A measure that counts sessions counts only when sessions of this script version (those with `effort`) exist."""
+    """The ten measures of the premortem (spec m6, 5.11) as printed lines: a number, or `not recorded` with the reason where
+    nothing was recorded. A measure that counts sessions counts only when sessions of this script version (those with
+    `effort`) exist."""
     ids = {t["id"] for t in scope}
     sessions_by_ticket = run_records(project, scope, "sessions.jsonl")
     sessions = recorded(sessions_by_ticket) or []
@@ -4807,20 +4832,175 @@ def measures(project, scope):
     patches = sum(os.path.isfile(os.path.join(project, ".agentic-run", t["id"], "round1.patch")) for t in scope)
     fixed = red_to_fix_minutes(project, scope)
     rows = [
-        ("state changes recorded", NOT_RECORDED if events is None else len(events)),
-        ("worker rounds caused by a verdict", sum(e.get("cause", ["none"]) != ["none"] for e in sessions) if era else NOT_RECORDED),
-        ("starts recorded", NOT_RECORDED if starts is None else "%d (%s)" % (len(starts), ", ".join(
+        ("state changes recorded", NO_EVENTS if events is None else len(events)),
+        ("worker rounds caused by a verdict", sum(e.get("cause", ["none"]) != ["none"] for e in sessions) if era else NO_EFFORT),
+        ("starts recorded", NO_STARTS if starts is None else "%d (%s)" % (len(starts), ", ".join(
             "%s %d" % (o, sum(r.get("outcome") == o for r in starts)) for o in ("started", "refused", "blocked")))),
         ("fix tickets with found", "%d of %d (%s)" % (len(fixes), sum(is_fix(t) for t in scope), counted(
-            {f: sum(t["found"] == f for t in fixes) for f in FOUNDS}, FOUNDS)) if fixes else NOT_RECORDED),
-        ("first-round majors and blockers", NOT_RECORDED if first is None else "%d (%s)" % (sum(first.values()), counted(first))),
-        ("first-round diffs kept", patches if era else NOT_RECORDED),
-        ("commands outside ticket sessions recorded", NOT_RECORDED if commands is None else len(commands)),
-        ("pauses on a usage limit", "%d (%d min)" % (len(pauses), sum(pauses)) if era else NOT_RECORDED),
-        ("pipelines read: %s, runner hours left at the last start" % (NOT_RECORDED if pipelines is None else len(pipelines)),
-         hours[-1]["hours"] if hours else NOT_RECORDED),
-        ("minutes from a red default-branch pipeline to its fix", ", ".join(fixed) or NOT_RECORDED)]
+            {f: sum(t["found"] == f for t in fixes) for f in FOUNDS}, FOUNDS)) if fixes
+         else unrecorded("no fix ticket of the scope carries found")),
+        ("first-round majors and blockers", unrecorded("no first-round review recorded findings") if first is None
+         else "%d (%s)" % (sum(first.values()), counted(first))),
+        ("first-round diffs kept", patches if era else NO_EFFORT),
+        ("commands outside ticket sessions recorded", NO_COMMANDS if commands is None else len(commands)),
+        ("pauses on a usage limit", "%d (%d min)" % (len(pauses), sum(pauses)) if era else NO_EFFORT),
+        ("pipelines read: %s, runner hours left at the last start" % (NO_PIPELINES if pipelines is None else len(pipelines)),
+         hours[-1]["hours"] if hours else NO_HOURS),
+        ("minutes from a red default-branch pipeline to its fix",
+         ", ".join(fixed) or unrecorded("no status.json of the scope holds red_at and fixed_at"))]
     return ["Measures"] + ["%2d %s: %s" % (n, label, value) for n, (label, value) in enumerate(rows, 1)]
+
+
+def minutes_of(spans):
+    """(cumulative, wall) minutes of (start, end) spans: the sum of their lengths, and the length of their union, which
+    counts a minute that several spans share once."""
+    total = wall = 0.0
+    reach = None
+    for begin, end in sorted(spans):
+        total += (end - begin).total_seconds()
+        wall += max((end - max(begin, reach or begin)).total_seconds(), 0)
+        reach = max(end, reach or end)
+    return round(total / 60), round(wall / 60)
+
+
+WAITS = ("session", "lock", "merge", "pipeline", "master", "owner")
+
+
+def waits(events_by_ticket):
+    """Seconds the runs spent per kind of wait, the part of `waiting_for` before its colon: each event of a run lasts until
+    its next one; the last event of a run is still open and not counted."""
+    spent = dict.fromkeys(WAITS, 0.0)
+    for rows in filter(None, events_by_ticket.values()):
+        timed = sorted((datetime.datetime.fromisoformat(e["time"]), str(e.get("waiting_for")).split(":")[0])
+                       for e in rows if e.get("time"))
+        for (begin, kind), (end, _) in zip(timed, timed[1:]):
+            if kind in spent:
+                spent[kind] += (end - begin).total_seconds()
+    return spent
+
+
+def usage_lines(sessions):
+    """Per model, effort and role: sessions, minutes, tokens and cost. A session without a reported cost (Codex reports none)
+    adds nothing to the cost and is named."""
+    groups = {}
+    for e in sessions:
+        g = groups.setdefault((str(e.get("model")), str(e.get("effort")), str(e.get("role"))), [0, 0.0, [0] * 4, 0.0, 0])
+        g[0] += 1
+        g[1] += (datetime.datetime.fromisoformat(e["end"]) - datetime.datetime.fromisoformat(e["start"])).total_seconds()
+        g[2] = [n + ((e.get("tokens") or {}).get(key) or 0) for n, key in zip(g[2], TOKEN_KEYS)]
+        g[3] += e.get("usd") or 0
+        g[4] += e.get("usd") is None
+    for key, (n, seconds, counts, usd, unpriced) in sorted(groups.items()):
+        cost = "cost not reported" if unpriced == n else "$%.2f" % usd + (
+            ", %d without a reported cost" % unpriced if unpriced else "")
+        yield " usage %s: %d sessions, %d min, tokens input %d, cache new %d, cache read %d, output %d, %s" % (
+            "/".join(key), n, round(seconds / 60), *counts, cost)
+
+
+def throughput(project, scope):
+    """The block Throughput: cumulative and wall minutes of the sessions and of the pauses on a usage limit, the run time by
+    what the runs waited for (the lead time of measure 1 split), usage by model, effort and role, pool hours and pipelines,
+    the master, the owner, refused starts by cause and the scope. A field no record holds says so and why; it is never 0."""
+    sessions = recorded(run_records(project, scope, "sessions.jsonl")) or []
+    era = any("effort" in e for e in sessions)
+    measured = [e for e in sessions if "effort" in e and e.get("start") and e.get("end")]
+    pauses = [e for e in sessions if "pause_minutes" in e and e.get("start")]
+    events = run_records(project, scope, "events.jsonl")
+    statuses = [load_json(os.path.join(project, ".agentic-run", t["id"], "status.json")) or {} for t in scope]
+    hours = sorted((h for st in statuses for h in st.get("runner_hours", [])), key=lambda h: h["time"])
+    pipelines = [x for st in statuses for x in st.get("pipelines", [])] if any("pipelines" in st for st in statuses) else None
+    ids = {t["id"] for t in scope}
+    starts = read_jsonl(os.path.join(project, ".agentic-run", "starts.jsonl"))
+    commands = read_jsonl(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"))
+    spans = [(datetime.datetime.fromisoformat(e["start"]), datetime.datetime.fromisoformat(e["end"])) for e in measured]
+    paused = [(datetime.datetime.fromisoformat(e["start"]), datetime.datetime.fromisoformat(e["start"])
+               + datetime.timedelta(minutes=e["pause_minutes"])) for e in pauses]
+    spent = waits(events)
+    lines = ["Throughput",
+             " sessions: " + ("%d, cumulative %d min, wall %d min" % ((len(spans),) + minutes_of(spans)) if measured else NO_EFFORT),
+             " pauses on a usage limit: " + ("%d, cumulative %d min, wall %d min" % ((len(paused),) + minutes_of(paused))
+                                             if era else NO_EFFORT),
+             " run time by wait: " + (", ".join("%s %d min" % (k, round(spent[k] / 60)) for k in WAITS)
+                                      if recorded(events) is not None else NO_EVENTS)]
+    lines += list(usage_lines(measured)) or [" usage by model, effort and role: " + NO_EFFORT]
+    pool = "%g runner hours used, %g left at the first start, %g at the last" % (
+        hours[0]["hours"] - hours[-1]["hours"], hours[0]["hours"], hours[-1]["hours"]) if hours else NO_HOURS
+    lines += [" pool: %s; pipelines: %s" % (pool, NO_PIPELINES if pipelines is None else "%d read, %d min" % (
+                  len(pipelines), round(sum(p.get("seconds") or 0 for p in pipelines) / 60))),
+              " wake use: " + unrecorded("no record of the installation holds a wake"),
+              " master: %s; its own sessions: %s" % ("commands " + NO_COMMANDS if commands is None else
+                                                     "%d commands outside ticket sessions" % len(commands),
+                                                     unrecorded("they run outside the script")),
+              " owner: its own minutes: " + unrecorded("no record holds them"),
+              " capacity: " + (NO_STARTS if starts is None else "starts refused by cause: " + (counted(collections.Counter(
+                  str(r.get("cause")) for r in starts if r.get("ticket") in ids and r.get("outcome") == "refused")) or "none")),
+              " scope: %d tickets, %s" % (len(scope), counted({e: sum(t.get("effort") == e for t in scope) for e in EFFORTS},
+                                                               EFFORTS))]
+    return lines
+
+
+FORECAST_AFTER = 5
+
+
+def forecast(c, scope, state, figures):
+    """The block Forecast, triggered by the fifth distinct completed ticket of the scope and due once a day after it: the
+    pace, the medians of minutes and cost per effort of the completed tickets, what the remaining tickets take at them, and
+    the reference of the contract (`forecast_reference`), printed once and added to no total. Codex reports tokens and no
+    price, so no cost is derived for its sessions. A ticket counts once however often its records repeat."""
+    done = sorted((state[t["id"]][2], t["id"]) for t in scope if status_of(state, t["id"]) == DONE)
+    if len(done) < FORECAST_AFTER:
+        return ["Forecast", " not triggered: %d of %d distinct completed tickets" % (len(done), FORECAST_AFTER)]
+    today = datetime.date.today()
+    first, fifth = (datetime.date.fromisoformat(done[i][0]) for i in (0, FORECAST_AFTER - 1))
+    days = (today - first).days + 1
+    pace = len(done) / days
+    efforts = {t["id"]: t.get("effort") for t in scope}
+    medians, notes = {}, []
+    for effort in EFFORTS:
+        sample = [figures[tid] for _, tid in done if efforts[tid] == effort]
+        if sample:
+            costs = [f["cost"] for f in sample if f["cost"] and not f["unreported"]]
+            medians[effort] = (statistics.median(f["minutes"] for f in sample), statistics.median(costs) if costs else None)
+            notes.append("%s %d min %s (%d tickets%s)" % (
+                effort, medians[effort][0], "$%.2f" % medians[effort][1] if costs else "cost not reported", len(sample),
+                ", %d without a reported cost" % (len(sample) - len(costs)) if len(costs) < len(sample) else ""))
+    left = [efforts[t["id"]] for t in scope if status_of(state, t["id"]) != DONE]
+    unsampled = collections.Counter(e for e in left if e not in medians)
+    ref = c.get("forecast_reference")
+    return ["Forecast",
+            " trigger: the fifth distinct completed ticket on %s, daily since: %d forecasts to %s" % (
+                fifth, (today - fifth).days + 1, today.isoformat()),
+            " pace: %d completed in %d days, %.2f a day" % (len(done), days, pace),
+            " medians: " + ", ".join(notes),
+            " remaining: %d tickets (%s): %d min, $%.2f at the medians of their effort, about %d days at the pace%s" % (
+                len(left), counted(collections.Counter(left), EFFORTS), sum(medians[e][0] for e in left if e in medians),
+                sum(medians[e][1] or 0 for e in left if e in medians), math.ceil(len(left) / pace),
+                "; no completed sample: " + counted(unsampled, EFFORTS) if unsampled else ""),
+            " Codex: tokens only, no price is derived from them",
+            " reference: " + ("USD %.2f, %s; counted once, added to no total, never a price of Codex" % (ref["usd"], ref["source"])
+                              if ref else "not declared (no forecast_reference in the contract)")]
+
+
+def ticket_figures(project, t, state):
+    """Status, worker models in the order they ran, rounds, minutes, cost and e2e results of a ticket, from its run folder,
+    else from its Result line, which keeps minutes and cost of a done ticket."""
+    run, row = os.path.join(project, ".agentic-run", t["id"]), state.get(t["id"])
+    st = load_json(os.path.join(run, "status.json")) or {}
+    workers, spent = [], 0.0
+    unreported = st.get("unreported_cost", False)
+    for e in read_jsonl(os.path.join(run, "sessions.jsonl")) or []:
+        workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
+        spent += e.get("usd") or 0
+        unreported = unreported or e.get("provider") == "codex" and e.get("usd") is None
+    with open(t["path"], encoding="utf-8") as f:
+        m = re.search(r"^## Result\n\n- .* · (\d+) min · (?:\$([\d.]+)(?: recorded, some cost )?)?(not reported)?$",
+                      f.read(), re.M)
+    return {"status": status_of(state, t["id"]),
+            "workers": ">".join(dict.fromkeys(filter(None, workers))) or (row[3] if row else "–"),
+            "rounds": len(workers) or (row[4] if row else "–"), "minutes": st.get("minutes") or (int(m.group(1)) if m else 0),
+            "cost": st.get("usd") or (float(m.group(2)) if m and m.group(2) else spent),
+            "unreported": unreported or bool(m and m.group(3)),
+            "e2e": [e for e in st.get("e2e", []) if isinstance(e, dict)]}
 
 
 def merged_lines(project, scope, state):
@@ -4835,48 +5015,193 @@ def merged_lines(project, scope, state):
             len({p[0] for p in pairs if p[2] != p[3]}), len({p[0] for p in pairs})))
 
 
+EVIDENCE_STATES = ("checked", WAITING_MERGE, WAITING, DONE)
+
+
+def binding_refusals(run, t, st, judged):
+    """Why the verdicts of the run folder are not bound to the ticket and to the commits the record says they judged: a
+    record of another ticket, a verdict file other than the one recorded as clean, a verdict of another commit."""
+    if st.get("judged_id") != t["id"]:
+        return ["the record is of ticket %s" % st["judged_id"] if st.get("judged_id") else "the record names no ticket"]
+    refusals, repos = [], repo_names(t)
+    for name in VERDICTS:
+        verdict = read_verdict(os.path.join(run, name))
+        if not verdict or verdict[0] != (st.get("judged_verdicts") or {}).get(name):
+            refusals.append("%s is not the verdict recorded as clean" % name)
+            continue
+        sha = (parsed(verdict) or {}).get("sha")
+        for repo in [r for r in repos if r in judged]:
+            seen = sha.get(repo) if isinstance(sha, dict) else sha if len(repos) == 1 else None
+            if seen != judged[repo]:
+                refusals.append("%s judged %s of %s, the record %s" % (name, str(seen or "nothing")[:12], repo, judged[repo][:12]))
+    return refusals
+
+
+def merge_refusals(st, repo, judged):
+    """An unexplained change of the commit between the verdicts and the merge request, or GitLab's merge, and a late retry:
+    the branch pipeline GitLab merged on had not ended success before the merge. A rebase of the merge step is explained:
+    it moves `reviewed` and `judged` together."""
+    m = (st.get("merges") or {}).get(repo) or {}
+    p = m.get("pipeline")
+    if not m.get("merged"):
+        return []
+    if m.get("reviewed") != judged:
+        return ["unexplained change: the merge request of %s was reviewed at %s, the verdicts judged %s" % (
+            repo, str(m.get("reviewed"))[:12], judged[:12])]
+    if m["merged"] != judged:
+        return ["unexplained change: %s landed %s, the verdicts judged %s" % (repo, m["merged"][:12], judged[:12])]
+    if p and (p.get("status") != "success" or not p.get("finished_at")):
+        return ["late retry: branch pipeline %s of %s was %s at the merge at %s" % (
+            p.get("id"), repo, p.get("status"), m.get("merged_at"))]
+    if p and m.get("merged_at") and gitlab_time(p["finished_at"]) > gitlab_time(m["merged_at"]):
+        return ["late retry: branch pipeline %s of %s ended at %s, after the merge at %s" % (
+            p.get("id"), repo, p["finished_at"], m["merged_at"])]
+    return []
+
+
+def required_jobs(c, t, repo):
+    return c["repos"].get(repo, {}).get("required_jobs", []) + (as_list(t.get("jobs", "")) if repo == t.get("repo") else [])
+
+
+def job_refusals(c, t, st, repo):
+    """A required job of the repo (contract `required_jobs`, header `jobs`) that a pipeline the gate read holds as anything
+    but success, or does not hold."""
+    refusals = []
+    for p in [p for p in st.get("pipelines", []) if p.get("repo") == repo]:
+        ran = {j.get("name"): j.get("status") for j in p.get("jobs", [])}
+        refusals += ["skipped required job: %s of %s %s pipeline %s" % (job, repo, "%s in" % ran[job] if job in ran else "not in",
+                                                                       p.get("id"))
+                     for job in required_jobs(c, t, repo) if ran.get(job) != "success"]
+    return refusals
+
+
+def repo_evidence(c, t, st, repo, judged):
+    """The part of a row that belongs to a repo: the reviewed commit, the landed one and how, the branch pipeline GitLab
+    merged on and the pipeline of the default branch the gate read, with the IDs of its named jobs."""
+    cfg, i = c["repos"].get(repo, {}), repo_names(t).index(repo)
+    m = (st.get("merges") or {}).get(repo) or {}
+    merged = st.get("status") in (WAITING, DONE) or str(st.get("note", "")).startswith(PIPELINE_RED)
+    if not requests_merge(cfg):
+        commits = str(st.get("commit", "")).split()
+        landed = "landed %s by squash merge, no branch pipeline" % commits[i] if merged and i < len(commits) else \
+            "not landed, no branch pipeline"
+    elif m.get("merged"):
+        p = m.get("pipeline")
+        landed = "landed %s by merge request !%s%s, %s" % (
+            m["merged"][:12], m.get("iid"), " after a rebase from %s" % m["rebased_from"][:12] if m.get("rebased_from") else "",
+            "branch pipeline %s %s" % (p.get("id"), p.get("status")) if p else "branch pipeline " + NOT_RECORDED)
+    else:
+        landed = "not landed"
+    gated = [p for p in st.get("pipelines", []) if p.get("repo") == repo]
+    if cfg.get("pipeline", True) is False:
+        pipeline = "no pipeline (contract)"
+    elif gated:
+        jobs = ", ".join("%s %s %s" % (j.get("name"), j.get("id"), j.get("status")) for j in gated[-1].get("jobs", []))
+        pipeline = "pipeline %s %s%s" % (gated[-1].get("id"), gated[-1].get("status"), " (%s)" % jobs if jobs else "")
+    else:
+        pipeline = "pipeline not read yet"
+    return "reviewed %s, %s, %s" % (judged[:12], landed, pipeline)
+
+
+def criterion_evidence(t, st, item, verdict):
+    """(stage, command, outcome, why it is unproven or '') of one criterion. A criterion marked [proof] is proven only by a
+    passed run of the ticket's proof in the proof round; any other one by its acceptance."""
+    if item.endswith("[proof]"):
+        runs = [e for e in st.get("e2e", []) if isinstance(e, dict) and e.get("proof") == t.get("proof")]
+        if runs and runs[-1].get("result") == "passed":
+            return "proof", t.get("proof"), "passed in the proof round %s" % runs[-1].get("date"), ""
+        return "proof", t.get("proof") or "none in the header", "unproven: waits for the proof round", "waits for the proof round"
+    passed = verdict.get("passed") is True
+    return ("check", t.get("check") or "none in the header", "%s: %s" % (
+        "passed" if passed else "not passed", " ".join(str(verdict.get("evidence", "")).split())), "" if passed else "not passed")
+
+
+def ticket_evidence(project, c, t, state):
+    """(lines, refusals, unproven) of a ticket: one row per criterion and repo, every finding and every check the review
+    left unproven, read only from verdicts bound to the commits they judged."""
+    run = os.path.join(project, ".agentic-run", t["id"])
+    st = load_json(os.path.join(run, "status.json")) or {}
+    judged = st.get("judged")
+    if not isinstance(judged, dict) or not judged:
+        return [], ["the run recorded no commit the verdicts judged"], []
+    refusals = binding_refusals(run, t, st, judged)
+    if refusals:
+        return [], refusals, []
+    acc, rev = (parsed(read_verdict(os.path.join(run, name))) or {} for name in VERDICTS)
+    items, crit = acceptance_items(t), acc.get("criteria") if isinstance(acc.get("criteria"), list) else []
+    refusals = ["missing row: %s has no judged commit" % repo for repo in repo_names(t) if repo not in judged]
+    if len(crit) != len(items):
+        refusals.append("missing row: acceptance.json holds %d criteria for the %d of the ticket" % (len(crit), len(items)))
+    for repo in [r for r in repo_names(t) if r in judged]:
+        refusals += merge_refusals(st, repo, judged[repo]) + job_refusals(c, t, st, repo)
+    if refusals:
+        return [], refusals, []
+    findings, omitted = rev.get("findings") or [], rev.get("unproven") or []
+    lines, unproven = [], []
+    for n, (item, verdict) in enumerate(zip(items, crit), 1):
+        stage, command, outcome, why = criterion_evidence(t, st, item, verdict)
+        unproven += ["criterion %d %s" % (n, why)] if why else []
+        lines += ["%s %d %s: %s, stage %s, command %s, findings %d, omitted %d, %s" % (
+            t["id"], n, repo, repo_evidence(c, t, st, repo, judged[repo]), stage, command, len(findings), len(omitted), outcome)
+            for repo in repo_names(t)]
+    lines += ["%s finding %s %s:%s: %s" % (t["id"], f.get("severity"), f.get("file"), f.get("line"), f.get("problem"))
+              for f in findings]
+    lines += ["%s omitted: %s" % (t["id"], text) for text in omitted]
+    status = status_of(state, t["id"])
+    return lines, [], unproven + ([] if status == DONE else ["status " + status])
+
+
+def print_evidence(project, c, scope, state, named):
+    """The view `--evidence`: per ticket its rows, then each reason it is refused or unproven, then its verdict, which names
+    the hashes of both verdicts. The tickets named, else every ticket of the scope that was checked or merged. Exit 3 unless
+    every ticket shown is proven."""
+    missing = sorted(set(named) - {t["id"] for t in scope})
+    if missing:
+        die("Ticket %s not found in the scope" % missing[0], 4)
+    shown = [t for t in scope if t["id"] in named] if named else [
+        t for t in scope if status_of(state, t["id"]) in EVIDENCE_STATES or red_at_gate(state, t["id"])]
+    print("Evidence")
+    tally = collections.Counter()
+    for t in shown:
+        lines, refusals, unproven = ticket_evidence(project, c, t, state)
+        hashes = (read_verdict(os.path.join(project, ".agentic-run", t["id"], name)) for name in VERDICTS)
+        verdict = "refused" if refusals else "not proven" if unproven else "proven"
+        tally[verdict] += 1
+        print("\n".join(lines + ["%s refused: %s" % (t["id"], why) for why in refusals] +
+                        ["%s unproven: %s" % (t["id"], why) for why in unproven] +
+                        ["%s: %s" % (t["id"], verdict) + ("" if refusals else ", acceptance %s and review %s judged the reviewed "
+                                                          "commits" % tuple(h[0][:12] for h in hashes))]))
+    print("Evidence: %d proven, %d not proven, %d refused" % (tally["proven"], tally["not proven"], tally["refused"]))
+    if tally["proven"] != len(shown):
+        sys.exit(3)
+
+
 def cmd_report(a):
-    """Per ticket and in total. Its data comes from the files of the run folders and the tickets; the records of the measures are
-    in the format file, section "Records for the measures of the premortem". A done ticket keeps minutes and cost in its
-    Result line."""
+    """Per ticket and in total, then the blocks Throughput, Forecast and Measures; with --evidence only the rows of the
+    evidence. Its data comes from the files of the run folders and the tickets; the records of the measures are in the format
+    file, section "Records for the measures of the premortem"."""
     project = os.path.abspath(a.project)
     c = load_contract(project)
     ts, state = load_tickets(project, c), read_state(project, c)
     wanted = milestones(a.milestone) if a.milestone else None
     scope = [t for t in sorted(ts.values(), key=sort_key) if not wanted or t.get("milestone") in wanted]
+    if a.evidence is not None:
+        return print_evidence(project, c, scope, state, a.evidence)
     print(REPORT % ("ticket", "status", "worker", "rounds", "min", "usd", "e2e result(minutes)"))
-    counts, minutes, usd, proof_minutes, by_effort = {}, 0, 0.0, 0.0, {}
-    unreported_cost = False
+    figures = {t["id"]: ticket_figures(project, t, state) for t in scope}
+    by_effort = {}
     for t in scope:
-        run, row = os.path.join(project, ".agentic-run", t["id"]), state.get(t["id"])
-        st = load_json(os.path.join(run, "status.json")) or {}
-        workers, spent = [], 0.0
-        unreported = st.get("unreported_cost", False)
-        for e in read_jsonl(os.path.join(run, "sessions.jsonl")) or []:
-            workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
-            spent += e.get("usd") or 0
-            unreported = unreported or e.get("provider") == "codex" and e.get("usd") is None
-        with open(t["path"], encoding="utf-8") as f:
-            m = re.search(r"^## Result\n\n- .* · (\d+) min · (?:\$([\d.]+)(?: recorded, some cost )?)?(not reported)?$",
-                          f.read(), re.M)
-        unreported = unreported or bool(m and m.group(3))
-        mins = st.get("minutes") or (int(m.group(1)) if m else 0)
-        cost = st.get("usd") or (float(m.group(2)) if m and m.group(2) else spent)
-        e2e = [e for e in st.get("e2e", []) if isinstance(e, dict)]
-        status = status_of(state, t["id"])
-        counts[status] = counts.get(status, 0) + 1
-        minutes, usd = minutes + mins, usd + cost
-        unreported_cost = unreported_cost or unreported
-        if cost and not unreported and t.get("effort") in EFFORTS:
-            by_effort.setdefault(t["effort"], []).append(cost)
-        proof_minutes += sum(e.get("minutes") or 0 for e in e2e)
-        cost_display = cost_label(cost, unreported) if unreported else "%.2f" % cost
-        print(REPORT % (t["id"], status, ">".join(dict.fromkeys(filter(None, workers))) or (row[3] if row else "–"),
-                        len(workers) or (row[4] if row else "–"), mins, cost_display,
-                        " ".join("%s(%s)" % (e.get("result"), e.get("minutes", "–")) for e in e2e) or "–"))
+        f = figures[t["id"]]
+        if f["cost"] and not f["unreported"] and t.get("effort") in EFFORTS:
+            by_effort.setdefault(t["effort"], []).append(f["cost"])
+        print(REPORT % (t["id"], f["status"], f["workers"], f["rounds"], f["minutes"],
+                        cost_label(f["cost"], True) if f["unreported"] else "%.2f" % f["cost"],
+                        " ".join("%s(%s)" % (e.get("result"), e.get("minutes", "–")) for e in f["e2e"]) or "–"))
+    counts = collections.Counter(f["status"] for f in figures.values())
     print("Tickets: %d (%s)" % (len(scope), ", ".join("%s=%d" % kv for kv in sorted(counts.items()))))
-    print("Minutes: %d in runs, %.1f in proofs" % (minutes, proof_minutes))
-    print("Cost: " + cost_label(usd, unreported_cost))
+    print("Minutes: %d in runs, %.1f in proofs" % (sum(f["minutes"] for f in figures.values()), sum(
+        e.get("minutes") or 0 for f in figures.values() for e in f["e2e"])))
+    print("Cost: " + cost_label(sum(f["cost"] for f in figures.values()), any(f["unreported"] for f in figures.values())))
     for effort in [e for e in EFFORTS if e in by_effort]:
         costs, budget = by_effort[effort], c.get("budget_usd", {}).get(effort)
         line = "Effort %s: %d tickets with cost, median $%.2f, " % (effort, len(costs), statistics.median(costs))
@@ -4887,7 +5212,7 @@ def cmd_report(a):
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
-    print("\n".join(measures(project, scope)))
+    print("\n".join(throughput(project, scope) + forecast(c, scope, state, figures) + measures(project, scope)))
     log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
     if os.path.isfile(log):
         with open(log, encoding="utf-8") as f:
@@ -4902,6 +5227,8 @@ def cmd_record(a):
     if a.ticket not in load_tickets(project, c):
         die("Ticket %s not found" % a.ticket, 4)
     record(project, c, a.ticket, a.status, note=a.note)
+    note_event(os.path.join(project, ".agentic-run", a.ticket), a.status, None,
+               {"waiting-for-owner": "owner", DONE: "none"}.get(a.status, "master"))
     print("%s: %s" % (a.ticket, a.status))
 
 
@@ -4987,6 +5314,8 @@ def main():
     rp = sub.add_parser("report")
     rp.add_argument("project")
     rp.add_argument("--milestone")
+    rp.add_argument("--evidence", nargs="*", metavar="ID",
+                    help="only the evidence rows of these tickets, or of every ticket of the scope that was checked or merged")
     rp.set_defaults(fn=cmd_report)
     r = sub.add_parser("record")
     r.add_argument("project")
