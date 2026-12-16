@@ -7,8 +7,8 @@ header and nowhere else (see token_misuse). A push goes through agentic-push-tic
 
 Permission deny rules proved unreliable here (a command-rewriting hook approves commands before the
 rules are consulted), so the check lives in a hook, which runs in every permission mode.
-shortcut: a regex on the command text stops accidents, not a determined bypass (`bash -c`, a script, a Makefile
-or an alias still hide a command); move risky tickets to mode owner or a sandbox when workers get cloud credentials.
+What it cannot hold is under "Known limits" in the README. `echo git push` stays allowed, also with quotes: echo is no
+wrapper, the words are its arguments. A heredoc line that starts with a guarded command is refused.
 """
 import json
 import os
@@ -18,13 +18,13 @@ import sys
 
 from gitlab_token import KEYCHAIN_SERVICE, SECRET_SERVICE_READ, on_macos
 
-SEGMENT = re.compile(r"\$\(|[|;&\n`]")  # a new command starts after | ; & newline, $( and a backtick
+SEGMENT = re.compile(r"\$\(|[|;&\n`]")
 
 
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 KEYWORDS = {"command", "builtin", "nohup", "time", "exec", "eval", "do", "then", "else", "elif", "if", "while",
             "until", "{", "(", "!"}
-OPTIONED = {"env", "xargs", "sudo", "timeout", "gtimeout", "nice", "stdbuf", "caffeinate"}  # wrappers with options of their own
+WRAPPERS_WITH_OPTIONS = {"env", "xargs", "sudo", "timeout", "gtimeout", "nice", "stdbuf", "caffeinate"}
 
 
 def forms(segment):
@@ -45,7 +45,7 @@ def forms(segment):
             tokens = tokens[1:]
         elif head == "rtk":
             tokens = tokens[2:] if tokens[1:2] == ["proxy"] else tokens[1:]
-        elif head in OPTIONED:
+        elif head in WRAPPERS_WITH_OPTIONS:
             tokens, loose = tokens[1:], True
             while tokens and (tokens[0].startswith("-") or ASSIGNMENT.match(tokens[0])):
                 tokens = tokens[1:]
@@ -268,11 +268,12 @@ def token_misuse(command, hosts=("gitlab.com",)):
 
 
 def main():
+    """Input, a list or a pattern that cannot be read refuses the command: an unchecked one must not run."""
     try:
         command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
         hit = blocked(command, json.loads(os.environ.get("AGENTIC_RUN_FORBIDDEN", "[]")))
         misuse = token_misuse(command, json.loads(os.environ.get("AGENTIC_RUN_GITLAB_HOSTS", '["gitlab.com"]')))
-    except Exception as e:  # unreadable hook input, list or pattern: refuse, an unchecked command must not run
+    except Exception as e:
         print("agentic-run: the guard could not check this command (%s: %s). Refused; report blocked if it stays."
               % (type(e).__name__, e), file=sys.stderr)
         sys.exit(2)
@@ -291,19 +292,18 @@ if __name__ == "__main__":
         assert blocked("git push", push) and blocked("rtk git -C x push origin main", push)
         assert not blocked("git status && echo push", push) and not blocked("git push", [])
         assert blocked("terraform apply -auto-approve", [r"\bterraform\b[^|;&\n]*\bapply\b"])
-        assert blocked("echo a\ngit push", [r"^git push"]) and not blocked("echo git push", [r"^git push"])  # re.M
+        assert blocked("echo a\ngit push", [r"^git push"]) and not blocked("echo git push", [r"^git push"])
         key = "security find-generic-password -a \"$USER\" -s GITLAB_TOKEN -w"
         assert not token_misuse("%s | sed 's/^/PRIVATE-TOKEN: /' | curl -sf -H @- https://gitlab.com/x" % key)
         assert token_misuse("T=$(%s)" % key) and token_misuse("%s > /tmp/t" % key) and token_misuse(key)
         defaults = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "agentic-run.defaults.json")
-        if os.path.isfile(defaults):  # the command-start alternatives of the default list
+        if os.path.isfile(defaults):
             with open(defaults, encoding="utf-8") as f:
                 default = json.load(f)["forbidden"]
             for cmd in ("git push", "  git push", "echo a\ngit push", "echo a\n\tgit push", "echo $(git push)",
                         "echo `git push`", "true && git push", "false || git push", "true;git push", "(git push)",
                         "sudo git push", "rtk proxy git push", "a | gcloud auth list", "x=$(terraform -chdir=e apply)"):
                 assert blocked(cmd, default), cmd
-            # A wrapper, a prefix or a shell keyword in front of the command does not hide it.
             guarded = ("git push origin main", "gcloud auth list", "terraform apply -auto-approve",
                        "kubectl --context prod get pods")
             for bypass in ("env %s", "env -i FOO=1 %s", "VAR=x %s", "A=1 B=2 %s", "command %s", "builtin %s",
@@ -314,22 +314,17 @@ if __name__ == "__main__":
                            "! %s", "true && nohup env X=1 /opt/bin/%s", "sudo -u root env X=1 %s"):
                 for cmd in guarded:
                     assert blocked(bypass % cmd, default), bypass % cmd
-            # A line continuation hides nothing, and joining one never removes a command boundary:
-            # after an escaped backslash the newline is a real one and `git push` a command of its own.
             for cmd in ("git \\\npush", "git \\\n push", "git -C x \\\r\n  push origin main", "git -C x push",
                         "env git push", "echo \\\\\ngit push", "echo \\\\\\\\\n  git push", "echo '\\'\ngit push",
                         "true && git \\\n push \\\n origin main"):
                 assert blocked(cmd, default), repr(cmd)
             for cmd in ("echo a \\\n b", "echo '\\\\'\ngit status", "git commit \\\n -m x", "echo \\\\\ngit status"):
                 assert not blocked(cmd, default), repr(cmd)
-            # The push wrapper is no git push for the guard, whatever its repo path holds; it is its own gate.
             wrapper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agentic-push-ticket.py")
             for path in ("/p/.agentic-run/wt/BE-3/shop-gitops", "wt/git", "../git-push"):
                 assert not blocked("python3 %s %s" % (wrapper, path), default), path
             assert blocked("python3 %s wt/app && git push" % wrapper, default)
-            assert blocked("bash -c \"git push; echo done\"", default)  # an open quote: every token may start it
-            # Must stay allowed. `echo git push` and `echo "git push"` stay allowed too: echo is no wrapper,
-            # the words are its arguments. A heredoc line that starts with a guarded command is refused.
+            assert blocked("bash -c \"git push; echo done\"", default)
             for cmd in ("git status", "echo git push", "echo \"git push\"", "git log --grep push", "terraform plan",
                         "cat gcloud.md", "env FOO=1 git status", "sudo -u root ls", "time make check",
                         "find . -name '*.tf' | xargs grep -l terraform", "kubectl --context k3d-shop get pods",
@@ -337,7 +332,7 @@ if __name__ == "__main__":
                         "git commit -m \"$(cat <<'EOF'\nA-1: refuse git push\n\nBody & more.\nEOF\n)\""):
                 assert not blocked(cmd, default), cmd
             assert blocked("git commit -m \"$(cat <<'EOF'\ngit push is refused\nEOF\n)\"", default)
-        span = r"x ; y"  # a pattern across a segment border matches the whole command
+        span = r"x ; y"
         assert blocked("true && x ; y", [span]) == span and not blocked("x && y", [span])
         print("guard ok")
     else:

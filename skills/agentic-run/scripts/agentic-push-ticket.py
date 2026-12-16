@@ -15,9 +15,7 @@ next free N instead. The push runs from an empty repo of its own that borrows th
 GIT_* variables and without hooks: remotes, pushurl, push refspecs, URL rewrites and hooks of the worktree, which
 a session can change, play no part.
 
-shortcut: a session can set the AGENTIC_RUN_* variables itself and can commit on the main branch; this is no
-sandbox, it narrows what an honest mistake or an injected instruction can do. Sandbox the sessions when that
-is not enough.
+What it cannot hold is under "Known limits" in the README.
 
 Exit: 0 pushed (prints url, remote ref and commit), 2 refused, 1 git failed, 4 contract unreadable.
 """
@@ -67,7 +65,7 @@ def main(argv):
     if branch == main_branch or git(wt, "rev-parse", "--abbrev-ref", "HEAD", check=False) != branch:
         refuse("the worktree is not on %s, or that is the main branch" % branch)
     url = c["repos"][name].get("push_url")
-    try:  # the contract file is writable for a session: the committed version on the main branch must agree
+    try:
         committed = json.loads(git(project, "show", "%s:.claude/agentic-run.json" % main_branch, check=False) or "{}")
         same = url == committed["repos"][name]["push_url"]
     except (ValueError, KeyError, TypeError):
@@ -87,7 +85,7 @@ def main(argv):
         rounds = sorted((int(m.group(1) or 1), r) for r in remote
                         for m in [re.fullmatch(re.escape(ref) + r"(?:-r([0-9]+))?", r)] if m)
         target = ref
-        if rounds:  # fast-forward the newest name, or take the next one: a diverged branch is never forced
+        if rounds:
             n, target = rounds[-1]
             if remote[target] != sha and git(tmp, "merge-base", "--is-ancestor", remote[target], sha, check=False) is None:
                 target = "%s-r%d" % (ref, n + 1)

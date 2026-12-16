@@ -64,7 +64,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codex_session  # noqa: E402
-from guard import blocked  # noqa: E402  the same matching as the hook of the sessions
+from guard import blocked  # noqa: E402
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
 from sandbox_processes import end_processes  # noqa: E402
 
@@ -125,10 +125,9 @@ AREAS = (("pipeline", re.compile(r"(^|/)\.gitlab-ci[^/]*\.ya?ml$|^\.gitlab/|^tem
          ("infra", re.compile(r"\.(tf|tfvars)$|\.tftest\.hcl$|(^|/)\.terraform\.lock\.hcl$")),
          ("db", re.compile(r"(^|/)(db|migrations?)/|\.sql$")))
 AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
-# Plugins every session of the workflow keeps. All other enabled plugins are switched off for it.
-KEEP_PLUGINS = ("rtk-plugin@", "security-guidance@")
+PLUGINS_OF_EVERY_SESSION = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
-PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")  # the only way a session pushes
+PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")
 SESSION_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "TZ", "LANG", "CLAUDE_CONFIG_DIR",
                "JAVA_HOME", "DOCKER_HOST")
 SESSION_ENV_PREFIXES = ("LC_",)
@@ -137,7 +136,7 @@ FOUNDS = ("local", "branch", "default-branch", "smoke", "full-proof", "visitor")
 FOUND_REQUIRED_AFTER = "2026-12-08"
 SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 IMPORTANCE = ("must", "should", "could")
-MODELS = {"S": ("sonnet", "haiku", "sonnet"),  # effort -> worker, acceptance, review
+MODELS_PER_ROLE = {"S": ("sonnet", "haiku", "sonnet"),
           "M": ("sonnet", "sonnet", "opus"),
           "L": ("opus", "sonnet", "opus")}
 POINTERS = """Ticket: {ticket}
@@ -166,9 +165,7 @@ Fix the findings with severity blocker or major and the criteria that did not pa
 """ + POINTERS
 CHECK = "Check ticket {id}, round {round}.\n" + POINTERS
 LANES = {"backend": "software", "frontend": "software", "e2e": "software", "core": "software", "infra": "platform"}
-RESOURCES = {"platform": ["k3d"]}  # resources a lane locks for the whole run; software locks none
-# German names from before the move to English. Read as "not set", one of them would switch off a guard list,
-# a check command or an owner ticket, or run a done ticket again. So each of them stops the script.
+LANE_RESOURCES = {"platform": ["k3d"]}
 MIGRATE = "run %s <project>" % os.path.join(SKILL, "scripts", "migrate_english.py")
 LEGACY_CONTRACT = ("entscheidungen", "pfad", "pruefen", "checkliste", "checklisten", "werkzeuge", "dienste", "warten",
                    "hauptzweig", "rechte", "verboten", "e2e_vorbereitung", "ressourcen_befehle", "regeln")
@@ -261,7 +258,9 @@ DEFAULTS = os.path.join(HOME, ".claude", "agentic-run.defaults.json")
 
 
 def legacy_keys(data):
-    """Legacy keys anywhere in a contract or defaults file, nested objects included."""
+    """Legacy keys anywhere in a contract or defaults file, nested objects included: the German names from before the
+    move to English. Taken as "not set", one would switch off a guard list, a check command or an owner ticket, or run a
+    done ticket again, so each of them stops the script."""
     if isinstance(data, dict):
         return [k for k in data if k in LEGACY_CONTRACT] + [x for v in data.values() for x in legacy_keys(v)]
     return [x for v in data for x in legacy_keys(v)] if isinstance(data, list) else []
@@ -272,13 +271,15 @@ def load_contract(project):
 
     Defaults: tools (union), services (by name, project wins), main_branch and permissions (if missing),
     checklists: {"backend": {"plugins": [...], "skills": [...]}} applied to every repo of that
-    checklist that does not set the key itself."""
+    checklist that does not set the key itself. A defaults file or a list that cannot be read stops the script: taken as
+    empty it would switch the guard off. So does a key `allowed`: taken as "nothing allowed" it would hide that the owner
+    expects an exception."""
     path = os.path.join(project, CONTRACT)
     c = load_json(path)
     if c is None:
         die("Contract file is missing or not JSON: %s (format: %s/agentic-ticket-format.md)" % (path, SKILL), 4)
     d = load_json(DEFAULTS)
-    if not isinstance(d, dict):  # a broken file must not make the forbidden list disappear
+    if not isinstance(d, dict):
         if os.path.exists(DEFAULTS):
             die("Defaults file is not a JSON object: %s" % DEFAULTS, 4)
         d = {}
@@ -288,7 +289,7 @@ def load_contract(project):
         old = legacy_keys(data)
         if old:
             die("Legacy key '%s' in %s; %s" % (old[0], source, MIGRATE), 4)
-        if "allowed" in data:  # read as "nothing allowed" it would hide that the owner expects an exception
+        if "allowed" in data:
             die("Key 'allowed' in %s does not exist: the guard has no allow-list" % source, 4)
     for key in ("models", "providers", "model_defaults"):
         if key in c:
@@ -307,7 +308,7 @@ def load_contract(project):
         if key not in c and key in d:
             c[key] = d[key]
     c.setdefault("parallel", {"software": "auto", "platform": 1, "gib_per_lane": 2, "max": 4})
-    try:  # a broken list must not switch the guard off
+    try:
         if not isinstance(c.get("forbidden", []), list):
             raise TypeError("not a list")
         for pattern in c.get("forbidden", []):
@@ -513,7 +514,8 @@ RESULT_LINE = re.compile(r"^- (\d{4}-\d\d-\d\d) · (\S+) · (\S+) · (\S+) round
 
 
 def read_state(project, c):
-    """Rows per ticket: done tickets from their Result section, running states from .agentic-run/<ID>/status.json."""
+    """Rows per ticket: done tickets from their Result section, running states from .agentic-run/<ID>/status.json. A status
+    file without a status says nothing about the state."""
     rows = {}
     for tid, t in load_tickets(project, c).items():
         with open(t["path"], encoding="utf-8") as f:
@@ -529,7 +531,7 @@ def read_state(project, c):
         st = load_json(st_path)
         if st and st.get("status") in LEGACY_STATUS:
             die("Legacy status '%s' in %s; %s" % (st["status"], st_path, MIGRATE), 4)
-        if st and st.get("status") not in (None, DONE):  # a file without status says nothing about the state
+        if st and st.get("status") not in (None, DONE):
             rows[tid] = [tid, st["status"], st.get("date", "–"), st.get("model", "–"), str(st.get("rounds", "–")),
                          st.get("commit", "–"), st.get("note", "–")]
     return rows
@@ -660,7 +662,7 @@ def repo_names(t):
 def lock_names(t, c):
     """Locks a run holds: one per repo of the ticket, the lane's resources, plus any named in the header."""
     names = ["repo-" + n for n in repo_names(t)]
-    names += RESOURCES.get(lane_of(t, c), []) if needs_cluster(t, c) else []
+    names += LANE_RESOURCES.get(lane_of(t, c), []) if needs_cluster(t, c) else []
     names += as_list(t.get("resources", ""))
     return list(dict.fromkeys(names))
 
@@ -748,7 +750,8 @@ def shorten_note(note):
 def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), usd=None, minutes=None,
            unreported_cost=False):
     """Write the ticket's running state to .agentic-run/<ID>/status.json; commit the inbox and extra files on main.
-    Model, rounds and commit not given keep what the status file holds."""
+    Model, rounds and commit not given keep what the status file holds. The bookkeeping is committed on the main branch
+    only, by one writer at a time."""
     note = shorten_note(note)
     run = os.path.join(project, ".agentic-run", tid)
     os.makedirs(run, exist_ok=True)
@@ -763,11 +766,10 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
     if unreported_cost or old.get("unreported_cost"):
         st.update(unreported_cost=True, usd=st["usd"] or None)
     write_status(run, st)
-    # Commit the bookkeeping only on the main branch, one writer at a time.
     if os.path.isdir(os.path.join(project, ".git")) and \
             git(project, "rev-parse", "--abbrev-ref", "HEAD") == c.get("main_branch", "main"):
         files = book_files(project, c) + [f for f in extra if os.path.isfile(os.path.join(project, f))
-                                          or git(project, "ls-files", "--", f, check=False)]  # or deleted
+                                          or git(project, "ls-files", "--", f, check=False)]
         if files:
             lock = Lock(project, "bookkeeping")
             lock.acquire(blocking=True, owner=tid)
@@ -814,7 +816,9 @@ def cost_label(usd, unreported):
 
 
 def write_result(t, run, status, model, rounds, commits, note="", date=None):
-    """Append or replace a compact Result section in the ticket file. Returns the ticket path relative to the project."""
+    """Append or replace a compact Result section in the ticket file. Returns the ticket path relative to the project. An
+    existing section keeps its criterion and note lines, which may have been edited by hand. `run` is
+    <project>/.agentic-run/<ID>."""
     acc = load_json(os.path.join(run, "acceptance.json")) or {}
     st = load_json(os.path.join(run, "status.json")) or {}
     usd, unreported = st.get("usd"), st.get("unreported_cost")
@@ -830,7 +834,7 @@ def write_result(t, run, status, model, rounds, commits, note="", date=None):
     old = re.search(r"\n## Result\n(.*?)(?=\n---\n\*|\Z)", text, re.S)
     kept = [l for l in (old.group(1).split("\n") if old else [])
             if l.startswith(("- [", "- Note:", "- Open minor:", "- Decision:"))]
-    if kept:  # an existing section keeps its criterion and note lines (they may have been edited by hand)
+    if kept:
         lines += kept
     else:
         for i, k in enumerate(acc.get("criteria", []), 1):
@@ -849,7 +853,7 @@ def write_result(t, run, status, model, rounds, commits, note="", date=None):
     text = (text[:m.start()] + "\n" + block + text[m.start():]) if m else (text + "\n" + block)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
-    return os.path.relpath(path, os.path.dirname(os.path.dirname(os.path.abspath(run))))  # run is <project>/.agentic-run/<ID>
+    return os.path.relpath(path, os.path.dirname(os.path.dirname(os.path.abspath(run))))
 
 
 def close_run(project, c, t, run, status, model, rounds, commits, note, extra, usd=None, minutes=None, unreported_cost=False):
@@ -943,7 +947,7 @@ def session_choices(t, c, override=None, project=None):
             die("Specify a model and reasoning effort for every role in model_defaults.%s in %s" % (effort, DEFAULTS), 4,
                 "model-not-listed")
     else:
-        defaults = [(model, "") for model in MODELS[effort]]
+        defaults = [(model, "") for model in MODELS_PER_ROLE[effort]]
     out = []
     for role, (default_model, default_level) in zip(SESSION_ROLES.values(), defaults):
         model, level = own.get(role, (default_model, default_level))
@@ -962,11 +966,12 @@ def session_provider(c, model):
 
 def refuse_unlisted(c, models):
     """Every model of a run is listed under 'models' of the global defaults, its provider under 'providers' with an
-    installed CLI, and the script launches sessions of that provider. Otherwise exit 4, before any session."""
+    installed CLI, and the script launches sessions of that provider. Otherwise exit 4, before any session. Without a
+    defaults file nothing is configured and every model passes."""
     if "models" not in c:
         if os.path.exists(DEFAULTS):
             die("No 'models' list in %s: name every model the workflow may use" % DEFAULTS, 4)
-        return  # no defaults file at all: nothing is configured, as for the forbidden list
+        return
     for model in models:
         entry = c["models"].get(model) or die("Model '%s' is not listed under 'models' in %s" % (model, DEFAULTS), 4,
                                               "model-not-listed", [model])
@@ -1238,17 +1243,17 @@ def ticket_repos(t, c, project):
 
 
 def session_settings(cfgs, c):
-    """Settings for worker and checker sessions: only the plugins and personal skills they need."""
+    """Settings for worker and checker sessions: only the plugins and personal skills they need. A repo's plugins load even
+    when the user keeps them off; of their skills only those under `plugin_skills` stay on."""
     user = load_json(os.path.join(HOME, ".claude", "settings.json")) or {}
     extra = {p for cfg in cfgs for p in cfg.get("plugins", [])}
     keep = {s for cfg in cfgs for s in cfg.get("skills", [])}
     plugins = {p: False for p, on in user.get("enabledPlugins", {}).items()
-               if on and not p.startswith(KEEP_PLUGINS) and p not in extra}
-    plugins.update({p: True for p in extra})  # a repo's plugins load even when the user keeps them off
+               if on and not p.startswith(PLUGINS_OF_EVERY_SESSION) and p not in extra}
+    plugins.update({p: True for p in extra})
     skills_dir = os.path.join(HOME, ".claude", "skills")
     skills = {s: "off" for s in (os.listdir(skills_dir) if os.path.isdir(skills_dir) else [])
               if s not in keep and os.path.isdir(os.path.join(skills_dir, s))}
-    # Of a plugin's skills only the listed ones stay on: "plugin_skills": ["superpowers:test-driven-development"]
     wanted = {s for cfg in cfgs for s in cfg.get("plugin_skills", [])}
     for p in extra:
         name, _, market = p.partition("@")
@@ -1346,14 +1351,14 @@ class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used."""
 
     def __init__(self, cwd, project, run, cfgs, c, recheck=False, worktrees=()):
+        """Each session stands alone: nothing in its environment ties it to the calling session."""
         self.cwd, self.run, self.total, self.limited, self.recheck = cwd, run, {}, None, recheck
         self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
         self.worktrees = worktrees or (cwd,)
-        # Each session stands alone: drop everything that ties a child process to the calling session.
         self.env = session_environment(os.environ)
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
-        self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)  # for agentic-push-ticket.py
+        self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)
 
     def claude_command(self, cli, prompt, agent, model, extra, effort):
         cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
@@ -1369,8 +1374,8 @@ class Sessions:
         return cmd
 
     def start(self, prompt, agent, model, extra=(), effort="", session_role=None):
+        """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one."""
         provider, cli = session_provider(self.c, model)
-        # Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one.
         role = session_role or SESSION_ROLES[agent]
         if provider == "codex":
             env = dict(self.env, AGENTIC_RUN_ROLE="worker" if role == "worker" else "checker", AGENTIC_RUN_SESSION=role)
@@ -1463,7 +1468,6 @@ class Sessions:
                 sess = json.loads(out)
             except ValueError:
                 sess = {"is_error": True, "result": (err or out).strip()[-300:]}
-        # to check token counts later
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
             sess = {"is_error": True, "result": str(sess)[-300:]}
@@ -2120,6 +2124,12 @@ def pointers(project, c, t, wt_repos, base_ref):
 
 
 def start_ticket(a, ctx):
+    """One run of a ticket, from its checks to its record. Run files stay out of git through the local exclude file, in
+    every ticket repo and in the project. Per verdict file `kept` holds the hash and the bytes of the one read when its
+    checker session ended. A checked ticket whose branches stand at the judged commits goes to the merge without a session.
+    Round 1 starts the worker, a later round a fresh session with the findings, or with `resume: true` in the contract the
+    same session again. A later round need not write result.json again. A round that leaves uncommitted changes starts no
+    checker. Resources stay up for the next run; `down` stops them."""
     project = os.path.abspath(a.project)
     c = load_contract(project)
     ts = load_tickets(project, c)
@@ -2184,7 +2194,6 @@ def start_ticket(a, ctx):
 
     locks = take_locks(project, c, t, a.force)
 
-    # Run files stay out of git through the local exclude file, in every ticket repo and in the project.
     for r in {p for _, _, p in repos} | {project}:
         if os.path.exists(os.path.join(r, ".git")):
             ex = git(r, "rev-parse", "--git-path", "info/exclude")
@@ -2214,9 +2223,9 @@ def start_ticket(a, ctx):
     started = time.time()
     res, problems, findings, crit, failed, round_no, aborted = {}, ["not run"], [], [], [], 0, ""
     rechecked, gate_notes = False, []
-    kept = {}  # per verdict file: (hash, bytes) from the one read when its checker session ended
+    kept = {}
     rounds_to_run = range(1, MAX_ROUNDS + 1)
-    if standing:  # a checked ticket whose branches stand at the judged commits goes to the merge without a session
+    if standing:
         findings, crit, failed = standing
         res, problems, rounds_to_run = load_json(os.path.join(run, "result.json")) or {}, [], ()
         rounds_of_run = str((load_json(os.path.join(run, "status.json")) or {}).get("rounds"))
@@ -2224,8 +2233,6 @@ def start_ticket(a, ctx):
     else:
         amend_status(run, judged={}, judged_verdicts={}, judged_ticket="")
 
-    # The Ralph loop. Round 1 starts the worker; later rounds start a fresh session with the findings
-    # (resume: true in the contract keeps the old behaviour of resuming the same session).
     cause, ctx["begun"] = ["none"], True
     unprovable = []
     if c.get("preflight") and not standing:
@@ -2254,7 +2261,7 @@ def start_ticket(a, ctx):
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if aborted:
             break
-        res = load_json(os.path.join(run, "result.json")) or res  # later rounds need not rewrite it
+        res = load_json(os.path.join(run, "result.json")) or res
         if res.get("status") == "blocked":
             break
         if proc.tr_provider == "codex":
@@ -2268,7 +2275,7 @@ def start_ticket(a, ctx):
                 write_session_result(os.path.join(run, "blocker.md"), str(error) + "\n")
                 break
         wip = [name for name, _, path in wt_repos if dirty(path, project, c)]
-        if wip:  # nothing to check yet, and no tokens spent on checkers
+        if wip:
             problems, cause = ["uncommitted changes in " + ", ".join(wip)], ["none"]
             continue
         restore_verdicts(run, round_no, kept)
@@ -2338,7 +2345,7 @@ def start_ticket(a, ctx):
     close_run(project, c, t, run, status, worker, round_no, commits, note, extra, usd=tot.get("usd", 0),
               minutes=(time.time() - started) // 60, unreported_cost=tot.get("unreported_cost", False))
     note_event(run, DONE if status == DONE else status, round_no, "none" if status == DONE else "master")
-    for lock in locks:  # resources stay up for the next run; `down` stops them
+    for lock in locks:
         lock.release()
 
     sev = [f.get("severity") for f in findings]
@@ -4069,7 +4076,10 @@ BOOK_PROOFS = "agentic-run: proofs checked"
 
 
 def cmd_proofs(a):
-    """Run the deferred e2e proofs against main under the k3d lock. Passed rows leave proofs.md."""
+    """Run the deferred e2e proofs against main under the k3d lock. Passed rows leave proofs.md. The same command in the
+    same directory runs once per round. Rows of other tickets (--only), red and skipped rows stay. The bookkeeping commit of
+    the round moves main of the project repo without a deployment, so the setup stamp is renewed when that commit is all
+    that moved since the setup. The cluster stays up; `down` stops it."""
     project = os.path.abspath(a.project)
     c = load_contract(project)
     ts = load_tickets(project, c)
@@ -4078,7 +4088,7 @@ def cmd_proofs(a):
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
             lines = f.read().split("\n")
-    rows, due = set(), []  # line numbers of all rows; (line number, ticket, repo, command) of the rows of this round
+    rows, due = set(), []
     for i, line in enumerate(lines):
         cells = [x.strip() for x in line.strip().strip("|").split("|")]
         if line.startswith("|") and len(cells) == 4 and cells[0] in ts:
@@ -4123,11 +4133,11 @@ def cmd_proofs(a):
         for i, tid, repo, cmd in todo:
             cwd = os.path.normpath(os.path.join(project, c["repos"].get(repo, {}).get("path", ".")))
             log = os.path.join(out_dir, tid + ".log")
-            with open(log, "a" if tid in logged else "w", encoding="utf-8") as f:  # overwritten per round
+            with open(log, "a" if tid in logged else "w", encoding="utf-8") as f:
                 f.write("$ %s  (in %s)\n" % (cmd, cwd))
                 f.flush()
                 same = ""
-                if (cmd, cwd) in ran:  # the same command in the same directory runs once per round
+                if (cmd, cwd) in ran:
                     same = ", same run as " + os.path.basename(ran[(cmd, cwd)][2])[:-4]
                     f.write("same run as %s\n" % ran[(cmd, cwd)][2])
                 else:
@@ -4146,7 +4156,7 @@ def cmd_proofs(a):
                 print("   log: %s\n   %s" % (os.path.relpath(log, project), tail.replace("\n", "\n   ")), flush=True)
             st_path = os.path.join(project, ".agentic-run", tid, "status.json")
             st = load_json(st_path) or {}
-            st.setdefault("status", status_of(state_rows, tid))  # never a status file without a status
+            st.setdefault("status", status_of(state_rows, tid))
             os.makedirs(os.path.dirname(st_path), exist_ok=True)
             st.setdefault("e2e", []).append({"proof": cmd, "result": "passed" if ok else "failed",
                                              "date": datetime.date.today().isoformat(), "minutes": round(secs / 60, 1)})
@@ -4157,14 +4167,12 @@ def cmd_proofs(a):
                 write_result(t, os.path.join(project, ".agentic-run", tid), r2[1], r2[3], r2[4],
                              [x for x in r2[5].split() if x != "–"], date=r2[2])
                 extra.append(os.path.relpath(t["path"], project))
-        if rows - passed:  # rows of other tickets (--only), red and skipped rows stay
+        if rows - passed:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(l for i, l in enumerate(lines) if i not in passed))
         else:
             os.remove(path)
         record(project, c, "proofs", "checked", extra=extra)
-        # The round's own bookkeeping commit moves main of the project repo. Nothing was deployed by it, so the setup
-        # stays valid: restamp, but only if that one commit is all that moved since the setup.
         now, main = setup_state(project, c), c.get("main_branch", "main")
         moved = [n for n in now["main"] if now["main"][n] != state["main"][n]]
         if fresh and moved and all(
@@ -4177,7 +4185,7 @@ def cmd_proofs(a):
         print("Proofs: %d green, %d red%s" % (len(todo) - red, red, skipped))
         sys.exit(0 if not red else 3)
     finally:
-        lock.release()  # the cluster stays up; `down` stops it
+        lock.release()
 
 
 REPORT = "%-10s %-18s %-14s %6s %6s %8s  %s"
@@ -4294,7 +4302,8 @@ def merged_lines(project, scope, state):
 
 def cmd_report(a):
     """Per ticket and in total. Its data comes from the files of the run folders and the tickets; the records of the measures are
-    in the format file, section "Records for the measures of the premortem"."""
+    in the format file, section "Records for the measures of the premortem". A done ticket keeps minutes and cost in its
+    Result line."""
     project = os.path.abspath(a.project)
     c = load_contract(project)
     ts, state = load_tickets(project, c), read_state(project, c)
@@ -4306,13 +4315,13 @@ def cmd_report(a):
     for t in scope:
         run, row = os.path.join(project, ".agentic-run", t["id"]), state.get(t["id"])
         st = load_json(os.path.join(run, "status.json")) or {}
-        workers, spent = [], 0.0  # worker sessions over all runs of the ticket, and what all sessions cost
+        workers, spent = [], 0.0
         unreported = st.get("unreported_cost", False)
         for e in read_jsonl(os.path.join(run, "sessions.jsonl")) or []:
             workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
             spent += e.get("usd") or 0
             unreported = unreported or e.get("provider") == "codex" and e.get("usd") is None
-        with open(t["path"], encoding="utf-8") as f:  # a done ticket keeps minutes and cost in its Result line
+        with open(t["path"], encoding="utf-8") as f:
             m = re.search(r"^## Result\n\n- .* · (\d+) min · (?:\$([\d.]+)(?: recorded, some cost )?)?(not reported)?$",
                           f.read(), re.M)
         unreported = unreported or bool(m and m.group(3))

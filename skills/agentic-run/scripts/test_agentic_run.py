@@ -260,14 +260,14 @@ class LoadContract(Case):
                    "docs": {"path": "."}})
         self.assertEqual(c["tools"], ["git", "docker", "jq"])
         self.assertEqual(c["services"], [{"name": "Docker", "check": "mine"}, {"name": "Other", "check": "true"}])
-        self.assertEqual(c["forbidden"], ["mine"])  # a project list replaces the default list
+        self.assertEqual(c["forbidden"], ["mine"], "a project list replaces the default list")
         self.assertEqual((c["main_branch"], c["permissions"], c["proof_setup"], c["resume"]),
                          ("trunk", "plan", "make prep", True))
         self.assertEqual(c["parallel"], {"software": 2, "platform": 1})
         self.assertEqual(c["resource_commands"], {"k3d": {"start": "up"}})
         self.assertEqual((c["lanes"]["backend"], c["lanes"]["frontend"]), ("platform", "software"))
         self.assertEqual(c["repos"]["svc"], {"path": "svc", "checklist": "backend", "skills": ["own"], "plugins": ["p@m"]})
-        self.assertEqual(c["repos"]["docs"], {"path": ".", "skills": ["k"]})  # no checklist means core
+        self.assertEqual(c["repos"]["docs"], {"path": ".", "skills": ["k"]}, "no checklist means core")
 
     def test_broken_guard_lists_stop_the_script(self):
         for bad in ({"forbidden": "git push"}, {"forbidden": ["(unclosed"]}, {"forbidden": [7]}):
@@ -289,7 +289,7 @@ class LoadContract(Case):
             self.assertEqual(code, 4, text)
             self.assertIn(self.defaults, err)
         os.remove(self.defaults)
-        self.assertEqual(self.contract()["tools"], [])  # no file: no defaults, as before
+        self.assertEqual(self.contract()["tools"], [], "no file: no defaults, as before")
         write(os.path.join(self.p, ".claude", "agentic-run.json"), "[]")
         self.assertEqual(run(ar.load_contract, self.p)[2], 4)
 
@@ -324,15 +324,16 @@ class Tickets(Case):
 
 class ReadState(Case):
     def test_rows(self):
+        """A done ticket counts only with a Result line that has its form."""
         c = self.contract()
         self.ticket("A-1", result_line(rounds="2", commits="`abc` `def` · 45 min · $1.68"))
         self.ticket("A-2")
         self.status("A-2", status="blocked", date="2026-11-02", model="sonnet", rounds="3", commit="c1", note="n")
         self.ticket("A-3")
-        self.status("A-3", status="done")  # done only counts with a Result line
+        self.status("A-3", status="done")
         self.ticket("A-4", result_line())
         self.status("A-4", status="waiting-for-owner")
-        self.ticket("A-5", "\n## Result\n\n- 2026-11-01 · done\n")  # line does not match: open
+        self.ticket("A-5", "\n## Result\n\n- 2026-11-01 · done\n")
         self.ticket("A-6")
         rows = ar.read_state(self.p, c)
         self.assertEqual(sorted(rows), ["A-1", "A-2", "A-4"])
@@ -610,7 +611,7 @@ class Record(Case):
         ar.record(self.p, c, "A-1", "open", usd=1, minutes=2)
         st = json.loads(read(path))
         self.assertEqual((st["runs"], st["usd"], st["minutes"], st["note"], st["model"]), (2, 2.23, 7, "–", "opus"))
-        ar.record(self.p, c, "A-1", "open")  # by hand: no run counted
+        ar.record(self.p, c, "A-1", "open")
         self.assertEqual(json.loads(read(path))["runs"], 2)
 
     def test_a_status_without_model_rounds_or_commits_keeps_them(self):
@@ -661,6 +662,7 @@ class WriteResult(Case):
         self.status("A-1", status="done", usd=1.68, minutes=45, e2e=[{"proof": "make p", "result": "passed", "date": "2026-11-02"}])
 
     def test_new_section_and_rewrite(self):
+        """A rewrite keeps criterion and note lines, also hand-edited ones, and replaces the rest."""
         path = self.ticket("A-1")
         t = ar.parse_ticket(path)
         write(os.path.join(self.run_dir, "review.json"), json.dumps({"findings": [
@@ -673,7 +675,6 @@ class WriteResult(Case):
             "- e2e proof `make p`: passed 2026-11-02\n"
             "- [x] 1 — cmd ok\n- [ ] 2 — " + "x" * 120 + "\n- Open minor: a.sh: curl without timeout\n- Note: a note\n"))
         self.assertEqual(ar.read_state(self.p, self.c)["A-1"][:6], ["A-1", "done", "2026-11-01", "opus", "2", "abc def"])
-        # A rewrite keeps criterion and note lines, also hand-edited ones, and replaces the rest.
         write(path, read(path).replace("- [ ] 2 — " + "x" * 120, "- [x] 2 — edited by hand"))
         write(os.path.join(self.run_dir, "acceptance.json"), json.dumps({"criteria": []}))
         ar.write_result(t, self.run_dir, "done", "fable", 3, ["fff"], "other note", date="2026-11-03")
@@ -709,7 +710,7 @@ class Small(Case):
         self.assertEqual(ar.milestones("M1, M3"), {"M1", "M3"})
         self.assertEqual(ar.milestones("M1-M4"), {"M1", "M2", "M3", "M4"})
         self.assertEqual(ar.milestones("M3b,M1-M2"), {"M3b", "M1", "M2"})
-        self.assertEqual(ar.milestones("M1-M3b"), {"M1-M3b"})  # a letter suffix is in no range
+        self.assertEqual(ar.milestones("M1-M3b"), {"M1-M3b"}, "a letter suffix is in no range")
 
     def test_lanes_and_lock_names(self):
         c = self.contract(lanes={"frontend": "platform"}, repos={
@@ -755,7 +756,7 @@ class Small(Case):
     def test_the_installed_list_holds_every_model_of_the_effort_table(self):
         with open(os.path.join(os.path.expanduser("~"), ".claude", "agentic-run.defaults.json"), encoding="utf-8") as f:
             d = json.load(f)
-        for name in {m for row in ar.MODELS.values() for m in row} | {"fable"}:
+        for name in {m for row in ar.MODELS_PER_ROLE.values() for m in row} | {"fable"}:
             self.assertIn(d["models"][name]["provider"], d["providers"], name)
         for name, entry in d["models"].items():
             self.assertEqual(sorted(entry), ["cost", "for", "provider"], name)
@@ -841,10 +842,11 @@ class Check(Case):
             self.assertIn(what, bad)
 
     def test_dirty_repo_is_missing(self):
+        """The owner inbox may be dirty."""
         self.contract()
         self.ticket("A-1")
         self.git_project()
-        write(os.path.join(self.p, "docs", "workflow", "decisions.md"), "# Owner inbox\n\nchanged\n")  # the inbox may be dirty
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"), "# Owner inbox\n\nchanged\n")
         with mock.patch.object(ar, "capacity", return_value=dict(CAP)):
             self.assertIn("OK        Repo app", run(ar.cmd_check, argparse.Namespace(project=self.p))[0].splitlines())
             write(os.path.join(self.p, "new.txt"), "x")
@@ -993,7 +995,8 @@ class Merge(Case):
         self.assertEqual(git(self.repo, "branch", "--list", "ticket/A-1"), "")
 
     def test_unmoved_head_skips_the_check(self):
-        sha, problem, note = self.merge("echo boom >&2; exit 1")  # would be red, but main did not move
+        """The failing check would show if it ran: main did not move."""
+        sha, problem, note = self.merge("echo boom >&2; exit 1")
         self.assertEqual((problem, note), ("", "rebase was a no-op, check command skipped"))
         self.assertEqual(git(self.repo, "log", "--format=%s"), "A-1: message\ninit")
         self.assertEqual(sha, git(self.repo, "rev-parse", "--short", "HEAD"))
@@ -1061,7 +1064,7 @@ class Merge(Case):
         sha, problem, note = self.merge(None)
         self.assertIsNone(sha)
         self.assertTrue(problem.startswith("Rebase onto main with conflict: "), problem)
-        self.assertEqual(git(self.wt, "status", "--porcelain"), "")  # the rebase was aborted
+        self.assertEqual(git(self.wt, "status", "--porcelain"), "", "the rebase was aborted")
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "main moved")
 
     def conflict_resolved_by_a_merge_of_main(self):
@@ -1072,8 +1075,9 @@ class Merge(Case):
         commit_all(self.wt, "A-1: main merged, conflict resolved")
 
     def test_a_branch_that_merged_main_is_not_rebased(self):
+        """The failing check would show if it ran: the checkers saw this tree."""
         self.conflict_resolved_by_a_merge_of_main()
-        sha, problem, note = self.merge("echo boom >&2; exit 1")  # the checkers saw this tree
+        sha, problem, note = self.merge("echo boom >&2; exit 1")
         self.assertEqual((problem, note), ("", "rebase was a no-op, check command skipped"))
         self.assertEqual(read(os.path.join(self.repo, "new.txt")), "new and other\n")
         self.assertEqual(git(self.repo, "log", "--format=%s"), "A-1: message\nmain moved\ninit")
@@ -1251,29 +1255,31 @@ class Gate(Case):
         self.assertEqual(problems, ["Review open: 0 blocker, 1 major", "Acceptance: 1 of 1 not passed"])
         self.assertEqual(ar.gate(self.repos, None, None, self.p, self.c, 1)[0], ["Review is missing", "Acceptance is missing"])
         write(os.path.join(self.run_dir, "review.json"), "[]")
-        self.assertIsNone(ar.parsed(ar.read_verdict(os.path.join(self.run_dir, "review.json"))))  # not an object
+        self.assertIsNone(ar.parsed(ar.read_verdict(os.path.join(self.run_dir, "review.json"))), "not an object")
 
     def test_verdicts_between_rounds(self):
+        """The files change after the checkers ended, and the worker still gets what the runner read. The worker writes
+        clean verdicts and edits the acceptance that was set aside. A restarted run has no record: the old files are moved
+        for the worker to read and never come back."""
         path = lambda name: os.path.join(self.run_dir, name)
         self.verdicts([{"severity": "major"}], [{"passed": True}])
         kept, old = kept_verdicts(self.run_dir), read(path("review.json"))
-        self.verdicts([], [])  # changed after the checkers ended: the worker still gets what the runner read
+        self.verdicts([], [])
         ar.set_verdicts_aside(self.run_dir, 3, kept)
         self.assertEqual(sorted(os.listdir(self.run_dir)), ["acceptance.round2.json", "review.round2.json"])
         self.assertEqual(read(path("review.round2.json")), old)
-        self.verdicts([], [{"passed": True, "evidence": "mine"}])  # the worker writes clean verdicts ...
+        self.verdicts([], [{"passed": True, "evidence": "mine"}])
         write(path("acceptance.round2.json"), json.dumps({"sha": self.head, "criteria": [{"passed": True}, {"passed": True}]}))
-        ar.restore_verdicts(self.run_dir, 3, kept)  # ... and edits the acceptance that was set aside
-        self.assertEqual(read(path("review.json")), old)  # the kept review is back for the reviewer
-        self.assertFalse(os.path.exists(path("acceptance.json")))  # no verdict: the checker runs again
+        ar.restore_verdicts(self.run_dir, 3, kept)
+        self.assertEqual(read(path("review.json")), old, "the kept review is back for the reviewer")
+        self.assertFalse(os.path.exists(path("acceptance.json")), "no verdict: the checker runs again")
         self.assertIsNone(kept["acceptance.json"])
         self.assertFalse(ar.verdict_reusable(ar.parsed(ar.current_verdict(self.run_dir, "acceptance.json", kept)), False,
                                              self.repos, {"app": self.p}, 1))
         self.assertIsNotNone(ar.current_verdict(self.run_dir, "review.json", kept))
-        self.verdicts([], [])  # the file changes once more before it would be reused
+        self.verdicts([], [])
         self.assertIsNone(ar.current_verdict(self.run_dir, "review.json", kept))
         self.assertIsNone(kept["review.json"])
-        # A restarted run has no record: the old files are moved for the worker to read and never come back.
         self.verdicts([], [{"passed": True}])
         kept = {}
         ar.set_verdicts_aside(self.run_dir, 1, kept)
@@ -1464,12 +1470,12 @@ class Proofs(Case):
         left_over = os.path.join(self.root, "wt-A-1")
         git(self.p, "worktree", "add", "-q", left_over, "ticket/A-1")
         out = run(ar.cmd_cleanup, argparse.Namespace(project=self.p))[0]
-        self.assertFalse(os.path.exists(left_over))  # a clean worktree of a done ticket goes with its branch
+        self.assertFalse(os.path.exists(left_over), "a clean worktree of a done ticket goes with its branch")
         self.assertIn("deleted 2 local, 0 remote, kept 4  (main is not pushed: remote branches stay)", out)
         git(self.p, "push", "-q", "origin", "main")
         out = run(ar.cmd_cleanup, argparse.Namespace(project=self.p))[0]
         self.assertIn("deleted 0 local, 2 remote, kept 2", out)
-        self.assertEqual(heads(self.p, "refs/heads/"), ["main", "ticket/A-3"])  # A-3 is not done
+        self.assertEqual(heads(self.p, "refs/heads/"), ["main", "ticket/A-3"], "A-3 is not done")
         self.assertEqual(heads(remote, "refs/heads/"), ["main", "ticket/A-3"])
 
     def test_cleanup_reaches_the_remote_by_the_push_url_of_the_contract_not_by_origin(self):
@@ -1511,7 +1517,7 @@ class Proofs(Case):
 
     def test_defer_command(self):
         a = argparse.Namespace(project=self.p, ticket="A-3", proof=None)
-        self.assertEqual(run(ar.cmd_defer, a)[2], 4)  # A-3 names no proof
+        self.assertEqual(run(ar.cmd_defer, a)[2], 4, "A-3 names no proof")
         a.proof = "make full"
         self.assertEqual(run(ar.cmd_defer, a)[0], "Deferred A-3: docs/workflow/proofs.md\n")
         self.assertEqual(self.rows(), ["| A-3 | app | `make full` | %s |" % TODAY])
@@ -1522,9 +1528,10 @@ class Proofs(Case):
         self.assertEqual(self.cmd(only="A-2")[0], "No deferred proofs.\n")
 
     def test_round_with_green_and_red(self):
+        """A row of an unknown ticket is no row."""
         ar.defer_proof(self.p, self.c, {"id": "A-1", "repo": "app", "proof": "test -f docs/workflow/proofs.md"})
         ar.defer_proof(self.p, self.c, {"id": "A-2", "repo": "app", "proof": "echo bad >&2; exit 1"})
-        write(self.proofs, read(self.proofs) + "| X-9 | app | `true` | 2026-11-01 |\n")  # unknown ticket: not a row
+        write(self.proofs, read(self.proofs) + "| X-9 | app | `true` | 2026-11-01 |\n")
         commit_all(self.p, "proofs")
         out, err, code = self.cmd()
         self.assertEqual(code, 3)
@@ -1556,11 +1563,13 @@ class Proofs(Case):
         self.assertFalse(os.path.exists(self.proofs))
 
     def test_status_file_always_has_a_status(self):
-        shutil.rmtree(os.path.join(self.p, ".agentic-run", "A-1"))  # run folder cleaned away
-        self.status("A-2", e2e=[])  # a status file without status
+        """A proof runs for a ticket whose run folder was cleaned away, one whose status file has no status, and one that is
+        not done and never ran."""
+        shutil.rmtree(os.path.join(self.p, ".agentic-run", "A-1"))
+        self.status("A-2", e2e=[])
         self.defer("A-1", "true")
         self.defer("A-2", "true")
-        self.defer("A-3", "true")  # not done, never ran
+        self.defer("A-3", "true")
         self.assertEqual(self.cmd()[2], 0)
         status = lambda tid: json.loads(read(os.path.join(self.p, ".agentic-run", tid, "status.json")))
         self.assertEqual([status(t)["status"] for t in ("A-1", "A-2", "A-3")], ["done", "done", "open"])
@@ -1585,6 +1594,7 @@ class Proofs(Case):
         self.assertFalse(os.path.exists(self.proofs))
 
     def test_same_command_runs_once_per_round(self):
+        """The same command in another directory is another proof."""
         self.contract(repos={"app": {"path": "."}, "sub": {"path": "sub"}})
         os.makedirs(os.path.join(self.p, "sub"))
         self.status("A-3", status="open")
@@ -1594,7 +1604,7 @@ class Proofs(Case):
         self.assertEqual(code, 3)
         self.assertEqual([l for l in out.splitlines() if l.startswith("RED")], [
             "RED      A-1  echo ran >> count; exit 1  (0 s)", "RED      A-2  echo ran >> count; exit 1  (0 s, same run as A-1)",
-            "RED      A-3  echo ran >> count; exit 1  (0 s)"])  # another directory is another proof
+            "RED      A-3  echo ran >> count; exit 1  (0 s)"])
         self.assertEqual(out.count("   log: .agentic-run/proofs/A-1.log"), 2)
         self.assertEqual(read(os.path.join(self.p, "count")), "ran\n")
         self.assertEqual(len(self.rows()), 3)
@@ -1617,13 +1627,15 @@ class Proofs(Case):
         self.assertFalse(os.path.exists(self.proofs))
 
     def test_setup_runs_once_per_state_of_main(self):
+        """The commit of the test also holds proofs.md, so the round after it commits nothing. A start with a resource lock
+        and `down` drop the stamp."""
         self.contract(proof_setup="echo x >> ../setups")
         count = lambda: len(read(os.path.join(self.root, "setups"))) // 2
         stamp = ar.setup_stamp(self.p)
         self.defer("A-1", "true")
         self.defer("A-2", "true")
         commit_all(self.p, "proofs")
-        self.assertEqual(self.cmd(only="A-1")[2], 0)  # sets up, then commits its own bookkeeping
+        self.assertEqual(self.cmd(only="A-1")[2], 0, "sets up, then commits its own bookkeeping")
         self.assertEqual(count(), 1)
         self.assertEqual(json.loads(read(stamp))["main"], {"app": git(self.p, "rev-parse", "main")})
         out, err, code = self.cmd(only="A-2", setup=True)
@@ -1633,15 +1645,15 @@ class Proofs(Case):
         self.assertEqual(count(), 2)
         self.assertEqual(out.splitlines()[0], "Setup skipped (it ran for the current main commits): echo x >> ../setups")
         write(os.path.join(self.p, "code.txt"), "x")
-        commit_all(self.p, "main moved")  # also commits proofs.md, so this round commits nothing
+        commit_all(self.p, "main moved")
         self.defer("A-1", "true")
         self.assertEqual(self.cmd(skip_setup=True)[0].splitlines()[0], "Setup skipped (--skip-setup): echo x >> ../setups")
         self.assertEqual(count(), 2)
         self.defer("A-1", "true")
         self.cmd()
-        self.assertEqual(count(), 3)  # main moved since the stamp
+        self.assertEqual(count(), 3, "main moved since the stamp")
         self.defer("A-1", "true")
-        ar.drop_setup_stamp(self.p)  # what a start with a resource lock and `down` do
+        ar.drop_setup_stamp(self.p)
         self.cmd()
         self.assertEqual(count(), 4)
 
@@ -1677,7 +1689,7 @@ class Proofs(Case):
         self.assertEqual(len(self.rows()), 1)
         started_before_the_setup = os.path.exists(os.path.join(self.p, "up"))
         self.assertFalse(started_before_the_setup)
-        self.assertFalse(os.path.exists(os.path.join(self.p, "down")))  # the cluster stays up between runs
+        self.assertFalse(os.path.exists(os.path.join(self.p, "down")), "the cluster stays up between runs")
         self.assertIsNone(ar.Lock(self.p, "k3d").holder())
 
 
@@ -1735,12 +1747,13 @@ class FailClosed(Case):
         self.dies(ar.load_contract, self.p, names=["verboten", self.defaults])
 
     def test_legacy_ticket_header(self):
+        """An owner ticket with a German key must never count as mode auto."""
         c = self.contract()
         self.ticket("A-1")
         for key in ar.LEGACY_HEADER:
             self.ticket("A-2", **{key: "owner"})
             self.dies(ar.load_tickets, self.p, c, names=["A-2", "'%s'" % key])
-        self.ticket("A-2", modus="owner")  # must never count as mode auto
+        self.ticket("A-2", modus="owner")
         self.git_project()
         self.dies(ar.print_next, self.p, c, names=["A-2", "modus"])
         self.dies(ar.cmd_check, argparse.Namespace(project=self.p), names=["A-2", "modus"])
@@ -1883,6 +1896,8 @@ class Migrate(Case):
         self.assertIn("migrate_english.py", err)
 
     def test_migrates_and_is_idempotent(self):
+        """Only the header keys, the status word and the deferred mark of criterion lines change in a ticket. A dirty tree
+        is refused, and once it is committed a second run changes nothing."""
         before = self.snapshot()
         out, err, code = run(migrate.main, [self.p])
         self.assertIsNone(code, err)
@@ -1905,7 +1920,6 @@ class Migrate(Case):
             "State: done=1, open=2, waiting-for-owner=1", "A-2\topus\tsvc\tL\tsoftware\tTitle: A-2",
             "A-4\topus\tapp\tL\tsoftware\tTitle: A-4", "Stuck: A-3(waiting-for-owner)"])
         self.assertEqual(ar.read_state(self.p, c)["A-1"], ["A-1", "done", "2026-11-02", "opus", "2", "abc1234", "–"])
-        # Only the header keys, the status word and the deferred mark of criterion lines change in a ticket.
         self.assertEqual(after["docs/epics/a/A-1.md"], before["docs/epics/a/A-1.md"]
                          .replace("titel:", "title:").replace("meilenstein:", "milestone:").replace("aufwand:", "effort:")
                          .replace("weitere:", "other_repos:").replace("modus: auto", "mode: auto").replace("beleg_e2e:", "proof:")
@@ -1937,7 +1951,6 @@ class Migrate(Case):
         review_from_before_the_fields = ar.verdict_lists(load("review.json"), load("acceptance.json"), 2)[0]
         self.assertEqual(review_from_before_the_fields,
                          ["Review invalid: review.json lacks read, assumption, unproven"])
-        # Dirty tree: refused. Committed: a second run changes nothing.
         out, err, code = run(migrate.main, [self.p])
         self.assertIn("dirty", str(code))
         self.assertEqual(self.snapshot(), after)
@@ -2089,9 +2102,10 @@ class Start(Case):
         self.path_env = bin_dir + os.pathsep + os.environ["PATH"]
 
     def start(self, mode, ticket="A-1", no_merge=False, **caller_env):
+        """Nothing of the environment of the caller leaks in but `caller_env`."""
         a = argparse.Namespace(project=self.p, ticket=ticket, model=None, no_merge=no_merge, force=False)
         env = dict({"PATH": self.path_env, "FAKE_RUN": self.run_dir, "FAKE_MODE": mode, "FAKE_PUSH": WRAPPER,
-                    "AGENTIC_RUN_ROLE": "worker", "AGENTIC_RUN_ID": "X-9"}, **caller_env)  # nothing leaks in from the caller
+                    "AGENTIC_RUN_ROLE": "worker", "AGENTIC_RUN_ID": "X-9"}, **caller_env)
         with mock.patch.dict(os.environ, env), mock.patch.object(ar, "capacity", return_value=dict(CAP)), \
                 mock.patch.object(ar, "SESSION_ENV_PREFIXES", FAKE_SESSION_VARIABLES):
             return run(ar.cmd_start, a)
@@ -2104,21 +2118,23 @@ class Start(Case):
         self.assertEqual(code, 2, out + err)
         self.assertIn("TICKET A-1: BLOCKED (blocked)", out)
         self.assertIn("criterion 1: only after the merge", read(os.path.join(self.run_dir, "blocker.md")))
-        self.assertNotIn("=== agentic-worker", read(os.path.join(self.run_dir, "prompts.txt")))  # no worker ran
+        self.assertNotIn("=== agentic-worker", read(os.path.join(self.run_dir, "prompts.txt")), "no worker ran")
         self.assertIn("ticket", json.loads(read(os.path.join(self.run_dir, "preflight.json"))))
 
     def test_a_cost_over_twice_the_budget_of_the_effort_is_a_line_for_the_master(self):
+        """The cost of an earlier run of the same ticket counts."""
         c = json.loads(read(os.path.join(self.p, ".claude", "agentic-run.json")))
         write(os.path.join(self.p, ".claude", "agentic-run.json"),
               json.dumps(dict(c, budget_usd={"S": 1.0, "M": 5.0, "L": 12.0}, overrun_factor=2)))
         commit_all(self.p, "budget")
-        self.status("A-1", status="open", usd=1.25)  # an earlier run of the same ticket counts
+        self.status("A-1", status="open", usd=1.25)
         out, err, code = self.start("ok")
         self.assertEqual(code, 0, out + err)
         self.assertEqual(out.splitlines()[1],
                          "OVERRUN A-1: $3.75 spent, more than 2 times the budget $1.00 of effort S; decide anew")
 
     def test_two_rounds_then_merged(self):
+        """The acceptance verdict of an unchanged tree is reused."""
         out, err, code = self.start("ok")
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
@@ -2142,7 +2158,7 @@ class Start(Case):
         sessions = [json.loads(l) for l in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]
         self.assertEqual([(s["role"], s["round"], s["model"]) for s in sessions], [
             ("worker", 1, "sonnet"), ("acceptance", 1, "haiku"), ("review", 1, "sonnet"),
-            ("worker", 2, "sonnet"), ("review", 2, "sonnet")])  # unchanged tree: the acceptance verdict is reused
+            ("worker", 2, "sonnet"), ("review", 2, "sonnet")])
         self.assertEqual(sorted(sessions[0]), ["effort", "end", "error", "message", "model", "resolved", "role", "round",
                                                "session", "start", "tokens", "turns", "usd"])
         raw = [json.loads(l) for l in read(os.path.join(self.run_dir, "sessions-raw.jsonl")).splitlines()]
@@ -2156,7 +2172,7 @@ class Start(Case):
         self.assertIn("\n## A-1 · %s\n- a gap\n" % TODAY, read(os.path.join(run_docs, "leftovers.md")))
         self.assertIn("\n## A-1 · %s · worker\n- **gap** a known limit\n" % TODAY, read(os.path.join(run_docs, "changelog.md")))
         self.assertIn("\n- Decision: a choice\n", read(self.path))
-        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "preflight.json")))  # off unless the contract says so
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "preflight.json")), "off unless the contract says so")
         self.assertIn("| A-1 | app | `make live` | %s |" % TODAY, read(os.path.join(run_docs, "proofs.md")))
         prompts = read(os.path.join(self.run_dir, "prompts.txt"))
         wt = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
@@ -2175,7 +2191,8 @@ class Start(Case):
                          ["State: done=1, open=1", "A-2\tsonnet\tapp\tS\tsoftware\tTitle A-2"])
 
     def test_merged_ticket_waits_at_the_pipeline_gate(self):
-        self.contract()  # no pipeline mark: the ticket waits for the pipeline of its pushed commit
+        """Without a pipeline mark the ticket waits for the pipeline of its pushed commit."""
+        self.contract()
         self.ticket("A-3")
         out, err, code = self.start("ok")
         self.assertEqual(code, 0, out + err)
@@ -2251,9 +2268,9 @@ class Start(Case):
             return sorted((s["round"], s["role"]) for s in map(json.loads, f))
 
     def test_verdict_rewritten_after_the_checker_ended_does_not_pass(self):
+        """The reviewer found a major in round 1 and the file said clean when the gate ran: the gate took what was read."""
         out, err, code = self.start("late")
         self.assertEqual(code, 0, out + err)
-        # Round 1: the reviewer found a major; the file said clean when the gate ran. The gate took what was read.
         self.assertEqual(self.rounds(), [(1, "acceptance"), (1, "review"), (1, "worker"), (2, "review"), (2, "worker")])
         self.assertEqual(json.loads(read(os.path.join(self.run_dir, "review-r1.json")))["findings"][0]["severity"], "major")
         self.assertEqual(json.loads(read(os.path.join(self.run_dir, "review.round1.json")))["findings"][0]["severity"], "major")
@@ -2357,14 +2374,14 @@ class Start(Case):
         self.assertIn("k3d could not be started", err)
         self.assertIn("Start of k3d failed, log: .agentic-run/resource-k3d.log", err)
         self.assertEqual(read(os.path.join(self.p, ".agentic-run", "resource-k3d.log")), "$ exit 1\n")
-        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "prompts.txt")))  # no session ran
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "prompts.txt")), "no session ran")
         self.assertIsNone(ar.Lock(self.p, "k3d").holder())
         self.contract(resource_commands={"k3d": {"start": "touch up", "stop": "touch down"}})
         stamp = write(ar.setup_stamp(self.p), "{}")
         self.assertEqual(self.start("ok")[2], 0)
-        self.assertFalse(os.path.exists(stamp))  # the run may have changed the cluster
+        self.assertFalse(os.path.exists(stamp), "the run may have changed the cluster")
         self.assertTrue(os.path.isfile(os.path.join(self.p, "up")))
-        self.assertFalse(os.path.exists(os.path.join(self.p, "down")))  # only `down` stops a resource
+        self.assertFalse(os.path.exists(os.path.join(self.p, "down")), "only `down` stops a resource")
         self.assertIsNone(ar.Lock(self.p, "k3d").holder())
 
     def test_merge_gate_says_when_it_skips_the_check(self):
@@ -2462,11 +2479,12 @@ class Start(Case):
             "models": {name: claude if entry is None else entry for name, entry in models.items()}}))
 
     def test_every_model_of_a_run_is_listed_with_an_installed_provider(self):
-        """A model the defaults do not list, or whose provider CLI is missing or not launched by the script: exit 4, no session."""
+        """A model the defaults do not list, or whose provider CLI is missing or not launched by the script: exit 4, no
+        session. The effort table of the ticket is held against the list too."""
         brief = os.path.join(self.run_dir, "brief.md")
         for models, text, words in (
                 (dict(sonnet=None, haiku=None), "Model: gpt-6.2-sol\n", ["'gpt-6.2-sol'", "not listed", self.defaults]),
-                (dict(sonnet=None), "", ["'haiku'", "not listed"]),  # the effort table of the ticket is held against the list too
+                (dict(sonnet=None), "", ["'haiku'", "not listed"]),
                 (dict(sonnet=None, haiku=None, sol={"provider": "codex"}), "Model: sol\n", ["'sol'", "codex-not-installed", "not installed"]),
                 (dict(sonnet=None, haiku=None, x1={"provider": "other"}), "Model: x1\n", ["'x1'", "'other'", "launch"]),
                 (dict(sonnet=None, haiku=None, x1={"provider": "nope"}), "Model: x1\n", ["'x1'", "'nope'", "providers"])):
@@ -2777,6 +2795,7 @@ class PushTicket(Case):
     """agentic-push-ticket.py against a local bare repo. The worktree's own remote settings point elsewhere."""
 
     def setUp(self):
+        """What a session can change must not steer the push."""
         super().setUp()
         self.remote, self.elsewhere = os.path.join(self.root, "remote.git"), os.path.join(self.root, "elsewhere.git")
         for bare in (self.remote, self.elsewhere):
@@ -2791,7 +2810,7 @@ class PushTicket(Case):
         for key, value in (("remote.origin.url", self.elsewhere), ("remote.origin.pushurl", self.elsewhere),
                            ("remote.origin.push", "refs/heads/ticket/A-1:refs/heads/main"),
                            ("url.%s.insteadOf" % self.elsewhere, self.remote), ("core.hooksPath", os.path.dirname(hook))):
-            git(self.wt, "config", key, value)  # what a session can change must not steer the push
+            git(self.wt, "config", key, value)
 
     def commit(self, text, *flags):
         write(os.path.join(self.wt, "work.txt"), text)
@@ -2815,24 +2834,25 @@ class PushTicket(Case):
         return r.stderr
 
     def test_pushes_the_ticket_branch_to_push_url_only(self):
+        """A branch the runner rebased after a red merge gate has diverged from the pushed one: it is never forced and gets
+        a new name, which the next push fast-forwards."""
         first = self.commit("two")
         r = self.push()
         self.assertEqual((r.returncode, r.stdout), (0, "pushed %s refs/heads/ticket/A-1 %s\n" % (self.remote, first[:12])), r.stderr)
         self.assertEqual(self.refs(), {"refs/heads/ticket/A-1": first})
         second = self.commit("three")
-        self.assertEqual(self.push().returncode, 0)  # fast-forward of the same branch
+        self.assertEqual(self.push().returncode, 0, "fast-forward of the same branch")
         self.assertEqual(self.refs(), {"refs/heads/ticket/A-1": second})
-        # The runner rebased after a red merge gate: the pushed branch has diverged. Never forced, a new name.
         third = self.commit("rewritten", "--amend")
         self.assertIn("refs/heads/ticket/A-1-r2 ", self.push().stdout)
-        self.assertIn("refs/heads/ticket/A-1-r2 ", self.push().stdout)  # nothing new: nothing pushed, same answer
+        self.assertIn("refs/heads/ticket/A-1-r2 ", self.push().stdout, "nothing new: nothing pushed, same answer")
         fourth = self.commit("four")
-        self.push()  # fast-forward of the newest name
+        self.push()
         fifth = self.commit("again", "--amend")
         self.assertEqual(self.push().stdout, "pushed %s refs/heads/ticket/A-1-r3 %s\n" % (self.remote, fifth[:12]))
         self.assertEqual(self.refs(), {"refs/heads/ticket/A-1": second, "refs/heads/ticket/A-1-r2": fourth,
                                        "refs/heads/ticket/A-1-r3": fifth})
-        self.assertEqual(self.refs(self.elsewhere), {})  # origin, pushurl, push refspec, insteadOf, GIT_*: no part
+        self.assertEqual(self.refs(self.elsewhere), {}, "origin, pushurl, push refspec, insteadOf, GIT_*: no part")
         self.assertNotEqual(third, fourth)
 
     def test_refuses_other_sessions_and_arguments(self):
@@ -2844,28 +2864,30 @@ class PushTicket(Case):
         self.assertEqual(self.refs(), {})
 
     def test_refuses_outside_the_ticket_worktree_and_off_the_ticket_branch(self):
-        self.assertIn("not a worktree of ticket A-1", self.refused(self.p))  # the main checkout, on main
+        self.assertIn("not a worktree of ticket A-1", self.refused(self.p), "the main checkout, on main")
         self.assertIn("not a worktree", self.refused(self.root))
         git(self.wt, "checkout", "-q", "-b", "other")
         self.assertIn("not on ticket/A-1", self.refused())
         git(self.wt, "checkout", "-q", "ticket/A-1")
         write(os.path.join(self.p, ".claude", "agentic-run.json"), json.dumps(dict(
             json.loads(read(os.path.join(self.p, ".claude", "agentic-run.json"))), main_branch="ticket/A-1")))
-        self.assertIn("main branch", self.refused())  # the ticket branch is never the main branch
+        self.assertIn("main branch", self.refused(), "the ticket branch is never the main branch")
 
     def test_refuses_without_committed_push_url(self):
+        """A key a session writes itself is not committed on main, so it is not the owner's word; a file and a committed
+        version that disagree are refused."""
         contract = os.path.join(self.p, ".claude", "agentic-run.json")
         with_url = read(contract)
-        self.contract()  # the key is gone from the file
+        self.contract()
         self.assertIn("no push_url", self.refused())
         commit_all(self.p, "no push_url")
         self.assertIn("no push_url", self.refused())
-        write(contract, with_url)  # a session writes the key itself: not committed on main, not the owner's word
+        write(contract, with_url)
         self.assertIn("as committed on main", self.refused())
         write(contract, with_url.replace(self.remote, self.elsewhere))
         commit_all(self.p, "other url")
         write(contract, with_url)
-        self.refused()  # file and committed version disagree
+        self.refused()
 
     def test_contract_rejects_a_push_url_that_is_an_option(self):
         for bad in ("--receive-pack=evil", "", 7):
@@ -3042,7 +3064,7 @@ class PipelineGate(Case):
         commit_all(self.p)
         self.commits = []
         for repo in (self.p, os.path.join(self.p, "lib")):
-            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")  # the master pushed main
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
             self.commits.append(git(repo, "rev-parse", "--short", "HEAD"))
         self.waiting()
         bin_dir = os.path.join(self.root, "bin")
@@ -3102,6 +3124,7 @@ class PipelineGate(Case):
         return [l for l in read(self.calls).splitlines() if "projects/%s/pipelines?" % project in l]
 
     def test_green_in_every_repo_makes_the_ticket_done(self):
+        """The bookkeeping commit of the gate lands on top of the merged one."""
         out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
         self.assertEqual(code, 0, out + err)
         self.assertIn("Pipeline gate app: pipeline 11 success https://gitlab.example/p/-/pipelines/11", out)
@@ -3111,7 +3134,7 @@ class PipelineGate(Case):
         self.assertIn("\n## Result\n\n- %s · done · opus · 2 round(s) · commits `%s` `%s`" % (
             TODAY, self.commits[0], self.commits[1]), read(self.path))
         self.assertIn("A-2\t", run(ar.print_next, self.p, ar.load_contract(self.p))[0])
-        sha = git(self.p, "rev-parse", "HEAD~1")  # the bookkeeping commit of the gate came on top
+        sha = git(self.p, "rev-parse", "HEAD~1")
         self.assertIn("sha=%s" % sha, self.pipeline_calls("grp%2Fapp")[0])
         self.assertEqual(git(self.p, "log", "-1", "--format=%s"), "agentic-run: A-1 done")
 
@@ -5905,10 +5928,11 @@ class OwnCommands(Case):
         return err
 
     def test_proof_round(self):
+        """A session may have edited proofs.md."""
         flags = dict(only=None, long=False, setup=False, skip_setup=False)
         c = self.contract(forbidden=[self.EVIL], proof_setup="touch ran")
         self.ticket("A-1", result_line())
-        ar.defer_proof(self.p, c, {"id": "A-1", "repo": "app", "proof": "true; evil >ran"})  # a session edited proofs.md
+        ar.defer_proof(self.p, c, {"id": "A-1", "repo": "app", "proof": "true; evil >ran"})
         self.assertIn("'true; evil >ran'", self.refused(ar.cmd_proofs, **flags))
         self.assertIsNone(ar.Lock(self.p, "k3d").holder())
         os.remove(os.path.join(self.p, "docs", "workflow", "proofs.md"))
@@ -5929,7 +5953,7 @@ class OwnCommands(Case):
             self.ticket("A-1", **ticket)
             with mock.patch.object(ar, "capacity", return_value=dict(CAP)):
                 self.refused(ar.cmd_start, **flags)
-            self.assertFalse(os.path.exists(os.path.join(self.p, ".agentic-run", "A-1", "status.json")))  # before any session
+            self.assertFalse(os.path.exists(os.path.join(self.p, ".agentic-run", "A-1", "status.json")), "before any session")
             self.assertIsNone(ar.Lock(self.p, "repo-app").holder())
         self.contract(forbidden=[self.EVIL], resource_commands={"a": {"stop": "touch ran"}, "b": {"stop": "$(evil)"}})
         self.refused(ar.cmd_down)
@@ -5939,9 +5963,10 @@ class OwnCommands(Case):
 
 class Report(Case):
     def test_report(self):
+        """A ticket without a run folder is read from its Result; an old log without a model gives only its cost."""
         self.contract()
         j = json.dumps
-        self.ticket("A-1", result_line(rounds="2", commits="`abc` · 45 min · $1.68"))  # no run folder: from the ticket
+        self.ticket("A-1", result_line(rounds="2", commits="`abc` · 45 min · $1.68"))
         self.ticket("A-2", result_line(model="sonnet"), title="Fix: A-1 proof red")
         self.status("A-2", status="done", usd=3.5, minutes=20, e2e=[
             {"proof": "make p", "result": "failed", "date": TODAY, "minutes": 2.5},
@@ -5952,7 +5977,7 @@ class Report(Case):
         self.ticket("A-3")
         self.status("A-3", status="blocked", model="opus", rounds="1", usd=0.25, minutes=7)
         self.ticket("A-4", title="Fix: later")
-        write(os.path.join(self.p, ".agentic-run", "A-4", "sessions.jsonl"),  # an old log: no model, cost only here
+        write(os.path.join(self.p, ".agentic-run", "A-4", "sessions.jsonl"),
               j({"role": "worker", "usd": 0.2}) + "\n" + j({"role": "review", "usd": 0.05}) + "\n")
         self.ticket("B-1", milestone="M2", title="Fix: other milestone")
         a = argparse.Namespace(project=self.p, milestone="M1")
@@ -6023,7 +6048,8 @@ class Report(Case):
 
 class SessionLog(Case):
     def test_parallel_sessions_get_their_own_end(self):
-        """Two sessions run side by side: the one that ends first is stamped first, whatever the order of the list."""
+        """Two sessions run side by side: the one that ends first is stamped first, whatever the order of the list. The
+        stamps lie in 1970 in every time zone: finish takes them, not the time of its own call."""
         slow = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.6); print('{\"total_cost_usd\": 1}')"],
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         fast = subprocess.Popen([sys.executable, "-c", "print('not json')"], text=True, stdout=subprocess.PIPE,
@@ -6031,7 +6057,7 @@ class SessionLog(Case):
         sessions = ar.Sessions(self.p, self.p, self.p, [{}], {})
         sessions.wait([slow, fast])
         self.assertLess(fast.tr_end + 0.3, slow.tr_end)
-        slow.tr_end = fast.tr_end = 2 * 86400  # 1970 in every time zone: finish takes the stamp, not the time of its own call
+        slow.tr_end = fast.tr_end = 2 * 86400
         self.assertEqual(sessions.finish(slow, "acceptance", 1), "")
         self.assertEqual(sessions.finish(fast, "review", 1), "not json")
         log = [json.loads(l) for l in read(os.path.join(self.p, "sessions.jsonl")).splitlines()]
@@ -6294,7 +6320,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("agentic-run:", r.stderr)
         self.assertEqual(self.hook("git status", [r"\bgit\b[^|;&\n]*\bpush\b"]).returncode, 0)
-        self.assertEqual(self.hook("git push").returncode, 0)  # no patterns: off
+        self.assertEqual(self.hook("git push").returncode, 0, "no patterns: off")
 
     def test_hook_refuses_what_it_cannot_check(self):
         env = dict(os.environ, AGENTIC_RUN_FORBIDDEN='["x"]')
@@ -6309,9 +6335,10 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.hook("ls", ["x"]).returncode, 0)
 
     def test_multiline_commands(self):
+        """After an escaped backslash the newline is a real one and starts a command."""
         self.assertEqual(self.hook("echo a\ngit push", ["^git push"]).returncode, 2)
         for command in ("git \\\npush", "git \\\r\n push", "true && git\\\n   push origin main",
-                        "echo \\\\\ngit push"):  # the last one: escaped backslash, then a real newline, two commands
+                        "echo \\\\\ngit push"):
             self.assertEqual(self.hook(command, [r"^git\s+push"]).returncode, 2, repr(command))
         for command in ("echo a \\\n b", "echo '\\\\'\ngit status", "echo \\\\\ngit status"):
             self.assertEqual(self.hook(command, [r"^git\s+push"]).returncode, 0, repr(command))
@@ -6321,9 +6348,10 @@ class Guard(unittest.TestCase):
         env = dict(os.environ, AGENTIC_RUN_FORBIDDEN='["^git push"]', AGENTIC_RUN_ALLOWED='["git push.*", ".*"]')
         r = subprocess.run([sys.executable, self.guard], input=json.dumps({"tool_input": {"command": "git push origin x"}}),
                            capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 2)  # nothing in the environment can allow a forbidden command
+        self.assertEqual(r.returncode, 2, "nothing in the environment can allow a forbidden command")
 
     def test_default_patterns(self):
+        """The push wrapper is its own gate."""
         with open(REPO_DEFAULTS, encoding="utf-8") as f:
             patterns = json.load(f)["forbidden"]
         for command in ("git push", "rtk git -C x push origin main", "cd x && git push", "gcloud auth list",
@@ -6332,7 +6360,7 @@ class Guard(unittest.TestCase):
                         "true &&\n  terraform destroy", "x=`gcloud auth print-access-token`"):
             self.assertEqual(self.hook(command, patterns).returncode, 2, command)
         for command in ("git status", "echo git push", "terraform plan", "kubectl --context k3d-shop get pods",
-                        "python3 %s /p/.agentic-run/wt/BE-3/shop-gitops" % WRAPPER):  # the wrapper is its own gate
+                        "python3 %s /p/.agentic-run/wt/BE-3/shop-gitops" % WRAPPER):
             self.assertEqual(self.hook(command, patterns).returncode, 0, command)
         for command in ("git push", "git -C x push", "env git push", "git \\\n push"):
             self.assertEqual(self.hook(command, patterns).returncode, 2, command)
@@ -6586,7 +6614,8 @@ class Guard(unittest.TestCase):
             ("cat gcloud.md", "ls ~/.config/k3d"))
 
     def test_wrappers_do_not_hide_a_command(self):
-        """Every segment is also matched in its normalised form: assignments, wrappers and keywords dropped."""
+        """Every segment is also matched in its normalised form: assignments, wrappers and keywords dropped. `echo "git
+        push"` stays allowed: it is an argument of echo and starts no command."""
         with open(REPO_DEFAULTS, encoding="utf-8") as f:
             patterns = json.load(f)["forbidden"]
         for command in ("env git push", "GIT_SSH_COMMAND=x git push origin main", "command git push", "nohup gcloud auth list",
@@ -6596,7 +6625,6 @@ class Guard(unittest.TestCase):
                         "env KUBECONFIG=x kubectl --context prod get pods", "bash -c \"git push; true\"",
                         "timeout 60 git push", "nice -n 5 git push", "timeout 30 gcloud auth list"):
             self.assertEqual(self.hook(command, patterns).returncode, 2, command)
-        # Stay allowed: no command start. `echo "git push"` is an argument of echo and stays allowed as well.
         for command in ("env FOO=1 git status", "git log --grep push", "echo \"git push\"", "sudo -u root ls",
                         "grep -rl terraform . | xargs wc -l", "git commit -m \"A-1: add x; refuse pushes\"",
                         "git commit -m \"$(cat <<'EOF'\nA-1: guard\n\nNo git push from sessions.\nEOF\n)\""):

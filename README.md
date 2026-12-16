@@ -126,11 +126,20 @@ The project contract wins; a default applies where the project leaves the key ou
 python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
 python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
+python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
 ```
 
 The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.
 
-Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs the three files on the committed state in a container of the runner's Ubuntu release, because the runner's Python differs from the Mac's and a test can be green on one and red on the other.
+Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs the suites on the committed state in a container of the runner's Ubuntu release, because the runner's Python differs from the Mac's and a test can be green on one and red on the other.
+
+`check_comments.py <repo>` prints every comment of a tracked Python or workflow file but the lines a tool reads (its list names the tool of each) and exits 1 when there is one. `test_comments.py` runs it over this repo in every pipeline.
+
+## Known limits
+
+- **The push wrapper is no sandbox.** A Claude session can set the `AGENTIC_RUN_*` variables itself and can commit on the main branch, so `agentic-push-ticket.py` narrows what an honest mistake or an injected instruction can do and stops no more than that.
+- **The guard stops accidents, not a determined bypass.** It matches patterns on the text of a command. `bash -c`, a script, a Makefile or an alias can still hide one. A Codex session has the sandbox of its CLI beneath the guard, a Claude session has nothing beneath it: give risky tickets `mode: owner`, and workers no cloud credentials.
+- **Claude sessions load the MCP servers of the user configuration.** They start without `--strict-mcp-config`, because the flag would also drop the MCP servers of plugins a repo asks for. The claude.ai connectors stay out (`ENABLE_CLAUDEAI_MCP_SERVERS=false`). Bring the flag back when that list grows.
 
 ## Rollout to subscribers
 

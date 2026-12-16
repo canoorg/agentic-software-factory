@@ -29,8 +29,7 @@ FLAGS = {"--meilenstein": "--milestone", "--anzahl": "--count", "--frei": "--fre
          "--kein-merge": "--no-merge", "--notiz": "--note", "--nur": "--only", "--erzwingen": "--force",
          "--selbsttest": "--selftest"}
 FILES = {"akzeptanz": "acceptance", "ergebnis": "result", "stand": "state"}
-RUN_FILE = re.compile(r"(akzeptanz|ergebnis)((?:-r\d+)?\.json)$|(stand)(\.md)$")  # akzeptanz-r2.json, stand.md, ...
-# Per kind of run file: key renames at any depth, and value renames under a (new) key.
+RUN_FILE = re.compile(r"(akzeptanz|ergebnis)((?:-r\d+)?\.json)$|(stand)(\.md)$")
 RUN = {
     "status": ({"datum": "date", "modell": "model", "runden": "rounds", "notiz": "note", "laeufe": "runs",
                 "minuten": "minutes", "beleg": "proof", "ergebnis": "result"}, {"status": STATUS}),
