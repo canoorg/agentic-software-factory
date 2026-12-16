@@ -407,6 +407,28 @@ class AnotherMachine(unittest.TestCase):
             platform.system(), platform.release(), platform.python_version(), git(self.root, "--version"),
             *[re.search(r"[0-9a-f]{40}", line).group(0)[:12] for line in record]), file=sys.stderr)
 
+    def test_a_start_meets_the_lock_of_another_process_and_runs_once_that_process_was_killed(self):
+        self.walk("clone")
+        script = os.path.join(self.home, ".claude", "skills", "agentic-run", "scripts", "agentic-run.py")
+        holder = subprocess.Popen([sys.executable, "-c", "import importlib.util, sys; spec = importlib.util.spec_from_file_location("
+                                   "'ar', %r); ar = importlib.util.module_from_spec(spec); spec.loader.exec_module(ar); "
+                                   "lock = ar.Lock(%r, 'repo-example'); print(lock.acquire(owner='OTHER-1'), flush=True); sys.stdin.read()"
+                                   % (script, self.example)], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait, 30)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "True")
+        r = subprocess.run(["sh", "-ec", self.doc["ticket"]], cwd=self.home, env=self.env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("Locked: repo-example (by OTHER-1)", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.example, ".agentic-run", "wt", "EX-1")))
+        holder.kill()
+        holder.wait(30)
+        r = subprocess.run([sys.executable, script, "start", self.example, "EX-1"], cwd=self.home, env=self.env,
+                           capture_output=True, text=True, timeout=600)
+        self.assertIn("TICKET EX-1: DONE (done)", r.stdout, r.stderr)
+        self.assertEqual(git(self.example, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assert_no_process_left()
+
     def assert_nothing_of_this_machine(self):
         owner = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True).stdout.strip()
         marks = [REPO, os.path.expanduser("~") + os.sep, "/%s/" % getpass.getuser()] + ([owner] if owner else [])
