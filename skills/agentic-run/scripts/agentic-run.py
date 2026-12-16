@@ -54,8 +54,6 @@ import contextlib
 import fcntl
 import datetime
 import glob
-import http.client
-import http.server
 from html.parser import HTMLParser
 import hashlib
 import io
@@ -63,10 +61,8 @@ import json
 import math
 import os
 import re
-import select
 import shutil
 import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -83,6 +79,8 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from guard import QA_BUILTIN_TOOLS, QA_REFUSED_TOOLS, QA_TOOLS, blocked, reads_owner_credential  # noqa: E402
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
+from origin_proxy import origin_proxy  # noqa: E402
+import pi_harness  # noqa: E402
 
 HOME = os.path.expanduser("~")
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -156,6 +154,7 @@ QA_AXE = {"version": "4.14.1", "url": "https://registry.npmjs.org/axe-core/-/axe
 STORY_HEADING = re.compile(r"^## ([A-Z]+-\d+) · (.+)$", re.M)
 PLUGINS_OF_EVERY_SESSION = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
+PRINCIPLES = os.path.join(SKILL, "..", "..", "PRINCIPLES.md")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")
 SESSION_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "TZ", "LANG", "CLAUDE_CONFIG_DIR",
                "JAVA_HOME", "DOCKER_HOST")
@@ -961,6 +960,7 @@ def open_deps(state, t):
 BRIEF_LABEL = re.compile(r"(?:^|[.;,][ \t]+)(Model{1,2}|Worker|Acceptance|Review):[ \t]*", re.M | re.I)
 MODEL_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+HARNESS_EFFORTS = {"claude": ("Claude Code", CLAUDE_EFFORTS), "pi": ("Pi", pi_harness.EFFORTS)}
 BRIEF_VALUE = re.compile(r"([a-z0-9]+(?:[.-][a-z0-9]+)*)\b[ \t]*(%s)?\b" % "|".join(MODEL_EFFORTS), re.I)
 
 
@@ -1015,30 +1015,31 @@ def session_choices(t, c, override=None, project=None):
     return tuple(out)
 
 
-def session_provider(c, model):
+def session_provider(c, role, model):
     if "models" not in c and not os.path.exists(DEFAULTS):
         return "claude", "claude"
-    refuse_unlisted(c, (model,))
+    refuse_unlisted(c, ((role, model),))
     name = c["models"][model]["provider"]
     configured = c["providers"][name]["cli"]
     return name, os.path.abspath(shutil.which(configured) or configured)
 
 
-def unlisted_refusals(c, models):
-    """Every model of a run is listed under 'models' of the global defaults, its provider under 'providers' with an
-    installed CLI, and the script launches sessions of that provider. Without a defaults file nothing is configured and
-    every model passes. At most one refusal per model, the first it meets."""
+def unlisted_refusals(c, roles):
+    """Every model of a run, given with its role as (role, model), is listed under 'models' of the global defaults, its
+    provider under 'providers' with an installed CLI, and the script launches sessions of that provider for that role.
+    Without a defaults file nothing is configured and every model passes. At most one refusal per model, the first it
+    meets."""
     if "models" not in c:
         if os.path.exists(DEFAULTS):
             yield "No 'models' list in %s: name every model the workflow may use" % DEFAULTS, "", []
         return
-    for model in models:
-        problem = model_problem(c, model)
+    for role, model in roles:
+        problem = model_problem(c, role, model)
         if problem:
             yield problem[0], problem[1], [model]
 
 
-def model_problem(c, model):
+def model_problem(c, role, model):
     """(message, cause) of the first thing that keeps the script from a session on the model, None when nothing does."""
     entry = c["models"].get(model)
     if not entry:
@@ -1050,14 +1051,19 @@ def model_problem(c, model):
     cli = provider.get("cli", "")
     if not isinstance(cli, str) or not shutil.which(cli):
         return "Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, cli, name), "model-not-listed"
+    if name == "pi" and role != "review":
+        return "Model '%s': Pi runs only the review, not the %s (ADR-051)" % (model, role), "model-not-listed"
+    if name == "pi":
+        problem = pi_harness.problem()
+        return ("Model '%s': %s" % (model, problem), "harness-not-ready") if problem else None
     if name != "claude":
         return "Model '%s': the script has no session launch for provider '%s'" % (model, name), "model-not-listed"
     return None
 
 
-def refuse_unlisted(c, models):
-    """Exit 4 before any session on the first model of the run the script cannot start a session on."""
-    refuse(unlisted_refusals(c, models))
+def refuse_unlisted(c, roles):
+    """Exit 4 before any session on the first (role, model) of the run the script cannot start a session on."""
+    refuse(unlisted_refusals(c, roles))
 
 
 def over_budget(c, effort, usd):
@@ -1292,6 +1298,14 @@ def cmd_check(a):
         cap["software"], cap["platform"], cap["docker_gib_free"], cap["load"]))
     print_next(project, c)
     sys.exit(0 if not bad else 4)
+
+
+def checker_reads(project, c, t, worktrees):
+    """What a checker in a container reads: the worktrees and the git folders they stand on, the ticket, the project rules and
+    the checklists."""
+    commons = [git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir") for wt in worktrees]
+    rules = [os.path.join(project, c["rules"])] if c.get("rules") else []
+    return list(dict.fromkeys(worktrees + commons + [t["path"]] + rules + [os.path.join(SKILL, "checklists")]))
 
 
 def ticket_repos(t, c, project):
@@ -1614,9 +1628,10 @@ class Sessions:
 
     own_group = False
 
-    def __init__(self, cwd, project, run, cfgs, c, recheck=False):
-        """Each session stands alone: nothing in its environment ties it to the calling session."""
-        self.cwd, self.run, self.total, self.limited, self.recheck = cwd, run, {}, None, recheck
+    def __init__(self, cwd, project, run, cfgs, c, recheck=False, reads=()):
+        """Each session stands alone: nothing in its environment ties it to the calling session. `reads` are the paths a
+        session in a container reads."""
+        self.cwd, self.run, self.total, self.limited, self.recheck, self.reads = cwd, run, {}, None, recheck, reads
         self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
         self.env = session_environment(os.environ)
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
@@ -1638,8 +1653,9 @@ class Sessions:
 
     def start(self, prompt, agent, model, extra=(), effort="", session_role=None):
         """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one."""
-        provider, cli = session_provider(self.c, model)
-        proc = self.start_claude(cli, prompt, agent, model, extra, effort)
+        provider, cli = session_provider(self.c, self.role_of(agent), model)
+        start = self.start_pi if provider == "pi" else self.start_claude
+        proc = start(cli, prompt, agent, model, extra, effort)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
         proc.tr_provider = provider
         return proc
@@ -1658,6 +1674,14 @@ class Sessions:
         cmd = self.claude_command(cli, prompt, agent, model, extra, effort)
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=self.own_group)
+
+    def start_pi(self, cli, prompt, agent, model, extra, effort):
+        """The role text is the body of the role file of `agents/` with the principles after it, as Claude Code has them."""
+        role = self.role_of(agent)
+        with open(PRINCIPLES, encoding="utf-8") as f:
+            principles = f.read()
+        return pi_harness.Session("agentic-pi-%s-%s" % (os.path.basename(self.run), role), self.run, VERDICTS[1], self.reads,
+                                  self.cwd, model, effort, agent_file(agent)[1].strip() + "\n\n" + principles, prompt)
 
     @staticmethod
     def wait(procs):
@@ -1775,6 +1799,9 @@ def limit_wait(text, now=None):
     """Seconds until a usage limit named in an error text resets, 0 if the text names no time of day."""
     now = now or datetime.datetime.now()
     m = re.search(r"limit.*resets (\d{1,2})(?::(\d{2}))?\s*(am|pm)", text, re.I)
+    later = re.search(r"limit.*try again in ~?(\d+) min", text, re.I)
+    if later:
+        return int(later.group(1)) * 60 + 120
     if not m:
         return 0
     hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
@@ -2386,11 +2413,12 @@ def run_refusals(project, c, t, model):
         yield ("Brief of %s: the model of %s cannot be read; use 'Review: <model> <effort>'" % (t["id"], ", ".join(unread)),
                "brief", [])
     choices = session_choices(t, c, model, project)
-    yield from unlisted_refusals(c, [chosen for chosen, _ in choices])
+    yield from unlisted_refusals(c, zip(SESSION_ROLES.values(), [chosen for chosen, _ in choices]))
     for chosen, effort in choices:
-        if effort and effort not in CLAUDE_EFFORTS:
-            yield ("Brief of %s: Claude Code takes no effort level '%s' (%s); it takes %s" % (
-                t["id"], effort, chosen, ", ".join(CLAUDE_EFFORTS)), "brief", [])
+        harness, efforts = HARNESS_EFFORTS.get(c.get("models", {}).get(chosen, {}).get("provider", "claude"), ("", ()))
+        if harness and effort and effort not in efforts:
+            yield ("Brief of %s: %s takes no effort level '%s' (%s); it takes %s" % (
+                t["id"], harness, effort, chosen, ", ".join(efforts)), "brief", [])
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
         yield ("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]),
                "no-check", [t["id"]])
@@ -2485,7 +2513,8 @@ def start_ticket(a, ctx):
     if restart:
         add_lines(os.path.join(run, "brief.md"), restart)
     ptr = pointers(project, c, t, wt_repos, main)
-    sessions = Sessions(wt_of[repos[0][0]], project, run, cfgs, c)
+    sessions = Sessions(wt_of[repos[0][0]], project, run, cfgs, c,
+                        reads=checker_reads(project, c, t, [wt_of[name] for name, _, _ in repos]))
     sid = str(uuid.uuid4())
     started = time.time()
     res, problems, findings, crit, failed, round_no, aborted = {}, ["not run"], [], [], [], 0, ""
@@ -3615,9 +3644,10 @@ def recheck(project, c, t, run, wt_of, rounds):
     run's. Their session rows say `recheck`, their verdicts are kept as <verdict>-r<N>-recheck.json. The problems of the
     gate, [] when both verdicts are clean; SessionAborted when a session aborted."""
     _, *checkers = session_choices(t, c, project=project)
-    refuse_unlisted(c, (model for model, _ in checkers))
+    refuse_unlisted(c, zip(("acceptance", "review"), [model for model, _ in checkers]))
     wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in ticket_repos(t, c, project)]
-    sessions = Sessions(wt_repos[0][2], project, run, [cfg for _, cfg, _ in wt_repos], c, recheck=True)
+    sessions = Sessions(wt_repos[0][2], project, run, [cfg for _, cfg, _ in wt_repos], c, recheck=True,
+                        reads=checker_reads(project, c, t, [path for _, _, path in wt_repos]))
     round_no = int(rounds) if str(rounds).isdigit() else 1
     ptr = pointers(project, c, t, wt_repos, "origin/" + c.get("main_branch", "main"))
     started = time.time()
@@ -5678,79 +5708,6 @@ def qa_prompt(task):
         "%s:\n%s" % (QA_TASK_HEADINGS[part], task[part]) for part in QA_TASK_PARTS) + "\n"
 
 
-def tunnel(client, upstream):
-    with upstream:
-        sockets = [client, upstream]
-        while True:
-            ready = select.select(sockets, [], [], 60)[0]
-            if not ready:
-                return
-            for source in ready:
-                data = source.recv(65536)
-                if not data:
-                    return
-                (upstream if source is client else client).sendall(data)
-
-
-HOP_BY_HOP = ("connection", "proxy-connection", "keep-alive", "transfer-encoding", "te", "upgrade", "content-length")
-
-
-@contextlib.contextmanager
-def origin_proxy(origins):
-    """A forward proxy on a free loopback port that passes only the origins named and answers 403 to every other, a redirect
-    to one included: the browser asks it again for each hop. A tunnel (CONNECT) is opened only to a https origin, a plain
-    request only to a http one. It runs as a thread of the command, for the life of the session; the port is yielded."""
-    parsed = [urllib.parse.urlsplit(o) for o in origins]
-    allowed = {(u.scheme, u.hostname.lower(), u.port or (443 if u.scheme == "https" else 80)) for u in parsed}
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_CONNECT(self):
-            host, _, port = self.path.rpartition(":")
-            if not (host and port.isdigit() and 1 <= int(port) <= 65535):
-                return self.send_error(400, "a tunnel needs host:port")
-            if ("https", host.lower(), int(port)) not in allowed:
-                return self.send_error(403, "%s is not an approved origin" % self.path)
-            try:
-                upstream = socket.create_connection((host, int(port)), timeout=10)
-            except OSError:
-                return self.send_error(502)
-            self.send_response(200, "Connection established")
-            self.end_headers()
-            tunnel(self.connection, upstream)
-
-        def forward(self):
-            target = urllib.parse.urlsplit(self.path)
-            if (target.scheme, (target.hostname or "").lower(), target.port or 80) not in allowed:
-                return self.send_error(403, "%s is not an approved origin" % self.path)
-            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
-            upstream = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=30)
-            upstream.request(self.command, (target.path or "/") + ("?" + target.query if target.query else ""), body, headers)
-            answer = upstream.getresponse()
-            data = answer.read()
-            self.send_response(answer.status, answer.reason)
-            for name, value in answer.getheaders():
-                if name.lower() not in HOP_BY_HOP:
-                    self.send_header(name, value)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = forward
-
-        def log_message(self, *args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield server.server_address[1]
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 def download(url):
     with urllib.request.urlopen(url, timeout=60) as answer:
         return answer.read(32 * 1024 * 1024)
@@ -5783,11 +5740,16 @@ def write_qa_mcp(control, origins, port, axe):
     return path
 
 
+def agent_file(agent):
+    """The front matter and the body of the role file of the installation."""
+    with open(os.path.join(SKILL, "..", "..", "agents", agent + ".md"), encoding="utf-8") as f:
+        return f.read().split("\n---\n", 1)
+
+
 def qa_agents():
     """The role of the QA session as the value of `--agents`: the restricted mode loads no agent of the user scope, so the role
     comes from the file of the installation itself, its description and its body."""
-    with open(os.path.join(SKILL, "..", "..", "agents", QA_AGENT + ".md"), encoding="utf-8") as f:
-        head, body = f.read().split("\n---\n", 1)
+    head, body = agent_file(QA_AGENT)
     description = re.search(r"^description: (.+)$", head, re.M).group(1)
     return json.dumps({QA_AGENT: {"description": description, "prompt": body.strip()}})
 
@@ -5908,7 +5870,7 @@ def cmd_qa(a):
         die("The contract says qa: %s; a QA pass runs only with qa: batch" % c["qa"], 4)
     if not a.model:
         die("ar qa needs --model: the master names the calibrated model", 4)
-    refuse_unlisted(c, (a.model,))
+    refuse_unlisted(c, (("qa", a.model),))
     stories = qa_stories(project)
     scope, ids = qa_scope(a.scope, stories)
     origins = qa_origins(a.hosts.split(","))

@@ -1,0 +1,5 @@
+{
+  "transport": "sse",
+  "defaultProjectTrust": "never",
+  "quietStartup": true
+}

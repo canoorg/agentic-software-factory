@@ -1,0 +1,577 @@
+{
+ "recorded": "2026-12-16, Pi 1.10.0 in the image of skills/agentic-run/pi through pi_harness.Session, against a local fake of the ChatGPT Codex endpoint; no real model",
+ "cases": {
+  "success": {
+   "exit": 0,
+   "seconds": 42,
+   "events": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "01a280f6-acdd-73bb-b819-518604a474b0",
+     "timestamp": "2026-12-16T22:26:19.508Z",
+     "cwd": "/work"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "system",
+      "sections": [
+       "addendum",
+       "cwd",
+       "docs",
+       "model",
+       "preamble",
+       "rules",
+       "tools"
+      ]
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Check ticket T-1, round 1."
+       }
+      ],
+      "timestamp": 1797459980493
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_1797459986829520710|fc_1",
+        "name": "bash",
+        "arguments": {
+         "command": "git log -1 --format=%s",
+         "timeout": 30
+        }
+       }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 100,
+       "output": 30,
+       "cacheRead": 20,
+       "cacheWrite": 0,
+       "reasoning": 0,
+       "totalTokens": 150,
+       "cost": {
+        "input": 0.00019999999999999998,
+        "output": 0.0003,
+        "cacheRead": 2.0000000000000003e-06,
+        "cacheWrite": 0,
+        "total": 0.0005020000000000001,
+        "totalFromProvider": false
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797459980921,
+      "responseId": "resp_1",
+      "rawStopReason": "completed",
+      "durationMs": 6238,
+      "thinkingLevel": "high"
+     }
+    },
+    {
+     "type": "tool_execution_start",
+     "toolCallId": "call_1797459986829520710|fc_1",
+     "toolName": "bash",
+     "args": {
+      "command": "git log -1 --format=%s",
+      "timeout": 30
+     }
+    },
+    {
+     "type": "tool_execution_end",
+     "toolCallId": "call_1797459986829520710|fc_1",
+     "toolName": "bash",
+     "result": {
+      "content": [
+       {
+        "type": "text",
+        "text": "init\n"
+       }
+      ],
+      "structuredContent": {
+       "output": "init\n",
+       "truncated": false,
+       "exit_code": 0,
+       "wall_time_seconds": 4.3
+      }
+     },
+     "isError": false,
+     "durationMs": 4441
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "toolResult",
+      "toolCallId": "call_1797459986829520710|fc_1",
+      "toolName": "bash",
+      "content": [
+       {
+        "type": "text",
+        "text": "init\n"
+       }
+      ],
+      "isError": false,
+      "durationMs": 4441,
+      "timestamp": 1797459991926
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_1797459986829520710|fc_1",
+        "name": "bash",
+        "arguments": {
+         "command": "git log -1 --format=%s",
+         "timeout": 30
+        }
+       }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 100,
+       "output": 30,
+       "cacheRead": 20,
+       "cacheWrite": 0,
+       "reasoning": 0,
+       "totalTokens": 150,
+       "cost": {
+        "input": 0.00019999999999999998,
+        "output": 0.0003,
+        "cacheRead": 2.0000000000000003e-06,
+        "cacheWrite": 0,
+        "total": 0.0005020000000000001,
+        "totalFromProvider": false
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797459980921,
+      "responseId": "resp_1",
+      "rawStopReason": "completed",
+      "durationMs": 6238,
+      "thinkingLevel": "high"
+     },
+     "toolResults": [
+      {
+       "role": "toolResult",
+       "toolCallId": "call_1797459986829520710|fc_1",
+       "toolName": "bash",
+       "content": [
+        {
+         "type": "text",
+         "text": "init\n"
+        }
+       ],
+       "isError": false,
+       "durationMs": 4441,
+       "timestamp": 1797459991926
+      }
+     ]
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "Review: 0 blocker, 0 major, 0 minor",
+        "textSignature": "{\"v\":1,\"id\":\"msg_1\",\"phase\":\"final_answer\"}"
+       }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 100,
+       "output": 30,
+       "cacheRead": 20,
+       "cacheWrite": 0,
+       "reasoning": 0,
+       "totalTokens": 150,
+       "cost": {
+        "input": 0.00019999999999999998,
+        "output": 0.0003,
+        "cacheRead": 2.0000000000000003e-06,
+        "cacheWrite": 0,
+        "total": 0.0005020000000000001,
+        "totalFromProvider": false
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797459992813,
+      "responseId": "resp_1",
+      "rawStopReason": "completed",
+      "durationMs": 3081,
+      "thinkingLevel": "high"
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "Review: 0 blocker, 0 major, 0 minor",
+        "textSignature": "{\"v\":1,\"id\":\"msg_1\",\"phase\":\"final_answer\"}"
+       }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 100,
+       "output": 30,
+       "cacheRead": 20,
+       "cacheWrite": 0,
+       "reasoning": 0,
+       "totalTokens": 150,
+       "cost": {
+        "input": 0.00019999999999999998,
+        "output": 0.0003,
+        "cacheRead": 2.0000000000000003e-06,
+        "cacheWrite": 0,
+        "total": 0.0005020000000000001,
+        "totalFromProvider": false
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797459992813,
+      "responseId": "resp_1",
+      "rawStopReason": "completed",
+      "durationMs": 3081,
+      "thinkingLevel": "high"
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": 5,
+     "willRetry": false
+    },
+    {
+     "type": "agent_settled",
+     "aborted": false
+    }
+   ],
+   "result": "{\"is_error\": false, \"num_turns\": 2, \"session_id\": \"01a280f6-acdd-73bb-b819-518604a474b0\", \"usage\": {\"input_tokens\": 200, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 40, \"output_tokens\": 60}, \"total_cost_usd\": 0.0010040000000000001, \"modelUsage\": {\"gpt-6.2-sol\": {\"costUSD\": 0.0010040000000000001, \"outputTokens\": 60}}, \"result\": \"Review: 0 blocker, 0 major, 0 minor\"}"
+  },
+  "model_error": {
+   "exit": 0,
+   "seconds": 40,
+   "events": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "01a280f7-5f53-74e1-96be-a381f23cecf7",
+     "timestamp": "2026-12-16T22:27:05.256Z",
+     "cwd": "/work"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "system",
+      "sections": [
+       "addendum",
+       "cwd",
+       "docs",
+       "model",
+       "preamble",
+       "rules",
+       "tools"
+      ]
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Check ticket T-1, round 1."
+       }
+      ],
+      "timestamp": 1797460027217
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "error",
+      "timestamp": 1797460027578,
+      "errorMessage": "The model does not exist",
+      "durationMs": 921,
+      "thinkingLevel": "high"
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "error",
+      "timestamp": 1797460027578,
+      "errorMessage": "The model does not exist",
+      "durationMs": 921,
+      "thinkingLevel": "high"
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": 3,
+     "willRetry": false
+    },
+    {
+     "type": "agent_settled",
+     "aborted": false
+    }
+   ],
+   "result": "{\"is_error\": true, \"num_turns\": 1, \"session_id\": \"01a280f7-5f53-74e1-96be-a381f23cecf7\", \"usage\": {\"input_tokens\": 0, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"output_tokens\": 0}, \"total_cost_usd\": 0, \"modelUsage\": {\"gpt-6.2-sol\": {\"costUSD\": 0, \"outputTokens\": 0}}, \"result\": \"The model does not exist\"}"
+  },
+  "usage_limit": {
+   "exit": 0,
+   "seconds": 6,
+   "events": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "01a280f7-e965-75ff-b91c-881549b9ba6a",
+     "timestamp": "2026-12-16T22:27:40.525Z",
+     "cwd": "/work"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "system",
+      "sections": [
+       "addendum",
+       "cwd",
+       "docs",
+       "model",
+       "preamble",
+       "rules",
+       "tools"
+      ]
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Check ticket T-1, round 1."
+       }
+      ],
+      "timestamp": 1797460060719
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "error",
+      "timestamp": 1797460060807,
+      "errorMessage": "You have hit your ChatGPT usage limit (plus plan). Try again in ~118 min.",
+      "durationMs": 163,
+      "thinkingLevel": "high"
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "error",
+      "timestamp": 1797460060807,
+      "errorMessage": "You have hit your ChatGPT usage limit (plus plan). Try again in ~118 min.",
+      "durationMs": 163,
+      "thinkingLevel": "high"
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": 3,
+     "willRetry": false
+    },
+    {
+     "type": "agent_settled",
+     "aborted": false
+    }
+   ],
+   "result": "{\"is_error\": true, \"num_turns\": 1, \"session_id\": \"01a280f7-e965-75ff-b91c-881549b9ba6a\", \"usage\": {\"input_tokens\": 0, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"output_tokens\": 0}, \"total_cost_usd\": 0, \"modelUsage\": {\"gpt-6.2-sol\": {\"costUSD\": 0, \"outputTokens\": 0}}, \"result\": \"You have hit your ChatGPT usage limit (plus plan). Try again in ~118 min.\"}"
+  },
+  "time_limit": {
+   "exit": 124,
+   "seconds": 21,
+   "events": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "01a280f7-fa93-75d1-baf9-aae523811eea",
+     "timestamp": "2026-12-16T22:27:44.916Z",
+     "cwd": "/work"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "system",
+      "sections": [
+       "addendum",
+       "cwd",
+       "docs",
+       "model",
+       "preamble",
+       "rules",
+       "tools"
+      ]
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Check ticket T-1, round 1."
+       }
+      ],
+      "timestamp": 1797460064959
+     }
+    }
+   ],
+   "result": "the Pi session ended without its end event (agent_settled)"
+  }
+ }
+}

