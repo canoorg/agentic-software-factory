@@ -230,12 +230,13 @@ def stamp():
 
 
 def append_record(path, record):
-    """One line to a .jsonl record of the run. A record that cannot be written is one line on standard error and never
-    stops the command: the run is worth more than its bookkeeping."""
+    """One line to a .jsonl record of the run, with an `id` of its own: the time has whole seconds, so two genuine lines of
+    one second can be equal, and only the id tells them from a line replayed. A record that cannot be written is one line
+    on standard error and never stops the command: the run is worth more than its bookkeeping."""
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(json.dumps(dict(record, id=uuid.uuid4().hex), ensure_ascii=False) + "\n")
     except OSError as e:
         unwritten(path, e)
 
@@ -1380,7 +1381,6 @@ QA_DUPLICATE = re.compile(r"[\w+][\w.+-]*/[\w+][\w.-]*", re.ASCII)
 QA_FINDING_ID = re.compile(r"F-[0-9]{1,4}")
 QA_STORY = re.compile(r"[A-Z]+-[0-9]+")
 QA_FINDING_LINES = ("expected", "actual", "oracle")
-QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 QA_UNKNOWN_COST = "unknown"
 QA_TASK_PARTS = ("stories", "expected", "targets", "budget", "folder")
 QA_TASK_HEADINGS = {"stories": "Stories", "expected": "Expected behaviour", "targets": "Approved targets", "budget": "Budget",
@@ -1437,7 +1437,7 @@ def qa_choice(where, value, allowed):
 
 QA_BUDGET = {"actions": qa_count, "minutes": qa_number, "model": filled_text, "effort": filled_text,
              "usd": lambda v: qa_number(v) or v == QA_UNKNOWN_COST,
-             "tokens": lambda v: v == QA_UNKNOWN_COST or isinstance(v, dict) and set(v) == set(QA_TOKENS) and all(map(qa_count, v.values()))}
+             "tokens": lambda v: v == QA_UNKNOWN_COST or isinstance(v, dict) and set(v) == set(TOKEN_KEYS) and all(map(qa_count, v.values()))}
 
 
 def qa_budget_problems(budget):
@@ -1549,7 +1549,14 @@ def gate(repos, rev, acc, project, c, wanted):
                 sha = sha.get(name) if isinstance(sha, dict) else sha if len(repos) == 1 else None
                 if verdict and clean_git(clean, "diff", "--quiet", "--end-of-options", str(sha), head)[0]:
                     problems.append("%s does not apply to the current state of %s" % (label, name))
-    problems += [label + " is missing" for label, verdict in (("Review", rev), ("Acceptance", acc)) if not verdict]
+    more, findings, crit, failed = verdict_problems(rev, acc, wanted)
+    return problems + more, findings, crit, failed
+
+
+def verdict_problems(rev, acc, wanted):
+    """What keeps the two verdicts from being clean, whatever tree they judged: a missing or invalid verdict, an open blocker
+    or major, a criterion not passed. Returns the problems, findings, criteria and failed criteria."""
+    problems = [label + " is missing" for label, verdict in (("Review", rev), ("Acceptance", acc)) if not verdict]
     invalid, findings, crit = verdict_lists(rev, acc, wanted)
     problems += invalid
     sev = [f.get("severity") for f in findings]
@@ -2182,6 +2189,11 @@ def note_decisions(project, c, t, res):
     return os.path.relpath(path, project)
 
 
+def criteria_digest(t):
+    """The hash of the acceptance criteria of a ticket as they are worded: what a later line under `## Changes` leaves alone."""
+    return hashlib.sha256("\n".join(acceptance_items(t)).encode()).hexdigest()
+
+
 def ticket_digest(t):
     """The hash of the ticket file without its `## Result` section: what the checkers judged the branch against."""
     with open(t["path"], encoding="utf-8") as f:
@@ -2373,7 +2385,7 @@ def note_judged(run, t, wt_of):
     """What the clean verdicts in the run folder judged: the head of every repo, the ticket by its ID and its text, and the
     verdicts themselves."""
     amend_status(run, judged={name: git(path, "rev-parse", "HEAD") for name, path in wt_of.items()},
-                 judged_id=t["id"], judged_ticket=ticket_digest(t),
+                 judged_id=t["id"], judged_ticket=ticket_digest(t), judged_criteria=criteria_digest(t),
                  judged_verdicts={name: (read_verdict(os.path.join(run, name)) or ("",))[0] for name in VERDICTS})
 
 
@@ -3002,9 +3014,14 @@ def begin_revert_record(run, name, sha):
 
 def taken_back(run):
     """The repos whose current merge a revert has merged: the record of a revert counts only for the merge it names."""
-    merges = recorded_merges(run)
-    return {name: r for name, r in recorded_merges(run, "reverts").items()
-            if r.get("merged") and r.get("merged") == r.get("sha") and r.get("of") == merges.get(name, {}).get("merged")}
+    return reverted(load_json(os.path.join(run, "status.json")) or {})
+
+
+def reverted(st):
+    """taken_back of the status record `st`."""
+    merges = st.get("merges") or {}
+    return {name: r for name, r in (st.get("reverts") or {}).items() if isinstance(r, dict)
+            and r.get("merged") and r.get("merged") == r.get("sha") and r.get("of") == (merges.get(name) or {}).get("merged")}
 
 
 def forget_auto_merge(run, name, kind):
@@ -3048,11 +3065,13 @@ def open_merge_requests(run, requested, wt_of, main, branch, title):
     branch removed after the merge; the one an earlier start opened is taken while it is still open. MergeFailed when the
     head of a remote ticket branch is not the reviewed commit. A repo without a commit of its own gets none and counts as
     merged. Auto-merge is set later, in the merge step of each repo."""
-    earlier = recorded_merges(run)
-    amend_status(run, merges={})
+    earlier, nothing = recorded_merges(run), []
+    amend_status(run, merges={}, nothing_to_merge=nothing)
     for name, cfg, _ in requested:
         if git(wt_of[name], "rev-list", "--count", main + "..HEAD") == "0":
             print("Merge request %s: no commit of its own, nothing to merge" % name)
+            nothing.append(name)
+            amend_status(run, nothing_to_merge=nothing)
             continue
         reviewed = git(wt_of[name], "rev-parse", "HEAD")
         note_merge(run, name, reviewed=reviewed)
@@ -3965,8 +3984,8 @@ def compare_merged(run, requested, main):
         if mr.get("state") != "merged":
             continue
         merged, reviewed = str(merged_commit(mr)), merges[name]["reviewed"]
-        note_merge(run, name, merged=merged, merged_at=mr.get("merged_at"),
-                   pipeline={key: (mr.get("head_pipeline") or {}).get(key) for key in ("id", "status", "finished_at")})
+        note_merge(run, name, merged=merged, merged_at=mr.get("merged_at"), **({"pipeline": {
+            key: mr["head_pipeline"].get(key) for key in ("id", "status", "finished_at")}} if mr.get("head_pipeline") else {}))
         print("Merge request %s: %s merged %s" % (name, mr.get("web_url"), merged[:12]))
         if merged != reviewed:
             differ.append("%s: GitLab merged %s, the checkers judged %s (%s)" % (
@@ -4956,11 +4975,28 @@ def read_jsonl(path):
     return rows
 
 
+def receipt_key(row, sessions):
+    """What names a line of a record: its `id`; for a line of sessions.jsonl written before the ids its session, role, round
+    and recheck, as a resumed session keeps its id over its rounds; None for any other line, which then always counts."""
+    if "id" in row:
+        return "id", str(row["id"])
+    if sessions and row.get("session"):
+        return "session", str(row["session"]), str(row.get("role")), str(row.get("round")), bool(row.get("recheck"))
+    return None
+
+
 def receipts(path):
-    """The lines of a record whose every line carries its time, so one that repeats an earlier line is the same receipt
-    replayed and counts once; None without the file."""
+    """The lines of a record, a line replayed counted once: the first line of each key (receipt_key), every line that has
+    none. None without the file."""
     rows = read_jsonl(path)
-    return None if rows is None else list({json.dumps(row, sort_keys=True): row for row in rows}.values())
+    if rows is None:
+        return None
+    sessions, seen, kept = os.path.basename(path) == "sessions.jsonl", set(), []
+    for row in rows:
+        key = receipt_key(row, sessions)
+        kept += [row] if key is None or key not in seen else []
+        seen.add(key)
+    return kept
 
 
 def run_records(project, tickets, name):
@@ -5087,20 +5123,22 @@ def waits(events_by_ticket):
 
 def usage_lines(sessions):
     """Per model, effort and role: sessions, minutes, tokens and cost. A session without a reported cost (Codex reports none)
-    adds nothing to the cost and is named."""
+    or without tokens adds nothing to them and is named."""
     groups = {}
     for e in sessions:
-        g = groups.setdefault((str(e.get("model")), str(e.get("effort")), str(e.get("role"))), [0, 0.0, [0] * 4, 0.0, 0])
+        g = groups.setdefault((str(e.get("model")), str(e.get("effort")), str(e.get("role"))), [0, 0.0, [0] * 4, 0, 0.0, 0])
         g[0] += 1
         g[1] += (datetime.datetime.fromisoformat(e["end"]) - datetime.datetime.fromisoformat(e["start"])).total_seconds()
         g[2] = [n + ((e.get("tokens") or {}).get(key) or 0) for n, key in zip(g[2], TOKEN_KEYS)]
-        g[3] += e.get("usd") or 0
-        g[4] += e.get("usd") is None
-    for key, (n, seconds, counts, usd, unpriced) in sorted(groups.items()):
+        g[3] += not isinstance(e.get("tokens"), dict)
+        g[4] += e.get("usd") or 0
+        g[5] += e.get("usd") is None
+    for key, (n, seconds, counts, untold, usd, unpriced) in sorted(groups.items()):
+        told = "tokens not recorded" if untold == n else "tokens input %d, cache new %d, cache read %d, output %d" % tuple(
+            counts) + (", %d without tokens" % untold if untold else "")
         cost = "cost not reported" if unpriced == n else "$%.2f" % usd + (
             ", %d without a reported cost" % unpriced if unpriced else "")
-        yield " usage %s: %d sessions, %d min, tokens input %d, cache new %d, cache read %d, output %d, %s" % (
-            "/".join(key), n, round(seconds / 60), *counts, cost)
+        yield " usage %s: %d sessions, %d min, %s, %s" % ("/".join(key), n, round(seconds / 60), told, cost)
 
 
 def throughput(project, scope):
@@ -5129,10 +5167,7 @@ def throughput(project, scope):
              " run time by wait: " + (", ".join("%s %d min" % (k, round(spent[k] / 60)) for k in WAITS)
                                       if recorded(events) is not None else NO_EVENTS)]
     lines += list(usage_lines(measured)) or [" usage by model, effort and role: " + NO_EFFORT]
-    pool = "%g runner hours used, %g left at the first start, %g at the last" % (
-        hours[0]["hours"] - hours[-1]["hours"], hours[0]["hours"], hours[-1]["hours"]) if hours else NO_HOURS
-    lines += [" pool: %s; pipelines: %s" % (pool, NO_PIPELINES if pipelines is None else "%d read, %d min" % (
-                  len(pipelines), round(sum(p.get("seconds") or 0 for p in pipelines) / 60))),
+    lines += [" pool: %s; pipelines: %s" % (pool_use(hours), NO_PIPELINES if pipelines is None else pipeline_minutes(pipelines)),
               " wake use: " + unrecorded("no record of the installation holds a wake"),
               " master: %s; its own sessions: %s" % ("commands " + NO_COMMANDS if commands is None else
                                                      "%d commands outside ticket sessions" % len(commands),
@@ -5145,6 +5180,27 @@ def throughput(project, scope):
     return lines
 
 
+def pool_use(hours):
+    """The runner hours used between the readings of the hours left: each fall counts; a rise, such as the reset of a month,
+    is no use and is named."""
+    if not hours:
+        return NO_HOURS
+    left = [h["hours"] for h in hours]
+    rises = sum(later > earlier for earlier, later in zip(left, left[1:]))
+    return "%g runner hours used, %g left at the first start, %g at the last%s" % (
+        sum(max(earlier - later, 0) for earlier, later in zip(left, left[1:])), left[0], left[-1],
+        ", %d rise%s not counted as use" % (rises, "" if rises == 1 else "s") if rises else "")
+
+
+def pipeline_minutes(pipelines):
+    """The pipelines the gate read and their minutes; one without a duration adds none and is named."""
+    timed = [p["seconds"] for p in pipelines if isinstance(p.get("seconds"), (int, float))]
+    if not timed:
+        return "%d read, duration not recorded" % len(pipelines)
+    return "%d read, %d min%s" % (len(pipelines), round(sum(timed) / 60), ", %d without a recorded duration" % (
+        len(pipelines) - len(timed)) if len(timed) < len(pipelines) else "")
+
+
 FORECAST_AFTER = 5
 
 
@@ -5152,11 +5208,13 @@ def forecast(c, scope, state, figures):
     """The block Forecast, triggered by the fifth distinct completed ticket of the scope and due once a day after it: the
     pace, the medians of minutes and cost per effort of the completed tickets, what the remaining tickets take at them, and
     the reference of the contract (`forecast_reference`), printed once and added to no total. Codex reports tokens and no
-    price, so no cost is derived for its sessions. A ticket counts once however often its records repeat."""
-    done = sorted((state[t["id"]][2], t["id"]) for t in scope if status_of(state, t["id"]) == DONE)
+    price, so no cost is derived for its sessions. A ticket counts once however often its records repeat, on the day of its
+    Result or today, whichever is earlier; one without recorded minutes or a reported cost is left out of that median and
+    named."""
+    today = datetime.date.today()
+    done = sorted((min(state[t["id"]][2], today.isoformat()), t["id"]) for t in scope if status_of(state, t["id"]) == DONE)
     if len(done) < FORECAST_AFTER:
         return ["Forecast", " not triggered: %d of %d distinct completed tickets" % (len(done), FORECAST_AFTER)]
-    today = datetime.date.today()
     first, fifth = (datetime.date.fromisoformat(done[i][0]) for i in (0, FORECAST_AFTER - 1))
     days = (today - first).days + 1
     pace = len(done) / days
@@ -5164,14 +5222,19 @@ def forecast(c, scope, state, figures):
     medians, notes = {}, []
     for effort in EFFORTS:
         sample = [figures[tid] for _, tid in done if efforts[tid] == effort]
-        if sample:
-            costs = [f["cost"] for f in sample if f["cost"] and not f["unreported"]]
-            medians[effort] = (statistics.median(f["minutes"] for f in sample), statistics.median(costs) if costs else None)
-            notes.append("%s %d min %s (%d tickets%s)" % (
+        timed = [f["minutes"] for f in sample if f["minutes"] is not None]
+        costs = [f["cost"] for f in sample if f["cost"] and not f["unreported"]]
+        if timed:
+            medians[effort] = (statistics.median(timed), statistics.median(costs) if costs else None)
+            notes.append("%s %d min %s (%d tickets%s%s)" % (
                 effort, medians[effort][0], "$%.2f" % medians[effort][1] if costs else "cost not reported", len(sample),
+                ", %d without recorded minutes" % (len(sample) - len(timed)) if len(timed) < len(sample) else "",
                 ", %d without a reported cost" % (len(sample) - len(costs)) if len(costs) < len(sample) else ""))
+        elif sample:
+            notes.append("%s minutes not recorded (%d tickets)" % (effort, len(sample)))
     left = [efforts[t["id"]] for t in scope if status_of(state, t["id"]) != DONE]
     unsampled = collections.Counter(e for e in left if e not in medians)
+    unpriced = collections.Counter(e for e in left if e in medians and medians[e][1] is None)
     ref = c.get("forecast_reference")
     return ["Forecast",
             " trigger: the fifth distinct completed ticket on %s, daily since: %d forecasts to %s" % (
@@ -5181,7 +5244,8 @@ def forecast(c, scope, state, figures):
             " remaining: %d tickets (%s): %d min, $%.2f at the medians of their effort, about %d days at the pace%s" % (
                 len(left), counted(collections.Counter(left), EFFORTS), sum(medians[e][0] for e in left if e in medians),
                 sum(medians[e][1] or 0 for e in left if e in medians), math.ceil(len(left) / pace),
-                "; no completed sample: " + counted(unsampled, EFFORTS) if unsampled else ""),
+                ("; no completed sample: " + counted(unsampled, EFFORTS) if unsampled else "")
+                + ("; no reported cost: " + counted(unpriced, EFFORTS) if unpriced else "")),
             " Codex: tokens only, no price is derived from them",
             " reference: " + ("USD %.2f, %s; counted once, added to no total, never a price of Codex" % (ref["usd"], ref["source"])
                               if ref else "not declared (no forecast_reference in the contract)")]
@@ -5203,7 +5267,7 @@ def ticket_figures(project, t, state):
                       f.read(), re.M)
     return {"status": status_of(state, t["id"]),
             "workers": ">".join(dict.fromkeys(filter(None, workers))) or (row[3] if row else "–"),
-            "rounds": len(workers) or (row[4] if row else "–"), "minutes": st.get("minutes") or (int(m.group(1)) if m else 0),
+            "rounds": len(workers) or (row[4] if row else "–"), "minutes": st.get("minutes") or (int(m.group(1)) if m else None),
             "cost": st.get("usd") or (float(m.group(2)) if m and m.group(2) else spent),
             "unreported": unreported or bool(m and m.group(3)),
             "e2e": [e for e in st.get("e2e", []) if isinstance(e, dict)]}
@@ -5226,9 +5290,12 @@ EVIDENCE_STATES = ("checked", WAITING_MERGE, WAITING, DONE)
 
 def binding_refusals(run, t, st, judged):
     """Why the verdicts of the run folder are not bound to the ticket and to the commits the record says they judged: a
-    record of another ticket, a verdict file other than the one recorded as clean, a verdict of another commit."""
-    if st.get("judged_id") != t["id"]:
-        return ["the record is of ticket %s" % st["judged_id"] if st.get("judged_id") else "the record names no ticket"]
+    record of another ticket, criteria reworded since, a verdict file other than the one recorded as clean, a verdict of
+    another commit. A record from before `judged_id` and `judged_criteria` is bound by the ticket text (text_unproven)."""
+    if st.get("judged_id") not in (None, t["id"]):
+        return ["the record is of ticket %s" % st["judged_id"]]
+    if st.get("judged_criteria") and st["judged_criteria"] != criteria_digest(t):
+        return ["the criteria changed since the verdicts judged them"]
     refusals, repos = [], repo_names(t)
     for name in VERDICTS:
         verdict = read_verdict(os.path.join(run, name))
@@ -5239,29 +5306,45 @@ def binding_refusals(run, t, st, judged):
         for repo in [r for r in repos if r in judged]:
             seen = sha.get(repo) if isinstance(sha, dict) else sha if len(repos) == 1 else None
             if seen != judged[repo]:
-                refusals.append("%s judged %s of %s, the record %s" % (name, str(seen or "nothing")[:12], repo, judged[repo][:12]))
+                cut = 12 if str(seen)[:12] != judged[repo][:12] else None
+                refusals.append("%s judged %s of %s, the record %s" % (name, str(seen or "nothing")[:cut], repo, judged[repo][:cut]))
     return refusals
 
 
+def text_unproven(t, st):
+    """A record without the hash of the criteria binds its verdicts by the hash of the whole ticket text, which a later line
+    under `## Changes` moves too: then what the verdicts judged cannot be told."""
+    if st.get("judged_criteria") or st.get("judged_ticket") == ticket_digest(t):
+        return []
+    return ["the ticket changed since the verdicts and the record holds no hash of its criteria"]
+
+
 def merge_refusals(st, repo, judged):
-    """An unexplained change of the commit between the verdicts and the merge request, or GitLab's merge, and a late retry:
-    the branch pipeline GitLab merged on had not ended success before the merge. A rebase of the merge step is explained:
-    it moves `reviewed` and `judged` together."""
+    """An unexplained change of the commit between the verdicts and the merge request, or GitLab's merge; a branch pipeline
+    GitLab merged on that was skipped, had not ended success at the merge or ended after it (a late retry). A rebase of the
+    merge step is explained: it moves `reviewed` and `judged` together; one from before it did leaves `judged` at
+    `rebased_from`, which landing names unproven."""
     m = (st.get("merges") or {}).get(repo) or {}
-    p = m.get("pipeline")
+    p, at = m.get("pipeline") or {}, m.get("merged_at")
     if not m.get("merged"):
         return []
-    if m.get("reviewed") != judged:
+    rebased = m.get("rebased_from") == judged != m.get("reviewed")
+    if m.get("reviewed") != judged and not rebased:
         return ["unexplained change: the merge request of %s was reviewed at %s, the verdicts judged %s" % (
             repo, str(m.get("reviewed"))[:12], judged[:12])]
-    if m["merged"] != judged:
-        return ["unexplained change: %s landed %s, the verdicts judged %s" % (repo, m["merged"][:12], judged[:12])]
-    if p and (p.get("status") != "success" or not p.get("finished_at")):
-        return ["late retry: branch pipeline %s of %s was %s at the merge at %s" % (
-            p.get("id"), repo, p.get("status"), m.get("merged_at"))]
-    if p and m.get("merged_at") and gitlab_time(p["finished_at"]) > gitlab_time(m["merged_at"]):
-        return ["late retry: branch pipeline %s of %s ended at %s, after the merge at %s" % (
-            p.get("id"), repo, p["finished_at"], m["merged_at"])]
+    if m["merged"] != m["reviewed"]:
+        return ["unexplained change: %s landed %s, %s %s" % (
+            repo, m["merged"][:12], "the rebase made" if rebased else "the verdicts judged", m["reviewed"][:12])]
+    if p.get("id") is None:
+        return []
+    if p.get("status") == "skipped":
+        return ["skipped branch pipeline: %s of %s before the merge at %s" % (p["id"], repo, at)]
+    if p.get("status") in RUNNING_PIPELINE or p.get("status") == "success" and not p.get("finished_at"):
+        return ["late retry: branch pipeline %s of %s was %s at the merge at %s" % (p["id"], repo, p.get("status"), at)]
+    if p.get("status") != "success":
+        return ["branch pipeline %s of %s was %s at the merge at %s" % (p["id"], repo, p.get("status"), at)]
+    if at and gitlab_time(p["finished_at"]) > gitlab_time(at):
+        return ["late retry: branch pipeline %s of %s ended at %s, after the merge at %s" % (p["id"], repo, p["finished_at"], at)]
     return []
 
 
@@ -5270,61 +5353,95 @@ def required_jobs(c, t, repo):
 
 
 def job_refusals(c, t, st, repo):
-    """A required job of the repo (contract `required_jobs`, header `jobs`) that a pipeline the gate read holds as anything
-    but success, or does not hold."""
+    """A required job of the repo (contract `required_jobs`, header `jobs`) that a green pipeline the gate read holds as
+    anything but success, or does not hold. A red pipeline is no success anyway (repo_evidence), and a record from before
+    the gate kept its jobs says nothing of them."""
     refusals = []
-    for p in [p for p in st.get("pipelines", []) if p.get("repo") == repo]:
-        ran = {j.get("name"): j.get("status") for j in p.get("jobs", [])}
+    for p in [p for p in st.get("pipelines", []) if p.get("repo") == repo and p.get("status") == "success" and "jobs" in p]:
+        ran = {j.get("name"): j.get("status") for j in p["jobs"]}
         refusals += ["skipped required job: %s of %s %s pipeline %s" % (job, repo, "%s in" % ran[job] if job in ran else "not in",
                                                                        p.get("id"))
                      for job in required_jobs(c, t, repo) if ran.get(job) != "success"]
     return refusals
 
 
-def repo_evidence(c, t, st, repo, judged):
-    """The part of a row that belongs to a repo: the reviewed commit, the landed one and how, the branch pipeline GitLab
-    merged on and the pipeline of the default branch the gate read, with the IDs of its named jobs."""
-    cfg, i = c["repos"].get(repo, {}), repo_names(t).index(repo)
-    m = (st.get("merges") or {}).get(repo) or {}
-    merged = st.get("status") in (WAITING, DONE) or str(st.get("note", "")).startswith(PIPELINE_RED)
+def landing(c, t, st, repo, judged):
+    """(text, why it is no success) of how the commit of a repo reached its default branch: a merge request GitLab merged,
+    a repo the merge step found no commit of its own in, the squash commit of the local merge, or nothing yet; a revert
+    that took the merge back. A merge GitLab named no branch pipeline for is proven by the pipeline of the default branch
+    the gate read (repo_evidence)."""
+    cfg, m = c["repos"].get(repo, {}), (st.get("merges") or {}).get(repo) or {}
     if not requests_merge(cfg):
         commits = str(st.get("commit", "")).split()
-        landed = "landed %s by squash merge, no branch pipeline" % commits[i] if merged and i < len(commits) else \
-            "not landed, no branch pipeline"
-    elif m.get("merged"):
-        p = m.get("pipeline")
-        landed = "landed %s by merge request !%s%s, %s" % (
-            m["merged"][:12], m.get("iid"), " after a rebase from %s" % m["rebased_from"][:12] if m.get("rebased_from") else "",
-            "branch pipeline %s %s" % (p.get("id"), p.get("status")) if p else "branch pipeline " + NOT_RECORDED)
-    else:
-        landed = "not landed"
+        i = repo_names(t).index(repo)
+        merged = st.get("status") in (WAITING, DONE) or str(st.get("note", "")).startswith(PIPELINE_RED)
+        if not merged or i >= len(commits):
+            return "not landed, no branch pipeline", ["%s: not landed" % repo]
+        if judged.startswith(commits[i]):
+            return "no commit of its own, %s stays at %s" % (c.get("main_branch", "main"), commits[i]), []
+        return "landed %s by squash merge, no branch pipeline" % commits[i], []
+    if repo in st.get("nothing_to_merge", []):
+        return "no commit of its own, nothing to merge", []
+    if not m.get("merged"):
+        return "not landed", ["%s: merge request !%s did not land" % (repo, m.get("iid")) if m else "%s: no merge recorded" % repo]
+    p, back = m.get("pipeline") or {}, reverted(st).get(repo)
+    text = "landed %s by merge request !%s%s, %s" % (
+        m["merged"][:12], m.get("iid"), " after a rebase from %s" % m["rebased_from"][:12] if m.get("rebased_from") else "",
+        "branch pipeline %s %s" % (p["id"], p.get("status")) if p.get("id") is not None else "no branch pipeline recorded")
+    stale = m.get("rebased_from") == judged != m.get("reviewed")
+    return text, (["%s: rebased to %s after the verdicts judged %s" % (repo, str(m.get("reviewed"))[:12], judged[:12])]
+                  if stale else []) + (
+        ["%s: reverted by %s" % (repo, back.get("url") or "!%s" % back.get("iid"))] if back else [])
+
+
+def repo_evidence(c, t, st, repo, judged):
+    """(text, why it is no success) of the part of a row that belongs to a repo: the reviewed commit, how it landed, and the
+    pipeline of the default branch the gate read last, with the IDs of its named jobs; a repo whose gate did not read a
+    green pipeline is no success, one without a pipeline in the contract needs none."""
+    cfg = c["repos"].get(repo, {})
+    landed, why = landing(c, t, st, repo, judged)
     gated = [p for p in st.get("pipelines", []) if p.get("repo") == repo]
     if cfg.get("pipeline", True) is False:
         pipeline = "no pipeline (contract)"
-    elif gated:
-        jobs = ", ".join("%s %s %s" % (j.get("name"), j.get("id"), j.get("status")) for j in gated[-1].get("jobs", []))
-        pipeline = "pipeline %s %s%s" % (gated[-1].get("id"), gated[-1].get("status"), " (%s)" % jobs if jobs else "")
+    elif not gated:
+        pipeline, why = "pipeline not read yet", why + ["%s: no pipeline read by the gate" % repo]
     else:
-        pipeline = "pipeline not read yet"
-    return "reviewed %s, %s, %s" % (judged[:12], landed, pipeline)
+        last = gated[-1]
+        jobs = ", ".join("%s %s %s" % (j.get("name"), j.get("id"), j.get("status")) for j in last.get("jobs", [])) or (
+            "jobs not recorded" if "jobs" not in last and required_jobs(c, t, repo) else "")
+        pipeline = "pipeline %s %s%s" % (last.get("id"), last.get("status"), " (%s)" % jobs if jobs else "")
+        why += [] if last.get("status") == "success" else ["%s: pipeline %s %s" % (repo, last.get("id"), last.get("status"))]
+    return "reviewed %s, %s, %s" % (judged[:12], landed, pipeline), why
 
 
-def criterion_evidence(t, st, item, verdict):
+def merge_day(run, st):
+    """The day the ticket merged, the latest of its merges: `merged_at` of each merge request GitLab merged and the
+    `merging` events of the local merge; None without either."""
+    days = [m["merged_at"][:10] for m in (st.get("merges") or {}).values() if isinstance(m, dict) and m.get("merged_at")]
+    days += [e["time"][:10] for e in receipts(os.path.join(run, "events.jsonl")) or []
+             if e.get("state") == "merging" and e.get("time")]
+    return max(days, default=None)
+
+
+def criterion_evidence(t, st, item, verdict, merged_on=None):
     """(stage, command, outcome, why it is unproven or '') of one criterion. A criterion marked [proof] is proven only by a
-    passed run of the ticket's proof in the proof round; any other one by its acceptance."""
-    if item.endswith("[proof]"):
-        runs = [e for e in st.get("e2e", []) if isinstance(e, dict) and e.get("proof") == t.get("proof")]
-        if runs and runs[-1].get("result") == "passed":
-            return "proof", t.get("proof"), "passed in the proof round %s" % runs[-1].get("date"), ""
-        return "proof", t.get("proof") or "none in the header", "unproven: waits for the proof round", "waits for the proof round"
-    passed = verdict.get("passed") is True
-    return ("check", t.get("check") or "none in the header", "%s: %s" % (
-        "passed" if passed else "not passed", " ".join(str(verdict.get("evidence", "")).split())), "" if passed else "not passed")
+    passed run of the ticket's proof in the proof round on or after the day it merged (`merged_on`); any other one by its
+    acceptance, which the verdicts recorded as clean passed."""
+    if not item.endswith("[proof]"):
+        return "check", t.get("check") or "none in the header", "passed: " + " ".join(str(verdict.get("evidence", "")).split()), ""
+    runs = [e for e in st.get("e2e", []) if isinstance(e, dict) and e.get("proof") == t.get("proof")]
+    why = "waits for the proof round"
+    if runs and runs[-1].get("result") == "passed":
+        ran = str(runs[-1].get("date"))
+        if not merged_on or ran >= merged_on:
+            return "proof", t.get("proof"), "passed in the proof round %s" % ran, ""
+        why = "run in the proof round on %s, before the merge on %s" % (ran, merged_on)
+    return "proof", t.get("proof") or "none in the header", "unproven: " + why, why
 
 
 def ticket_evidence(project, c, t, state):
     """(lines, refusals, unproven) of a ticket: one row per criterion and repo, every finding and every check the review
-    left unproven, read only from verdicts bound to the commits they judged."""
+    left unproven, read only from verdicts bound to the commits they judged and judged again by verdict_problems."""
     run = os.path.join(project, ".agentic-run", t["id"])
     st = load_json(os.path.join(run, "status.json")) or {}
     judged = st.get("judged")
@@ -5338,23 +5455,26 @@ def ticket_evidence(project, c, t, state):
     refusals = ["missing row: %s has no judged commit" % repo for repo in repo_names(t) if repo not in judged]
     if len(crit) != len(items):
         refusals.append("missing row: acceptance.json holds %d criteria for the %d of the ticket" % (len(crit), len(items)))
+    problems = [] if refusals else verdict_problems(rev, acc, len(items))[0]
+    refusals += ["the recorded verdicts do not pass the gate: " + "; ".join(problems)] if problems else []
     for repo in [r for r in repo_names(t) if r in judged]:
         refusals += merge_refusals(st, repo, judged[repo]) + job_refusals(c, t, st, repo)
     if refusals:
         return [], refusals, []
     findings, omitted = rev.get("findings") or [], rev.get("unproven") or []
-    lines, unproven = [], []
+    parts = {repo: repo_evidence(c, t, st, repo, judged[repo]) for repo in repo_names(t)}
+    lines, unproven, merged_on = [], text_unproven(t, st), merge_day(run, st)
     for n, (item, verdict) in enumerate(zip(items, crit), 1):
-        stage, command, outcome, why = criterion_evidence(t, st, item, verdict)
+        stage, command, outcome, why = criterion_evidence(t, st, item, verdict, merged_on)
         unproven += ["criterion %d %s" % (n, why)] if why else []
         lines += ["%s %d %s: %s, stage %s, command %s, findings %d, omitted %d, %s" % (
-            t["id"], n, repo, repo_evidence(c, t, st, repo, judged[repo]), stage, command, len(findings), len(omitted), outcome)
-            for repo in repo_names(t)]
+            t["id"], n, repo, parts[repo][0], stage, command, len(findings), len(omitted), outcome) for repo in repo_names(t)]
     lines += ["%s finding %s %s:%s: %s" % (t["id"], f.get("severity"), f.get("file"), f.get("line"), f.get("problem"))
               for f in findings]
     lines += ["%s omitted: %s" % (t["id"], text) for text in omitted]
     status = status_of(state, t["id"])
-    return lines, [], unproven + ([] if status == DONE else ["status " + status])
+    return lines, [], unproven + [why for repo in repo_names(t) for why in parts[repo][1]] + (
+        [] if status == DONE else ["status " + status])
 
 
 def print_evidence(project, c, scope, state, named):
@@ -5400,12 +5520,12 @@ def cmd_report(a):
         f = figures[t["id"]]
         if f["cost"] and not f["unreported"] and t.get("effort") in EFFORTS:
             by_effort.setdefault(t["effort"], []).append(f["cost"])
-        print(REPORT % (t["id"], f["status"], f["workers"], f["rounds"], f["minutes"],
+        print(REPORT % (t["id"], f["status"], f["workers"], f["rounds"], "–" if f["minutes"] is None else f["minutes"],
                         cost_label(f["cost"], True) if f["unreported"] else "%.2f" % f["cost"],
                         " ".join("%s(%s)" % (e.get("result"), e.get("minutes", "–")) for e in f["e2e"]) or "–"))
     counts = collections.Counter(f["status"] for f in figures.values())
     print("Tickets: %d (%s)" % (len(scope), ", ".join("%s=%d" % kv for kv in sorted(counts.items()))))
-    print("Minutes: %d in runs, %.1f in proofs" % (sum(f["minutes"] for f in figures.values()), sum(
+    print("Minutes: %d in runs, %.1f in proofs" % (sum(f["minutes"] or 0 for f in figures.values()), sum(
         e.get("minutes") or 0 for f in figures.values() for e in f["e2e"])))
     print("Cost: " + cost_label(sum(f["cost"] for f in figures.values()), any(f["unreported"] for f in figures.values())))
     for effort in [e for e in EFFORTS if e in by_effort]:
