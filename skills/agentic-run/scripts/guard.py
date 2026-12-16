@@ -274,6 +274,63 @@ def token_misuse(command, hosts=("gitlab.com",)):
     return False
 
 
+GIT_START = r"(?:^\s*|[|;&(`\n]\s*|\brtk\s+(?:proxy\s+)?|\bsudo\s+)git\b(?:\s+-[cC]\s+\S+|\s+--\S+)*\s+"
+QA_GIT = [GIT_START + r"(?:commit|push|checkout|switch|reset|merge|rebase)\b",
+          GIT_START + r"branch\b(?:\s+-[a-zA-Z]*[dDmMcCfu]|\s+--(?:delete|move|copy|force|set-upstream-to|unset-upstream)\b"
+          r"|\s+(?:-\S+\s+)*[^-\s;&|)`])",
+          GIT_START + r"tag\b(?!(?:\s+(?:-l|--list))?\s*(?:$|[;&|)`]))"]
+QA_BROWSER_PREFIX = "mcp__browser__browser_"
+QA_BUILTIN_TOOLS = ("Read", "Grep", "Glob", "Write", "ToolSearch")
+QA_BROWSER_TOOLS = ("click", "console_messages", "emulate_media", "evaluate", "fill_form", "find", "handle_dialog", "hover", "navigate",
+                    "navigate_back", "network_request", "network_requests", "press_key", "resize", "select_option", "snapshot",
+                    "take_screenshot", "type", "wait_for", "tabs")
+QA_TOOLS = QA_BUILTIN_TOOLS + tuple(QA_BROWSER_PREFIX + name for name in QA_BROWSER_TOOLS)
+QA_REFUSED_TOOLS = ("Bash", "WebFetch", "WebSearch", "Agent", "Task", "Edit", "MultiEdit", "NotebookEdit", "Skill") + tuple(
+    QA_BROWSER_PREFIX + name for name in ("run_code_unsafe", "file_upload", "drop", "drag", "close"))
+QA_FILE_PATTERN = re.compile(r"(?!/)(?!.*\.\.)[\w.*?/-]*", re.ASCII)
+
+
+def qa_git_refusal(command):
+    """Why a command changes a repo or a ref (the git rule of a QA session), or None. Text matching like the other patterns of
+    the guard, not a sandbox: a command built from a string is not seen."""
+    if blocked(command, QA_GIT):
+        return "a QA session changes no repo and no ref: no git commit, push, checkout, switch, reset, merge, rebase, tag or branch with a name"
+    return None
+
+
+def inside(folder, path):
+    """True when the path, resolved from the folder, links followed, lies in it. A path that starts with ~ is none."""
+    return not path.startswith("~") and os.path.commonpath([folder, os.path.realpath(os.path.join(folder, path))]) == folder
+
+
+def qa_refusal(tool, tool_input, command, environ=os.environ):
+    """Why a call of a session of the role `qa` is refused, or None. Deny by default: only the tools of QA_TOOLS. Its files stay
+    in its own run folder (Read, Grep, Glob and Write alike, so no code, ticket or credential is readable); the folder of the
+    script, where the browser calls are counted, is outside it; no git command changes a repo or a ref; the browser tool stops at
+    the ceiling of actions."""
+    folder = os.path.realpath(environ["AGENTIC_RUN_QA_DIR"])
+    control = os.path.realpath(environ["AGENTIC_RUN_QA_CONTROL"])
+    if refusal := qa_git_refusal(command):
+        return refusal
+    if tool not in QA_TOOLS:
+        return "%s is not on the list of tools of a QA session" % tool
+    if tool == "Write" and not inside(folder, tool_input["file_path"]):
+        return "a QA session writes only inside %s" % folder
+    if tool == "Read" and not inside(folder, tool_input["file_path"]):
+        return "a QA session reads only inside %s" % folder
+    searched = {"Glob": "pattern", "Grep": "glob"}
+    if tool in searched and not (inside(folder, tool_input.get("path", "")) and QA_FILE_PATTERN.fullmatch(tool_input.get(searched[tool], ""))):
+        return "a QA session reads only inside %s, with a relative file pattern of letters, digits and _ . * ? / -" % folder
+    if tool.startswith(QA_BROWSER_PREFIX):
+        log = os.path.join(control, "actions.jsonl")
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"tool": tool}) + "\n")
+        with open(log, encoding="utf-8") as f:
+            if len(f.readlines()) > int(environ["AGENTIC_RUN_QA_ACTIONS"]):
+                return "the budget of browser actions is spent: write qa.json now and stop"
+    return None
+
+
 def reads_owner_credential(command):
     """True when a segment of the command, as written or with its wrappers dropped, calls a secret store of the owner (the
     Keychain, a client of the Secret Service), the login of glab or of git, a credential file, names the GitLab token as
@@ -299,9 +356,11 @@ def segment_reads_credential(segment, program):
 def main():
     """Input, a list or a pattern that cannot be read refuses the command: an unchecked one must not run."""
     try:
-        command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
+        data = json.load(sys.stdin)
+        command = data.get("tool_input", {}).get("command", "")
         hit = blocked(command, json.loads(os.environ.get("AGENTIC_RUN_FORBIDDEN", "[]")))
         misuse = token_misuse(command, json.loads(os.environ.get("AGENTIC_RUN_GITLAB_HOSTS", '["gitlab.com"]')))
+        refusal = qa_refusal(data.get("tool_name", ""), data["tool_input"], command) if os.environ.get("AGENTIC_RUN_SESSION") == "qa" else None
     except Exception as e:
         print("agentic-run: the guard could not check this command (%s: %s). Refused; report blocked if it stays."
               % (type(e).__name__, e), file=sys.stderr)
@@ -312,6 +371,9 @@ def main():
     if hit:
         print("agentic-run: command forbidden (pattern %s). Do not work around it. If the step is needed, "
               "report blocked." % hit, file=sys.stderr)
+        sys.exit(2)
+    if refusal:
+        print("agentic-run: " + refusal + ". Do not work around it.", file=sys.stderr)
         sys.exit(2)
 
 

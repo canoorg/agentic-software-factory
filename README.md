@@ -67,6 +67,7 @@ Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skil
 | `agentic-master` | Turns a session into the master: checks tools and services, loads role and state |
 | `agentic-run` | The master's procedure and the script; `agentic-ticket-format.md` holds the formats, `checklists/` the area rules |
 | `agentic-worker`, `agentic-acceptance`, `agentic-reviewer` (agents) | Implement, check the acceptance of, and review one ticket; started only by the script |
+| `agentic-qa` (agent) | Tests one scope of user stories against a running system as a QA engineer and writes `qa.json`; started only by `ar qa`, only where the contract says `qa: batch`, on a Claude model (a Codex session has no network), with no shell and only a list of tools |
 | `agentic-diagnose` (agent) | Finds why the environment is red, read-only |
 | `agentic-failed-job` | Finds the earliest failing step of one failed job and the assumption that changed, from its log, before a retry |
 | `agentic-watchdog` | Wakes the master after a usage limit paused it |
@@ -95,6 +96,7 @@ Not in this repo. `checklists` in `agentic-run.defaults.json` names plugins and 
 |---|---|---|
 | plugins `jdtls-lsp`, `frontend-design`, `typescript-lsp` and `security-guidance` | marketplace `claude-plugins-official`, [`anthropics/claude-plugins-official`](https://github.com/anthropics/claude-plugins-official), folder `plugins/<name>` | Apache-2.0 (`LICENSE` in each folder, e.g. [`security-guidance`](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/security-guidance/LICENSE)) |
 | plugins `context7` and `playwright` | same marketplace, folder `external_plugins/<name>`: a pointer to the MCP server of Upstash (`context7`) and of Microsoft (`@playwright/mcp`) | the folders hold no licence file; the marketplace is Apache-2.0 ([LICENSE](https://github.com/anthropics/claude-plugins-official/blob/main/LICENSE)); the server projects [`upstash/context7`](https://github.com/upstash/context7) MIT and [`microsoft/playwright-mcp`](https://github.com/microsoft/playwright-mcp) Apache-2.0 |
+| MCP server `@playwright/mcp@0.0.87`, the browser of a QA pass that `ar qa` starts (pinned in `agentic-run.py`; `npx` fetches it) | npm package `@playwright/mcp`, [`microsoft/playwright-mcp`](https://github.com/microsoft/playwright-mcp) | Apache-2.0 (npm registry, read 2026-12-16) |
 | plugin `taste-skill@taste-skill` | [`Leonxlnx/taste-skill`](https://github.com/Leonxlnx/taste-skill) | MIT, copyright 2026 Leonxlnx ([LICENSE](https://github.com/Leonxlnx/taste-skill/blob/main/LICENSE)) |
 | skill `impeccable` | [`pbakaus/impeccable`](https://github.com/pbakaus/impeccable) | Apache-2.0, copyright 2025 Paul Bakaus ([LICENSE](https://github.com/pbakaus/impeccable/blob/main/LICENSE)) |
 | skills `apple-design`, `emil-design-eng`, `animate`, `animation-performance`, `review-animations`, `mobile-native`, `break-ui` | folder `skills/<name>` of [`emilkowalski/skills`](https://github.com/emilkowalski/skills) | MIT, copyright 2026 Emil Kowalski ([LICENSE](https://github.com/emilkowalski/skills/blob/main/LICENSE)) |

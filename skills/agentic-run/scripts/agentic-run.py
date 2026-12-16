@@ -9,6 +9,9 @@
   revert <project> <ID> --reason TEXT [--repo NAME] take the merge of a ticket back through a merge request revert/<ID>
   record <project> <ID> <status> [--note TEXT]       set a ticket's running state by hand
   result <project> [ID ...]                          rewrite the Result section of done tickets
+  qa     <project> <milestone|S-01,S-02> --base-url URL --hosts H,H --model X
+                                                     one QA pass of the agent agentic-qa against a running site; its findings
+                                                     become an exit code (0, 3), drafts and the owner's list
   capacity <project>                                 free lanes right now (memory, load, running runs)
   admit  <project> <ID> [<ID> ...]                   read only: per repo the head of the default branch and its pipeline,
                                                      per ticket each reason it cannot be admitted now (exit 4) or none (0)
@@ -45,32 +48,41 @@ No session pushes with git; agentic-push-ticket.py pushes the ticket branch of a
 Formats: ../agentic-ticket-format.md
 """
 import argparse
+import base64
 import collections
 import contextlib
 import fcntl
 import datetime
 import glob
+import http.client
+import http.server
 from html.parser import HTMLParser
 import hashlib
+import io
 import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
+import unicodedata
 from types import SimpleNamespace
 import urllib.parse
+import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codex_session  # noqa: E402
-from guard import blocked, reads_owner_credential  # noqa: E402
+from guard import QA_BUILTIN_TOOLS, QA_REFUSED_TOOLS, QA_TOOLS, blocked, reads_owner_credential  # noqa: E402
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
 from sandbox_processes import end_processes  # noqa: E402
 
@@ -133,6 +145,18 @@ AREAS = (("pipeline", re.compile(r"(^|/)\.gitlab-ci[^/]*\.ya?ml$|^\.gitlab/|^tem
          ("infra", re.compile(r"\.(tf|tfvars)$|\.tftest\.hcl$|(^|/)\.terraform\.lock\.hcl$")),
          ("db", re.compile(r"(^|/)(db|migrations?)/|\.sql$")))
 AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
+QA_AGENT = "agentic-qa"
+QA_MODES = ("off", "batch")
+QA_STORIES = os.path.join("docs", "stories.md")
+QA_BUDGETS = {"milestone": (150, 90), "list": (60, 20)}
+QA_BROWSER = ("npx", "@playwright/mcp@0.0.87")
+QA_LOOPBACK = ("localhost", "127.0.0.1")
+QA_POLL_SECONDS = 1
+QA_GRACE_SECONDS = 10
+QA_BROWSER_ARGS = ("--webrtc-ip-handling-policy=disable_non_proxied_udp",)
+QA_AXE = {"version": "4.14.1", "url": "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz",
+          "integrity": "sha512-FHfa+lmNjQZfJz1q8wKqIDwC6DExcHt/pkjNQb09a3NPjCKg2rhu5qb2S4r76ASyFNNtuFooJpZe37OgudVGtQ=="}
+STORY_HEADING = re.compile(r"^## ([A-Z]+-\d+) · (.+)$", re.M)
 PLUGINS_OF_EVERY_SESSION = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")
@@ -345,6 +369,8 @@ def load_contract(project):
         for other in [n for n in cfg.get("promoted_by", []) if not requests_merge(c["repos"][n])]:
             die("Repo %s is named in promoted_by of %s and does not carry \"merge\": \"request\": a promotion that follows "
                 "a push of the master is held by no merge lock" % (other, name), 4)
+    if c.setdefault("qa", "off") not in QA_MODES:
+        die("Contract key 'qa' must be %s, not %s" % (" or ".join(json.dumps(m) for m in QA_MODES), json.dumps(c["qa"])), 4)
     c["lanes"] = dict(LANES, **c.get("lanes", {}))
     for name, cfg in c["repos"].items():
         if cfg.get("checklist") == "kern":
@@ -1226,7 +1252,7 @@ def cmd_check(a):
     providers = c.get("providers") or {"claude": {"cli": "claude"}}
     installed = [name for name in sorted(providers) if shutil.which(providers[name].get("cli", ""))]
     row(bool(installed), "CLI of a provider", "installed: " + (", ".join(installed) or "none of " + ", ".join(sorted(providers))))
-    for agent in AGENTS:
+    for agent in AGENTS + (QA_AGENT,) * (c["qa"] == "batch"):
         row(os.path.isfile(os.path.join(HOME, ".claude", "agents", agent + ".md")), "Agent " + agent)
     row(len(load_tickets(project, c)) > 0, "Tickets readable")
     refuse_forbidden(c, *[d.get(k) for d in c.get("services", []) for k in ("check", "start")])
@@ -1339,6 +1365,175 @@ def verdict_lists(rev, acc, wanted):
     return problems, findings or [], crit or []
 
 
+QA_ENVS = ("stack", "test", "prod")
+QA_RESULTS = ("pass", "fail", "skipped")
+QA_CLASSES = ("journey", "truth", "state", "timing", "a11y", "usability", "contract", "data")
+QA_SEVERITIES = ("blocker", "major", "minor", "owner")
+QA_BECOMES = ("test", "ticket", "owner", "record")
+QA_MAX_FINDINGS = 10
+QA_FIELDS = ("sha", "env", "base_url", "stories", "findings", "budget", "unproven")
+QA_FINDING_FIELDS = ("id", "severity", "class", "story", "steps", "expected", "actual", "oracle", "evidence", "reproduced",
+                     "fingerprint", "duplicate_of", "becomes")
+QA_LINE_LIMIT = 500
+QA_FINGERPRINT = re.compile(r"(?!.*(?:://|(?i:www\.)))[\w./:#-]{1,60}(?:\|[\w./:#-]{1,60}){3}", re.ASCII)
+QA_DUPLICATE = re.compile(r"[\w+][\w.+-]*/[\w+][\w.-]*", re.ASCII)
+QA_FINDING_ID = re.compile(r"F-[0-9]{1,4}")
+QA_STORY = re.compile(r"[A-Z]+-[0-9]+")
+QA_FINDING_LINES = ("expected", "actual", "oracle")
+QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+QA_UNKNOWN_COST = "unknown"
+QA_TASK_PARTS = ("stories", "expected", "targets", "budget", "folder")
+QA_TASK_HEADINGS = {"stories": "Stories", "expected": "Expected behaviour", "targets": "Approved targets", "budget": "Budget",
+                    "folder": "Folder"}
+QA_PATH = re.compile(r"[\w.:+/-]{1,200}", re.ASCII)
+
+
+def qa_count(value):
+    return type(value) is int and value >= 0
+
+
+def qa_number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def qa_path_problems(where, value):
+    """A path of the run folder as the agent names it: relative, no `.` or `..` or empty part, plain characters."""
+    ok = isinstance(value, str) and QA_PATH.fullmatch(value) and not any(part in ("", ".", "..") for part in value.split("/"))
+    return [] if ok else [where + " must be a relative path inside the run folder"]
+
+
+def qa_evidence_problems(where, value):
+    if not (isinstance(value, list) and value):
+        return [where + " must be a list with at least one entry"]
+    return [p for n, path in enumerate(value) for p in qa_path_problems("%s[%d]" % (where, n), path)]
+
+
+def qa_line_problems(where, value):
+    """One line of plain text: no control character (a newline, an escape, a bidirectional mark), no line separator, at most
+    QA_LINE_LIMIT characters. What reaches the owner inbox, the terminal or a draft is such a line, so that it can neither open a
+    heading nor move the cursor."""
+    if not filled_text(value):
+        return [where + " is empty"]
+    if len(value) > QA_LINE_LIMIT or any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") for c in value):
+        return ["%s must be one line of at most %d characters without control characters" % (where, QA_LINE_LIMIT)]
+    return []
+
+
+def qa_lines_problems(where, value, least=1):
+    if not (isinstance(value, list) and len(value) >= least):
+        return [where + (" must be a list with at least one entry" if least else " must be a list")]
+    return [p for n, line in enumerate(value) for p in qa_line_problems("%s[%d]" % (where, n), line)]
+
+
+def qa_story_problems(where, value, scope):
+    if not (isinstance(value, str) and QA_STORY.fullmatch(value)):
+        return [where + " must be a story ID like S-01"]
+    return [] if scope is None or value in scope else ["%s %r is not in the scope (%s)" % (where, value, ", ".join(scope))]
+
+
+def qa_choice(where, value, allowed):
+    return [] if value in allowed else ["%s is not one of %s" % (where, ", ".join(allowed))]
+
+
+QA_BUDGET = {"actions": qa_count, "minutes": qa_number, "model": filled_text, "effort": filled_text,
+             "usd": lambda v: qa_number(v) or v == QA_UNKNOWN_COST,
+             "tokens": lambda v: v == QA_UNKNOWN_COST or isinstance(v, dict) and set(v) == set(QA_TOKENS) and all(map(qa_count, v.values()))}
+
+
+def qa_budget_problems(budget):
+    if not isinstance(budget, dict):
+        return ["budget is not an object"]
+    return ["budget.%s is missing or invalid" % key for key, valid in QA_BUDGET.items() if key not in budget or not valid(budget[key])]
+
+
+def qa_finding_problems(n, f, scope):
+    where = "findings[%d]" % n
+    if not isinstance(f, dict):
+        return [where + " is not an object"]
+    problems = [where + ".%s is missing" % key for key in QA_FINDING_FIELDS if key not in f]
+    if "id" in f and not (isinstance(f["id"], str) and QA_FINDING_ID.fullmatch(f["id"])):
+        problems.append(where + ".id must be F- and a number of at most four digits")
+    for key in QA_FINDING_LINES:
+        if key in f:
+            problems += qa_line_problems(where + "." + key, f[key])
+    if "steps" in f:
+        problems += qa_lines_problems(where + ".steps", f["steps"])
+    if "evidence" in f:
+        problems += qa_evidence_problems(where + ".evidence", f["evidence"])
+    if "story" in f:
+        problems += qa_story_problems(where + ".story", f["story"], scope)
+    if "fingerprint" in f and not (isinstance(f["fingerprint"], str) and QA_FINGERPRINT.fullmatch(f["fingerprint"])):
+        problems.append(where + ".fingerprint must be four parts class|page|role|element of letters, digits and _ . / : # -, each up to 60, and no address")
+    if "duplicate_of" in f and f["duplicate_of"] is not None and not (
+            isinstance(f["duplicate_of"], str) and QA_DUPLICATE.fullmatch(f["duplicate_of"])):
+        problems.append(where + ".duplicate_of must be null or <run folder>/<finding id>")
+    for key, allowed in (("severity", QA_SEVERITIES), ("class", QA_CLASSES), ("becomes", QA_BECOMES)):
+        if key in f:
+            problems += qa_choice(where + "." + key, f[key], allowed)
+    if "reproduced" in f and not (type(f["reproduced"]) is int and f["reproduced"] in (1, 2)):
+        problems.append(where + ".reproduced must be 1 or 2")
+    elif f.get("reproduced") == 1 and f.get("becomes") in QA_BECOMES and f["becomes"] != "ticket":
+        problems.append(where + ".becomes must be \"ticket\" when reproduced is 1: a finding seen once is a race")
+    return problems
+
+
+def qa_problems(verdict, scope=None):
+    """What is wrong with a qa.json read as JSON: one line per fault, each naming its field and never quoting the text it
+    refuses; [] for a valid verdict. The findings are at most QA_MAX_FINDINGS, ordered by severity, and each carries an oracle,
+    its steps and two reproductions, or one reproduction and a ticket of its own; its story is one of the `scope` (a list of IDs)
+    where that is given, its fingerprint four plain parts, every text one line, every evidence a relative path; it is also one of the stories the verdict
+    lists, the ids of the findings are all different, and a story that passed has no blocker. The numbers are finite. The cost a provider did not report is the word
+    "unknown", never a number."""
+    if not isinstance(verdict, dict):
+        return ["qa.json is not a JSON object"]
+    problems = ["qa.json lacks " + key for key in QA_FIELDS if key not in verdict]
+    if "env" in verdict:
+        problems += qa_choice("env", verdict["env"], QA_ENVS)
+    if "base_url" in verdict:
+        problems += qa_line_problems("base_url", verdict["base_url"])
+    if "sha" in verdict and not (isinstance(verdict["sha"], dict) and verdict["sha"] and all(map(filled_text, verdict["sha"].values()))):
+        problems.append("sha must name the commit of at least one repo")
+    if "unproven" in verdict:
+        problems += qa_lines_problems("unproven", verdict["unproven"], least=0)
+    if "budget" in verdict:
+        problems += qa_budget_problems(verdict["budget"])
+    stories = verdict.get("stories", [])
+    if not isinstance(stories, list):
+        problems.append("stories is not a list")
+    for n, story in enumerate(stories if isinstance(stories, list) else []):
+        problems += qa_story_problems("stories[%d].id" % n, story.get("id") if isinstance(story, dict) else None, scope)
+        problems += qa_choice("stories[%d].result" % n, story.get("result") if isinstance(story, dict) else None, QA_RESULTS)
+    if "stories" in verdict and isinstance(stories, list) and not stories:
+        problems.append("stories must list at least one story")
+    findings = verdict.get("findings", [])
+    if not isinstance(findings, list):
+        return problems + ["findings is not a list"]
+    if len(findings) > QA_MAX_FINDINGS:
+        problems.append("findings holds %d entries, at most %d" % (len(findings), QA_MAX_FINDINGS))
+    result_of = {st["id"]: (n, st.get("result")) for n, st in enumerate(stories) if isinstance(st, dict) and isinstance(st.get("id"), str)} \
+        if isinstance(stories, list) else {}
+    first = {}
+    for n, finding in enumerate(findings):
+        found = qa_finding_problems(n, finding, scope)
+        problems += found
+        if not isinstance(finding, dict):
+            continue
+        if isinstance(finding.get("id"), str):
+            if finding["id"] in first:
+                problems.append("findings[%d].id repeats findings[%d].id" % (n, first[finding["id"]]))
+            first.setdefault(finding["id"], n)
+        story = finding.get("story")
+        if not any(".story" in p for p in found) and isinstance(story, str) and result_of and len(result_of) == len(stories):
+            if story not in result_of:
+                problems.append("findings[%d].story %r is not among the stories of the verdict" % (n, story))
+            elif finding.get("severity") == "blocker" and result_of[story][1] == "pass":
+                problems.append("stories[%d] is pass, and findings[%d] is a blocker of %s" % (result_of[story][0], n, story))
+    ranks = [QA_SEVERITIES.index(f["severity"]) for f in findings if isinstance(f, dict) and f.get("severity") in QA_SEVERITIES]
+    if ranks != sorted(ranks):
+        problems.append("findings are not ordered %s" % ", ".join(QA_SEVERITIES))
+    return problems
+
+
 def gate(repos, rev, acc, project, c, wanted):
     """Both verdicts must be clean and must belong to the trees that are checked out now. `rev` and `acc` are the
     verdicts as the runner read them once when the checker sessions ended; the gate opens no verdict file. `wanted`
@@ -1385,6 +1580,8 @@ def write_session_result(path, text):
 class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used."""
 
+    own_group = False
+
     def __init__(self, cwd, project, run, cfgs, c, recheck=False, worktrees=()):
         """Each session stands alone: nothing in its environment ties it to the calling session."""
         self.cwd, self.run, self.total, self.limited, self.recheck = cwd, run, {}, None, recheck
@@ -1421,8 +1618,11 @@ class Sessions:
         proc.tr_provider = provider
         return proc
 
+    def role_of(self, agent):
+        return SESSION_ROLES[agent]
+
     def start_claude(self, cli, prompt, agent, model, extra, effort):
-        role = SESSION_ROLES[agent]
+        role = self.role_of(agent)
         cloudsdk = os.path.join(self.run, "cloudsdk-" + role)
         if os.path.exists(cloudsdk):
             shutil.rmtree(cloudsdk)
@@ -1431,7 +1631,7 @@ class Sessions:
                    CLOUDSDK_CONFIG=cloudsdk, ENABLE_CLAUDEAI_MCP_SERVERS="false")
         cmd = self.claude_command(cli, prompt, agent, model, extra, effort)
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=self.own_group)
 
     def codex_reads(self, worktrees):
         """What of the home a Codex session may read: the project, the rules of the installation, the git directories of its
@@ -3406,7 +3606,7 @@ def clean_git(repo, *args, env=None, data="", seconds=None):
         try:
             code = proc.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            signal_group(proc.pid, signal.SIGKILL)
             proc.wait()
             return "no answer within %d s" % seconds, ""
         out.seek(0)
@@ -5213,7 +5413,7 @@ def cmd_report(a):
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
-    print("\n".join(throughput(project, scope) + forecast(c, scope, state, figures) + measures(project, scope)))
+    print("\n".join(throughput(project, scope) + forecast(c, scope, state, figures) + qa_runs(project) + measures(project, scope)))
     log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
     if os.path.isfile(log):
         with open(log, encoding="utf-8") as f:
@@ -5247,6 +5447,401 @@ def cmd_result(a):
             continue
         commits = [x for x in r[5].split() if x != "–"]
         print(write_result(t, run, r[1], r[3], r[4], commits, r[6] if r[6] != "–" else "", date=r[2]))
+
+
+def qa_stories(project):
+    """The stories of docs/stories.md as {id: {"title", "as", "journey"}} in file order: only what a blind reader may see, the
+    story sentence and its journey. Needs, Source, Risk and Known today of a story name code, spec sections and defects."""
+    path = os.path.join(project, QA_STORIES)
+    if not os.path.isfile(path):
+        die("No %s: the QA pass tests the stories of that file" % QA_STORIES, 4)
+    with open(path, encoding="utf-8") as f:
+        parts = STORY_HEADING.split(f.read())
+    stories = {}
+    for sid, title, body in zip(parts[1::3], parts[2::3], parts[3::3]):
+        sentence, _, rest = body.split("\n## ", 1)[0].partition("**Journey:**")
+        journey = rest.split("\n**", 1)[0].strip()
+        if not journey:
+            die("Story %s of %s has no **Journey:**" % (sid, QA_STORIES), 4)
+        stories[sid] = {"title": title.strip(), "as": sentence.strip(), "journey": journey}
+    return stories
+
+
+def qa_scope(arg, stories):
+    """(name of the scope, story IDs): `milestone` is every story, otherwise a comma list of IDs of the file."""
+    if arg == "milestone":
+        return arg, list(stories)
+    ids = list(dict.fromkeys(arg.split(",")))
+    unknown = [i for i in ids if i not in stories]
+    if unknown:
+        die("Unknown story ID %s; %s holds %s" % (", ".join(map(repr, unknown)), QA_STORIES, ", ".join(stories)), 4)
+    return "+".join(ids), ids
+
+
+def qa_origins(hosts):
+    """The origins a pass may reach: a host with an optional port, http for a loopback name, https for the rest."""
+    for host in hosts:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d{1,5})?", host) or not 1 <= int(host.partition(":")[2] or 1) <= 65535:
+            die("--hosts: '%s' is no host (a name with an optional port of 1 to 65535, comma separated)" % host, 4)
+    return [("http" if h.partition(":")[0] in QA_LOOPBACK else "https") + "://" + h for h in hosts]
+
+
+def qa_brief(stories, ids, base_url, origins):
+    """The blind parts of the task: story text, expected behaviour, approved targets. Nothing else of the project reaches the reader."""
+    return {"stories": "\n\n".join("%s · %s\n%s" % (i, stories[i]["title"], stories[i]["as"]) for i in ids),
+            "expected": "\n\n".join("%s\n%s" % (i, stories[i]["journey"]) for i in ids),
+            "targets": "Base URL: %s\nOrigins: %s" % (base_url, ", ".join(origins))}
+
+
+def qa_task(stories, ids, base_url, origins, actions, minutes, folder):
+    """The whole task, the five parts QA_TASK_PARTS: the blind ones and the two parameters of the run."""
+    return dict(qa_brief(stories, ids, base_url, origins), budget="%d actions and %g minutes" % (actions, minutes), folder=folder)
+
+
+def qa_prompt(task):
+    return "Test this scope of the running system.\n\n" + "\n\n".join(
+        "%s:\n%s" % (QA_TASK_HEADINGS[part], task[part]) for part in QA_TASK_PARTS) + "\n"
+
+
+def tunnel(client, upstream):
+    with upstream:
+        sockets = [client, upstream]
+        while True:
+            ready = select.select(sockets, [], [], 60)[0]
+            if not ready:
+                return
+            for source in ready:
+                data = source.recv(65536)
+                if not data:
+                    return
+                (upstream if source is client else client).sendall(data)
+
+
+HOP_BY_HOP = ("connection", "proxy-connection", "keep-alive", "transfer-encoding", "te", "upgrade", "content-length")
+
+
+@contextlib.contextmanager
+def origin_proxy(origins):
+    """A forward proxy on a free loopback port that passes only the origins named and answers 403 to every other, a redirect
+    to one included: the browser asks it again for each hop. A tunnel (CONNECT) is opened only to a https origin, a plain
+    request only to a http one. It runs as a thread of the command, for the life of the session; the port is yielded."""
+    parsed = [urllib.parse.urlsplit(o) for o in origins]
+    allowed = {(u.scheme, u.hostname.lower(), u.port or (443 if u.scheme == "https" else 80)) for u in parsed}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            host, _, port = self.path.rpartition(":")
+            if not (host and port.isdigit() and 1 <= int(port) <= 65535):
+                return self.send_error(400, "a tunnel needs host:port")
+            if ("https", host.lower(), int(port)) not in allowed:
+                return self.send_error(403, "%s is not an approved origin" % self.path)
+            try:
+                upstream = socket.create_connection((host, int(port)), timeout=10)
+            except OSError:
+                return self.send_error(502)
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            tunnel(self.connection, upstream)
+
+        def forward(self):
+            target = urllib.parse.urlsplit(self.path)
+            if (target.scheme, (target.hostname or "").lower(), target.port or 80) not in allowed:
+                return self.send_error(403, "%s is not an approved origin" % self.path)
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
+            upstream = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=30)
+            upstream.request(self.command, (target.path or "/") + ("?" + target.query if target.query else ""), body, headers)
+            answer = upstream.getresponse()
+            data = answer.read()
+            self.send_response(answer.status, answer.reason)
+            for name, value in answer.getheaders():
+                if name.lower() not in HOP_BY_HOP:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = forward
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def download(url):
+    with urllib.request.urlopen(url, timeout=60) as answer:
+        return answer.read(32 * 1024 * 1024)
+
+
+def axe_script(tarball, integrity):
+    """axe.min.js of the pinned axe-core package (MPL-2.0), taken from the tarball of the npm registry once its sha512 is the one
+    pinned in the script; any other bytes are exit 4. The browser loads the file into every page before the page's own scripts."""
+    if "sha512-" + base64.b64encode(hashlib.sha512(tarball).digest()).decode() != integrity:
+        die("axe-core: the package downloaded is not the pinned one (%s)" % integrity, 4)
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as archive:
+        return archive.extractfile("package/axe.min.js").read().decode("utf-8")
+
+
+def write_qa_mcp(control, origins, port, axe):
+    """The only MCP server of the session: the browser, with the allowed origins as its own option, the proxy of the script in
+    front and axe-core as an init script of every page. Playwright sends loopback through a proxy by itself (its source,
+    chromium.ts, shouldProxyLoopback), and refuses file: addresses and files outside its workspace unless told otherwise."""
+    script = os.path.join(control, "axe.min.js")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(axe)
+    config = os.path.join(control, "qa-playwright.json")
+    with open(config, "w", encoding="utf-8") as f:
+        json.dump({"browser": {"launchOptions": {"args": list(QA_BROWSER_ARGS)}}}, f, indent=2)
+    args = list(QA_BROWSER[1:]) + ["--isolated", "--headless", "--allowed-origins", ";".join(origins), "--proxy-server",
+                                   "http://127.0.0.1:%d" % port, "--init-script", script, "--config", config]
+    path = os.path.join(control, "qa-mcp.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"mcpServers": {"browser": {"command": QA_BROWSER[0], "args": args}}}, f, indent=2)
+    return path
+
+
+def qa_agents():
+    """The role of the QA session as the value of `--agents`: the restricted mode loads no agent of the user scope, so the role
+    comes from the file of the installation itself, its description and its body."""
+    with open(os.path.join(SKILL, "..", "..", "agents", QA_AGENT + ".md"), encoding="utf-8") as f:
+        head, body = f.read().split("\n---\n", 1)
+    description = re.search(r"^description: (.+)$", head, re.M).group(1)
+    return json.dumps({QA_AGENT: {"description": description, "prompt": body.strip()}})
+
+
+class QaSessions(Sessions):
+    """The session of the role `qa`: its own working folder, no project folder, only the browser as an MCP server. It has no shell
+    and no tool but the ones of QA_TOOLS: the command line names them (`--tools`, `--allowedTools`, `--disallowedTools`) and
+    denies the rest whatever permission mode the contract names (`dontAsk`), and the guard, hooked to every tool, refuses any
+    other again. The run of the session (its records, its settings, the browser's configuration) lies in the control folder,
+    which no tool of the session writes. It runs in a process group of its own, so that the end of the pass takes the browser
+    with it."""
+
+    own_group = True
+
+    def role_of(self, agent):
+        return "qa"
+
+    def __init__(self, folder, control, project, c, actions):
+        super().__init__(folder, project, control, [{}], c)
+        self.env.update(AGENTIC_RUN_QA_DIR=folder, AGENTIC_RUN_QA_CONTROL=control, AGENTIC_RUN_QA_ACTIONS=str(actions))
+
+    def claude_command(self, cli, prompt, agent, model, extra, effort):
+        settings = session_settings(self.cfgs, self.c)
+        settings["hooks"]["PreToolUse"] = [{"matcher": ".*", "hooks": [{"type": "command", "command": GUARD}]}]
+        cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode", "dontAsk", "--restricted",
+               "--agents", qa_agents(), "--disable-slash-commands", "--tools", ",".join(QA_BUILTIN_TOOLS), "--allowedTools", ",".join(QA_TOOLS),
+               "--disallowedTools", ",".join(QA_REFUSED_TOOLS), "--output-format", "json", "--settings", json.dumps(settings),
+               "--strict-mcp-config", "--mcp-config", os.path.join(self.run, "qa-mcp.json")]
+        return cmd + (["--effort", effort] if effort else [])
+
+
+def signal_group(pid, number):
+    """Whether a process of the group took the signal. A group of exited processes nobody has collected yet takes none: macOS
+    answers it with EPERM, Linux takes it until they are collected."""
+    try:
+        os.killpg(pid, number)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def end_session(proc):
+    """Ends the process group of the session: SIGTERM first, which lets the browser close itself (a SIGKILL of the group leaves
+    the browser running), and what still lives after QA_GRACE_SECONDS is killed. Only the group this command started."""
+    for number, grace in ((signal.SIGTERM, QA_GRACE_SECONDS), (signal.SIGKILL, 0)):
+        if not signal_group(proc.pid, number):
+            return
+        deadline = time.time() + grace
+        while time.time() < deadline:
+            proc.poll()
+            if not signal_group(proc.pid, 0):
+                return
+            time.sleep(0.05)
+
+
+def run_until(proc, minutes):
+    """Wait for the session; at the minute budget end it. Returns (out, err, ended by the budget)."""
+    deadline = time.time() + minutes * 60
+    while True:
+        try:
+            return (*proc.communicate(timeout=QA_POLL_SECONDS), False)
+        except subprocess.TimeoutExpired:
+            if time.time() >= deadline:
+                end_session(proc)
+                return (*proc.communicate(), True)
+
+
+def qa_budget(sessions, control, actions, started, ended):
+    """What the script observed of the session: the browser calls its guard counted (at most the ceiling), the elapsed time,
+    and model, effort, tokens and cost of the session record. A cost nobody reported is "unknown", never zero."""
+    entry = read_jsonl(os.path.join(control, "sessions.jsonl"))[-1]
+    calls = len(read_jsonl(os.path.join(control, "actions.jsonl")) or [])
+    cost = entry["usd"] if entry["usd"] is not None and not sessions.total.get("unreported_cost") else QA_UNKNOWN_COST
+    return {"actions": min(calls, actions), "minutes": round((ended - started) / 60, 1), "usd": cost,
+            "model": ",".join(entry["resolved"]) or entry["model"], "effort": entry["effort"],
+            "tokens": entry["tokens"] if cost != QA_UNKNOWN_COST else QA_UNKNOWN_COST}
+
+
+def earlier_findings(project):
+    """{fingerprint: (rank of the severity, "<run folder>/<finding id>")} of the verdicts the script accepted in earlier runs (the
+    copies in the control folders, which no tool of a session writes), the most severe finding of a fingerprint, the oldest
+    first among equals."""
+    found = {}
+    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", ".control", "*", "accepted.json")), key=os.path.getmtime):
+        verdict = load_json(path)
+        for f in verdict.get("findings", []) if isinstance(verdict, dict) and isinstance(verdict.get("findings"), list) else []:
+            if isinstance(f, dict) and isinstance(f.get("fingerprint"), str) and f.get("severity") in QA_SEVERITIES:
+                entry = (QA_SEVERITIES.index(f["severity"]), "%s/%s" % (os.path.basename(os.path.dirname(path)), f.get("id")))
+                found[f["fingerprint"]] = min(found.get(f["fingerprint"], entry), entry, key=lambda e: e[0])
+    return found
+
+
+def one_line(text):
+    return " ".join(str(text).split())
+
+
+def inert(text):
+    """A text of the page as one line that renders as plain text in Markdown: no link, image, tag, address or code span."""
+    text = re.sub(r"[\\`*_\[\]<>!|@]", lambda m: "\\" + m.group(), one_line(text))
+    return text.replace("://", ":\\/\\/").replace("www.", "www\\.")
+
+
+def print_draft(f):
+    print("DRAFT %s (%s) UNVERIFIED QA OUTPUT: Fix: %s %s: %s" % (f["id"], f["becomes"], f["story"], f["class"], inert(f["actual"])[:80]))
+    print("  Steps: " + " ".join("%d. %s" % (n, inert(step)) for n, step in enumerate(f["steps"], 1)))
+    print("  Expected: " + inert(f["expected"]))
+    print("  Actual: " + inert(f["actual"]))
+    print("  Oracle: " + inert(f["oracle"]))
+
+
+def cmd_qa(a):
+    """One QA pass: validate the call, start the session of the role agentic-qa with a blind brief behind an origin proxy, end it
+    at the minute budget, then judge qa.json. Exit 0 with no blocker or major of its own, 3 with one, 4 for a refused call or an
+    unusable verdict, 5 when the session itself failed."""
+    project = os.path.abspath(a.project)
+    c = load_contract(project)
+    if c["qa"] != "batch":
+        die("The contract says qa: %s; a QA pass runs only with qa: batch" % c["qa"], 4)
+    if not a.model:
+        die("ar qa needs --model: the master names the calibrated model", 4)
+    provider, cli = session_provider(c, a.model)
+    if provider != "claude":
+        die("Model '%s' is a %s model: its sessions run with the network closed and cannot reach a site (agentic-ticket-format.md, "
+            "section `ar qa`, known limits); name a Claude model" % (a.model, provider), 4, "model-not-listed", [a.model])
+    stories = qa_stories(project)
+    scope, ids = qa_scope(a.scope, stories)
+    origins = qa_origins(a.hosts.split(","))
+    base = urllib.parse.urlsplit(a.base_url)
+    if "%s://%s" % (base.scheme, base.netloc) not in origins:
+        die("--base-url %s: its origin is not among those of --hosts (%s)" % (a.base_url, ", ".join(origins)), 4)
+    env = a.env or ("stack" if base.hostname in QA_LOOPBACK else None) or die(
+        "--env is needed (%s): only a loopback base URL is a stack" % ", ".join(QA_ENVS), 4)
+    default_actions, default_minutes = QA_BUDGETS["milestone" if a.scope == "milestone" else "list"]
+    actions, minutes = a.actions or default_actions, a.minutes or default_minutes
+    shas = {name: git(os.path.normpath(os.path.join(project, cfg.get("path", "."))), "rev-parse", "HEAD")
+            for name, cfg in c["repos"].items()}
+    try:
+        axe = axe_script(download(QA_AXE["url"]), QA_AXE["integrity"])
+    except OSError as error:
+        die("axe-core %s could not be fetched (%s); the pass needs it in every page" % (QA_AXE["version"], error), 4)
+    runs = os.path.join(project, ".agentic-run", "qa")
+    old = [base for base in (runs, os.path.join(runs, ".control")) if os.path.isdir(os.path.join(base, scope))]
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(os.path.getmtime(os.path.join(old[0], scope)))) if old else ""
+    for base in old:
+        os.rename(os.path.join(base, scope), "%s-%s" % (os.path.join(base, scope), stamp))
+    folder, control = (os.path.join(base, scope) for base in (runs, os.path.join(runs, ".control")))
+    os.makedirs(folder)
+    os.makedirs(control)
+    folder, control = os.path.realpath(folder), os.path.realpath(control)
+    task = qa_task(stories, ids, a.base_url, origins, actions, minutes, folder)
+    prompt = qa_prompt(task)
+    sessions = QaSessions(folder, control, project, c, actions)
+    started = time.time()
+    with origin_proxy(origins) as port:
+        write_qa_mcp(control, origins, port, axe)
+        proc = sessions.start(prompt, QA_AGENT, a.model, effort=a.effort or "", session_role="qa")
+        try:
+            out, err, over = run_until(proc, minutes)
+        finally:
+            end_session(proc)
+    proc.tr_out, proc.tr_end = (out, err), time.time()
+    message = sessions.finish(proc, "qa", 1)
+    if over:
+        print("QA %s: the session was ended at the minute budget of %g minutes" % (scope, minutes))
+    elif message:
+        die("QA %s: the session itself failed: %s" % (scope, message), 5)
+    verdict = load_json(os.path.join(folder, "qa.json"))
+    if not os.path.isfile(os.path.join(folder, "qa.json")):
+        die("qa.json is missing in %s%s" % (folder, " (the session was ended at the minute budget)" if over else ""), 4)
+    if not isinstance(verdict, dict):
+        die("qa.json is not JSON in %s" % folder, 4)
+    verdict.update(sha=shas, env=env, base_url=a.base_url, budget=qa_budget(sessions, control, actions, started, proc.tr_end))
+    earlier = earlier_findings(project)
+    for f in verdict["findings"] if isinstance(verdict.get("findings"), list) else []:
+        if isinstance(f, dict):
+            f["duplicate_of"] = None
+    problems = qa_problems(verdict, ids)
+    if problems:
+        die("\n".join("qa.json: " + problem for problem in problems), 4)
+    for f in verdict["findings"]:
+        rank, name = earlier.get(f["fingerprint"], (len(QA_SEVERITIES), None))
+        f["duplicate_of"] = name if rank <= QA_SEVERITIES.index(f["severity"]) else None
+    for path in (os.path.join(folder, "qa.json"), os.path.join(control, "accepted.json")):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(verdict, f, indent=2)
+            f.write("\n")
+    findings = verdict["findings"]
+    for f in findings:
+        line = "\t".join([f["severity"], f["class"], f["story"], f["becomes"], f["fingerprint"]])
+        print(line + ("\tduplicate of " + f["duplicate_of"] if f["duplicate_of"] else ""))
+    new = [f for f in findings if not f["duplicate_of"]]
+    owners = [f for f in new if f["severity"] == "owner"]
+    if owners:
+        inbox = os.path.join(project, c["decisions"])
+        with open(inbox, "a", encoding="utf-8") as f:
+            f.write("\n## %s · QA %s\n" % (datetime.date.today().isoformat(), scope) + "".join(
+                "- unverified QA output: %s · %s: %s (expected: %s; oracle: %s)\n" % (
+                    o["fingerprint"], o["story"], inert(o["actual"]), inert(o["expected"]), inert(o["oracle"])) for o in owners))
+    for f in new:
+        if f["becomes"] in ("test", "ticket"):
+            print_draft(f)
+    done = {s["id"] for s in verdict["stories"] if s["result"] in ("pass", "fail")}
+    unfinished = [i for i in ids if i not in done]
+    if unfinished:
+        print("Unfinished stories: " + ", ".join(unfinished))
+    counts = {s: sum(f["severity"] == s for f in findings) for s in QA_SEVERITIES}
+    print("QA %s: %s, %d actions, %s min, %s" % (scope, ", ".join("%d %s" % (n, s) for s, n in counts.items()),
+                                                 verdict["budget"]["actions"], verdict["budget"]["minutes"],
+                                                 "cost unknown" if verdict["budget"]["usd"] == QA_UNKNOWN_COST else "$%.2f" % verdict["budget"]["usd"]))
+    sys.exit(3 if any(f["severity"] in ("blocker", "major") for f in new) else 0)
+
+
+def qa_runs(project):
+    """One line per QA run of the project: scope (the folder), date, model, minutes, cost, findings by severity, how many
+    became a ticket."""
+    lines = []
+    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", ".control", "*", "accepted.json"))):
+        verdict, control = load_json(path), os.path.dirname(path)
+        if not (isinstance(verdict, dict) and not qa_problems(verdict)):
+            continue
+        folder = os.path.basename(control)
+        started = ((read_jsonl(os.path.join(control, "sessions.jsonl")) or [{}])[0].get("start") or "–")[:10]
+        budget, findings = verdict["budget"], verdict["findings"]
+        lines.append("QA %s · %s · %s · %s min · %s · %s · %d became a ticket" % (
+            folder, started, budget["model"], budget["minutes"],
+            "unknown" if budget["usd"] == QA_UNKNOWN_COST else "$%.2f" % budget["usd"],
+            ", ".join("%s %d" % (s, sum(f["severity"] == s for f in findings)) for s in QA_SEVERITIES),
+            sum(f["becomes"] == "ticket" for f in findings)))
+    return lines
 
 
 def end_at_a_stop():
@@ -5346,6 +5941,17 @@ def main():
     w.add_argument("project")
     w.add_argument("tickets", nargs="*")
     w.set_defaults(fn=cmd_result)
+    q = sub.add_parser("qa")
+    q.add_argument("project")
+    q.add_argument("scope", help="milestone (every story of docs/stories.md) or a comma list of story IDs")
+    q.add_argument("--base-url", required=True, help="the running site to test")
+    q.add_argument("--hosts", required=True, help="comma separated hosts (with an optional port) the browser may reach")
+    q.add_argument("--model", help="the calibrated model, listed in the global defaults")
+    q.add_argument("--env", choices=QA_ENVS, help="stack, test or prod; stack by default for a loopback base URL")
+    q.add_argument("--effort", choices=MODEL_EFFORTS, help="the effort of the role plan")
+    q.add_argument("--actions", type=int, help="ceiling of browser actions (150 for milestone, 60 for a list)")
+    q.add_argument("--minutes", type=float, help="ceiling of minutes (90 for milestone, 20 for a list)")
+    q.set_defaults(fn=cmd_qa)
     a = p.parse_args()
     end_at_a_stop()
     code = 1
