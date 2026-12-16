@@ -10,6 +10,8 @@
   record <project> <ID> <status> [--note TEXT]       set a ticket's running state by hand
   result <project> [ID ...]                          rewrite the Result section of done tickets
   capacity <project>                                 free lanes right now (memory, load, running runs)
+  admit  <project> <ID> [<ID> ...]                   read only: per repo the head of the default branch and its pipeline,
+                                                     per ticket each reason it cannot be admitted now (exit 4) or none (0)
   proofs <project> [--only ID] [--long] [--setup|--skip-setup]
                                                      run the deferred e2e proofs against main, under the k3d lock
   down   <project>                                   stop every resource of the contract (end of the work, after a crash)
@@ -136,6 +138,7 @@ FOUNDS = ("local", "branch", "default-branch", "smoke", "full-proof", "visitor")
 FOUND_REQUIRED_AFTER = "2026-12-08"
 SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 IMPORTANCE = ("must", "should", "could")
+NUMBER = re.compile(r"\d+(?:\.\d+)?")
 MODELS_PER_ROLE = {"S": ("sonnet", "haiku", "sonnet"),
           "M": ("sonnet", "sonnet", "opus"),
           "L": ("opus", "sonnet", "opus")}
@@ -443,6 +446,8 @@ def lint_ticket(t):
         if hit and not (mark and mark.group(1) == "proof"):
             problems.append("criterion %d: names '%s', which no ticket branch can show; mark it [proof] with a proof in "
                             "the header, or word it so that the check command proves it" % (n, hit.group(0)))
+    if "pool_hours" in t and not NUMBER.fullmatch(t["pool_hours"]):
+        problems.append("pool_hours '%s' is no number of hours" % t["pool_hours"])
     if "found" in t and t["found"] not in FOUNDS:
         problems.append("found '%s' is not one of %s" % (t["found"], ", ".join(FOUNDS)))
     if is_fix(t):
@@ -2009,22 +2014,35 @@ def keep_diff(path, repos, main):
 RUNNER_HOURS_SECONDS = 60
 
 
+def number_from(c, project, key):
+    """(number, problem) of the command under contract key `key`, which prints an amount left: the first number of its
+    output, or None with why not (refused by `forbidden`, no answer in RUNNER_HOURS_SECONDS, a failure, no number). Without
+    the key (None, '')."""
+    command = c.get(key)
+    if not command:
+        return None, ""
+    hit = blocked(command, c.get("forbidden", []))
+    if hit:
+        return None, "the command matches the forbidden pattern %s" % hit
+    try:
+        r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=RUNNER_HOURS_SECONDS, cwd=project)
+    except subprocess.TimeoutExpired:
+        return None, "the command did not answer in %d s" % RUNNER_HOURS_SECONDS
+    number = NUMBER.search(r.stdout)
+    if r.returncode != 0 or not number:
+        return None, "the command printed no number (exit %d)" % r.returncode
+    return float(number.group(0)), ""
+
+
 def note_runner_hours(c, project, run):
     """With `runner_hours` in the contract (a command that prints the runner hours left) its number goes into status.json at
     each start; without the key nothing is recorded."""
-    command = c.get("runner_hours")
-    if not command:
-        return
-    try:
-        r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=RUNNER_HOURS_SECONDS,
-                           cwd=project)
-    except subprocess.TimeoutExpired:
-        return print("Runner hours: the command did not answer in %d s" % RUNNER_HOURS_SECONDS, file=sys.stderr, flush=True)
-    number = re.search(r"\d+(?:\.\d+)?", r.stdout)
-    if r.returncode != 0 or not number:
-        return print("Runner hours: the command printed no number (exit %d)" % r.returncode, file=sys.stderr, flush=True)
-    before = (load_json(os.path.join(run, "status.json")) or {}).get("runner_hours", [])
-    amend_status(run, runner_hours=before + [{"time": stamp(), "hours": float(number.group(0))}])
+    hours, problem = number_from(c, project, "runner_hours")
+    if problem:
+        return print("Runner hours: " + problem, file=sys.stderr, flush=True)
+    if hours is not None:
+        before = (load_json(os.path.join(run, "status.json")) or {}).get("runner_hours", [])
+        amend_status(run, runner_hours=before + [{"time": stamp(), "hours": hours}])
 
 
 def start_outcome(code, error, ctx):
@@ -4054,6 +4072,288 @@ def cmd_capacity(a):
         ", ".join("%s(%s)" % kv for kv in cap["running"].items()) or "none"))
 
 
+PROMOTION_TITLE = "Promote (?:%s) to [0-9a-f]{7,40}"
+OWNER_CREDENTIAL = re.compile(r"\bsecurity\s+(?:find-[a-z]+-password|dump-keychain|export)\b|\bsecret-tool\s+lookup\b|"
+                              r"\$\{?%s\b|private[-_]token" % KEYCHAIN_SERVICE, re.I)
+LEFTOVER_ENTRY = re.compile(r"^## (\S+) · .*\n- ", re.M)
+SUPPLIES = (("pool hours", "runner_hours"), ("money", "usd_left"))
+DECLARED_IN_TICKET = ("inputs", "probes")
+
+
+def digest(*paths):
+    """The first 12 hex digits of the SHA-256 over the bytes of those of the files that exist, in order."""
+    h = hashlib.sha256()
+    for path in filter(os.path.isfile, paths):
+        with open(path, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:12]
+
+
+def reads_owner_credential(command):
+    """True when the command calls a secret store of the owner (Keychain, Secret Service), names the GitLab token as a
+    variable or carries a private token. A literal scan: it runs nothing and cannot see what a program it calls reads."""
+    return bool(OWNER_CREDENTIAL.search(command))
+
+
+def default_branch_state(name, cfg, main):
+    """(text, hold) of the default branch of a repo: hold None when it admits, 'red' when its pipeline ended without
+    success (a fix ticket is not held by it, as in the merge step), 'unknown' when the state cannot be shown."""
+    if cfg.get("pipeline", True) is False:
+        return "no pipeline (contract)", None
+    try:
+        api = gitlab_api(name, cfg)
+    except Refused as e:
+        return "unreadable (%s)" % e, "unknown"
+    try:
+        return branch_verdict(api, cfg, main)
+    except Refused as e:
+        return "API unavailable (%s)" % e, "unknown"
+
+
+def branch_verdict(api, cfg, main):
+    """The newest pipeline of the default branch judges its head when it is of the head. A head without its own pipeline
+    above that pipeline's commit by promotion commits only is a promotion-only tip, judged by that pipeline; any other head
+    without its own pipeline is a missing pipeline."""
+    head = default_head(api, main)
+    found = gitlab_get("%s/pipelines?ref=%s&order_by=id&sort=desc&per_page=1" % (api, urllib.parse.quote(main, safe="")))
+    newest = found[0] if found else {}
+    if newest.get("sha") == head:
+        return pipeline_state("", head, newest)
+    if not newest:
+        return "missing pipeline at %s (no pipeline of %s)" % (head[:12], main), "unknown"
+    if not only_promotions(api, cfg, newest.get("sha"), head):
+        return "missing pipeline at %s (newest pipeline %s is of %s)" % (head[:12], newest.get("id"), str(newest.get("sha"))[:12]), "unknown"
+    return pipeline_state("promotion-only tip", head, newest)
+
+
+def pipeline_state(label, head, p):
+    kind = "green" if p.get("status") == "success" else "running" if p.get("status") in RUNNING_PIPELINE else "red"
+    of = " of %s" % p["sha"][:12] if label else ""
+    text = "%s at %s (pipeline %s %s %s%s)" % (label or kind, head[:12], p.get("id"), p.get("status"), p.get("web_url", ""), of)
+    return text, "red" if kind == "red" else None
+
+
+def only_promotions(api, cfg, base, head):
+    """True when every commit from `base` to `head` is a promotion commit of a repo of `promoted_by`, titled
+    `Promote <repo> to <commit>` as the promotion job of the project writes it."""
+    names = cfg.get("promoted_by", [])
+    if not names or not base:
+        return False
+    compared = gitlab_get("%s/repository/compare?from=%s&to=%s&straight=true" % (api, base, head))
+    title = PROMOTION_TITLE % "|".join(map(re.escape, names))
+    commits = compared.get("commits") or []
+    return bool(commits) and not compared.get("compare_timeout") and all(
+        re.fullmatch(title, str(commit.get("title"))) for commit in commits)
+
+
+def read_text(path):
+    """The text of a file, '' when it does not exist, None when it exists and cannot be read."""
+    if not os.path.exists(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def coverage(label, need, ctx):
+    """For pool hours and money: (reason, declared). The reason is '' when what is left covers the need; not declared
+    when the ticket names no need or the contract no supply."""
+    value, problem = ctx.supply[label]
+    if need is None or (value is None and not problem):
+        return "", False
+    if problem:
+        return "%s: unreadable, %s" % (label, problem), True
+    left = ctx.left[label]
+    return ("" if need <= left else "%s: needs %g, %g left" % (label, need, left)), True
+
+
+def need_of(t, c):
+    """Pool hours and money the ticket needs: its header `pool_hours` (lint refuses one that is no number), the budget of
+    its effort; None where not declared."""
+    hours = t.get("pool_hours", "")
+    return {"pool hours": float(hours) if NUMBER.fullmatch(hours) else None,
+            "money": c.get("budget_usd", {}).get(t.get("effort"))}
+
+
+def start_reasons(t, ctx):
+    """What `start` refuses before a run: a done ticket, open dependencies, the lint, a command of the `forbidden` list."""
+    reasons = ["done already"] if status_of(ctx.state, t["id"]) == DONE else []
+    reasons += ["open dependency %s" % d for d in open_deps(ctx.state, t)]
+    reasons += ["lint: " + problem for problem in lint_ticket(t)]
+    for where, command in ticket_commands(t, ctx.c):
+        hit = blocked(command, ctx.c.get("forbidden", []))
+        reasons += ["%s matches the forbidden pattern %s" % (where, hit)] if hit else []
+    return reasons
+
+
+def ticket_commands(t, c):
+    """(where, command) of what a run of the ticket runs: its check and proof, the check of each of its repos and, with a
+    proof, the proof setup of the contract."""
+    found = [("check", t.get("check")), ("proof", t.get("proof"))]
+    found += [("check of repo " + name, c["repos"].get(name, {}).get("check")) for name in repo_names(t)]
+    found += [("proof_setup", c.get("proof_setup"))] if t.get("proof") else []
+    return [(where, command) for where, command in found if command]
+
+
+def credential_reasons(t, ctx):
+    return ["%s reads an owner credential; needs the independent supervisor check" % where
+            for where, command in ticket_commands(t, ctx.c) if reads_owner_credential(command)]
+
+
+def repo_reasons(t, ctx):
+    reasons = []
+    for name in repo_names(t):
+        if name not in ctx.branches:
+            reasons.append("repo %s is not in the contract" % name)
+            continue
+        text, hold = ctx.branches[name]
+        if hold == "unknown" or (hold == "red" and not is_fix(t)):
+            reasons.append("repo %s: %s" % (name, text))
+    return reasons
+
+
+def authority_reasons(t, ctx):
+    """The owner's word the ticket lacks: an open question about it in the owner inbox, a ticket set to wait for the owner,
+    a ticket of mode owner."""
+    reasons = ["authority: mode owner, the ticket belongs to the owner"] if t.get("mode", "auto") != "auto" else []
+    if status_of(ctx.state, t["id"]) == "waiting-for-owner":
+        reasons.append("authority: waits for the owner (status waiting-for-owner)")
+    if ctx.inbox is None:
+        reasons.append("authority: the owner inbox %s cannot be read" % ctx.c["decisions"])
+    elif re.search(r"^## [^\n]*· %s ·" % re.escape(t["id"]), ctx.inbox, re.M):
+        reasons.append("authority: open question in %s" % ctx.c["decisions"])
+    return reasons
+
+
+def input_reasons(t, ctx):
+    """Every path of the header `inputs` must be a readable file or folder inside the project."""
+    reasons, root = [], os.path.realpath(ctx.project)
+    for name in as_list(t.get("inputs", "")):
+        path = os.path.realpath(os.path.join(root, name))
+        if not path.startswith(root + os.sep):
+            reasons.append("input %s is outside the project" % name)
+        elif not os.access(path, os.R_OK):
+            reasons.append("input %s is not there" % name)
+    return reasons
+
+
+def leftover_reasons(t, ctx):
+    """Leftovers in leftovers.md of the ticket itself or of one of its deps: the master has not given them an owner."""
+    if ctx.leftovers is None:
+        return ["leftovers: %s cannot be read" % ctx.leftovers_file]
+    return ["leftovers of %s in %s have no owner" % (tid, ctx.leftovers_file)
+            for tid in [t["id"]] + t["deps"] if tid in ctx.leftovers]
+
+
+def probe_reasons(t, ctx):
+    """Each probe of the header `probes`, `<repo> <job> <seconds>`, must have finished within its budget in its newest
+    successful run on the default branch of that repo, among the last 100 jobs GitLab lists."""
+    reasons = []
+    for probe in as_list(t.get("probes", "")):
+        parts = probe.split()
+        if len(parts) != 3 or not re.fullmatch(r"\d+", parts[2]):
+            reasons.append("probe '%s' is not '<repo> <job> <seconds>'" % probe)
+        elif parts[0] not in ctx.c["repos"]:
+            reasons.append("probe '%s': repo %s is not in the contract" % (probe, parts[0]))
+        else:
+            reasons += probe_reason(ctx, *parts)
+    return reasons
+
+
+def probe_reason(ctx, repo, job, budget):
+    jobs = probe_jobs(ctx, repo)
+    if isinstance(jobs, str):
+        return ["probe %s %s: %s" % (repo, job, jobs)]
+    ran = next((j for j in jobs if j.get("name") == job and j.get("ref") == ctx.main and j.get("status") == "success"
+                and j.get("started_at") and j.get("finished_at")), None)
+    if not ran:
+        return ["probe %s %s: no successful run on %s among the last 100 jobs" % (repo, job, ctx.main)]
+    seconds = (gitlab_time(ran["finished_at"]) - gitlab_time(ran["started_at"])).total_seconds()
+    if seconds > int(budget):
+        return ["probe %s %s took %d s in job %s, more than its budget of %s s" % (repo, job, seconds, ran.get("id"), budget)]
+    return []
+
+
+def probe_jobs(ctx, repo):
+    """The last 100 successful jobs of a repo, newest first, read once per command; the reason as text when they cannot be read."""
+    if repo not in ctx.jobs:
+        try:
+            jobs = gitlab_get("%s/jobs?scope%%5B%%5D=success&per_page=100" % gitlab_api(repo, ctx.c["repos"][repo]))
+            ctx.jobs[repo] = jobs if isinstance(jobs, list) else "unreadable (GitLab answered no list of jobs)"
+        except Refused as e:
+            ctx.jobs[repo] = "unreadable (%s)" % e
+    return ctx.jobs[repo]
+
+
+def admission_of(t, ctx):
+    """(reasons, not declared) of one ticket; what it needs of pool hours and money is taken from what is left once it is
+    admitted, so the next ticket of the set sees the rest."""
+    reasons = start_reasons(t, ctx) + repo_reasons(t, ctx) + authority_reasons(t, ctx) + credential_reasons(t, ctx)
+    reasons += input_reasons(t, ctx) + leftover_reasons(t, ctx) + probe_reasons(t, ctx)
+    needs, undeclared = need_of(t, ctx.c), []
+    for label, _ in SUPPLIES:
+        reason, declared = coverage(label, needs[label], ctx)
+        reasons += [reason] if reason else []
+        undeclared += [] if declared else [label]
+    undeclared += [key for key in DECLARED_IN_TICKET if not t.get(key)]
+    if not reasons:
+        for label, _ in SUPPLIES:
+            if needs[label] is not None and ctx.left[label] is not None:
+                ctx.left[label] -= needs[label]
+    return reasons, undeclared
+
+
+def admission_context(project, c):
+    """What every ticket of the set is held against, each read once: the default branch of every repo of the contract,
+    the supplies, the owner inbox and the leftovers."""
+    main = c.get("main_branch", "main")
+    ctx = SimpleNamespace(project=project, c=c, main=main, state=read_state(project, c), jobs={},
+                          branches={name: default_branch_state(name, cfg, main) for name, cfg in c["repos"].items()},
+                          supply={label: number_from(c, project, key) for label, key in SUPPLIES},
+                          inbox=read_text(os.path.join(project, c["decisions"])),
+                          leftovers_file=os.path.join(os.path.dirname(c["decisions"]), "leftovers.md"))
+    ctx.left = {label: value for label, (value, _) in ctx.supply.items()}
+    text = read_text(os.path.join(project, ctx.leftovers_file))
+    ctx.leftovers = None if text is None else set(LEFTOVER_ENTRY.findall(text))
+    return ctx
+
+
+def supply_line(label, key, ctx):
+    value, problem = ctx.supply[label]
+    shown = "%g left" % value if value is not None else "unreadable, " + problem if problem else \
+        "not declared (no %s in the contract)" % key
+    return "%s: %s" % (label.capitalize(), shown)
+
+
+def cmd_admit(a):
+    """Which of the tickets asked for can be admitted now, and every reason one cannot. Reads only: GitLab by GET, the
+    project's files, and the contract commands runner_hours and usd_left; it writes nothing and launches nothing. Exit 0
+    when every ticket can be admitted, 4 when one is held."""
+    project = os.path.abspath(a.project)
+    c = load_contract(project)
+    ts = load_tickets(project, c)
+    print("Versions: cli %s, rules %s" % (digest(os.path.abspath(__file__)), digest(os.path.join(project, CONTRACT), DEFAULTS)))
+    ctx = admission_context(project, c)
+    for name, (text, _) in ctx.branches.items():
+        print("Project %s: %s" % (name, text))
+    for label, key in SUPPLIES:
+        print(supply_line(label, key, ctx))
+    admitted, held = [], []
+    for tid in a.tickets:
+        reasons, undeclared = admission_of(ts[tid], ctx) if tid in ts else (["ticket not found"], [])
+        for reason in reasons:
+            print("%s held: %s" % (tid, reason))
+        if not reasons:
+            print("%s admitted" % tid)
+        if undeclared:
+            print("%s not declared: %s" % (tid, ", ".join(undeclared)))
+        (held if reasons else admitted).append(tid)
+    print("Admission: admitted %s; held %s" % (", ".join(admitted) or "none", ", ".join(held) or "none"))
+    sys.exit(4 if held else 0)
+
+
 def setup_stamp(project):
     return os.path.join(project, ".agentic-run", "proofs", "setup.stamp")
 
@@ -4473,6 +4773,10 @@ def main():
     rv.add_argument("--reason", required=True, help="why the merge is taken back; goes to ## Changes of the ticket")
     rv.add_argument("--repo", help="only this merge-request repo of the ticket")
     rv.set_defaults(fn=cmd_revert)
+    ad = sub.add_parser("admit")
+    ad.add_argument("project")
+    ad.add_argument("tickets", nargs="+")
+    ad.set_defaults(fn=cmd_admit)
     w = sub.add_parser("result")
     w.add_argument("project")
     w.add_argument("tickets", nargs="*")
@@ -4488,7 +4792,7 @@ def main():
         raise
     finally:
         project = os.path.abspath(a.project)
-        if not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
+        if a.cmd != "admit" and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
             ticket = getattr(a, "ticket", None)
             append_record(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"), {
                 "time": stamp(), "subcommand": a.cmd, "exit": code,
