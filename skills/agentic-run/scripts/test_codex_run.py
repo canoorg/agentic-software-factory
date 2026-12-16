@@ -164,7 +164,7 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         table, = [arg[len(prefix):-1] for arg in args if arg.startswith(prefix)]
         return dict(json.loads("[%s]" % pair.replace("=", ",", 1)) for pair in table.split(","))
 
-    def test_the_home_is_closed_but_for_the_project_the_rules_and_the_toolchains_the_defaults_name(self):
+    def test_of_the_home_only_the_project_the_rules_and_the_toolchains_the_defaults_name_are_readable(self):
         self.serve(ACCEPTANCE_WIRE)
         home = self.root.resolve()
         (home / "toolchain").mkdir()
@@ -173,8 +173,8 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
         self.config["providers"]["codex"]["reads"] = ["~/toolchain", "~/absent"]
         _, _, invocation = self.execute(self.sessions(), ar.AGENTS[1], "acceptance")
         rules = self.filesystem(invocation["args"])
-        self.assertEqual(rules.pop(str(home)), "deny")
-        self.assertEqual({path for path, rule in rules.items() if path.startswith(str(home)) and rule == "read"},
+        self.assertNotIn(":root", rules)
+        self.assertEqual({path for path in rules if path.startswith(str(home)) or str(home).startswith(path)},
                          {str(home / path) for path in ("project", "toolchain", ".claude/skills", ".claude/PRINCIPLES.md")})
         self.assertNotIn("write", rules.values())
 

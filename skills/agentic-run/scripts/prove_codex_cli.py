@@ -1,4 +1,4 @@
-"""Local Responses fixture for Codex CLI 0.177.4, checked on macOS 2026-12-16.
+"""Local Responses fixture for Codex CLI 0.177.4, checked on macOS and Linux 2026-12-16.
 Event format: https://developers.openai.com/api/docs/guides/streaming-responses
 """
 import json
@@ -189,7 +189,8 @@ class UnguardedShell(BaseHTTPRequestHandler):
 
 class Boundary(unittest.TestCase):
     def test_a_shell_no_hook_sees_reads_the_rules_and_the_project_but_nothing_else_of_the_home(self):
-        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        outside_tmp = Path(__file__).resolve().parent
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=outside_tmp, prefix='.boundary-'))).resolve()
         project = home / 'work/project'
         worktree = project / '.agentic-run/wt/A-1/app'
         server = self.enterContext(ThreadingTCPServer(('127.0.0.1', 0), UnguardedShell))

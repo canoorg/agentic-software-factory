@@ -1409,7 +1409,7 @@ class Sessions:
                 schema_path = schema.name
                 json.dump(codex_session.SCHEMAS[role], schema)
             cmd = codex_session.command(cli, model, effort, role, self.worktrees, schema_path)
-            cmd += codex_session.permissions(role, os.path.realpath(HOME), self.codex_reads())
+            cmd += codex_session.permissions(role, self.codex_reads())
             proc = subprocess.Popen(cmd + flags + ["--", task], cwd=self.cwd, env=env, text=True,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             proc.tr_schema = schema_path

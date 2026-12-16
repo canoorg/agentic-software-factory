@@ -42,17 +42,18 @@ OUTPUT_INSTRUCTIONS = {
 
 
 RESET = re.compile(r"try again at ((?:[A-Z][a-z]{2} \d{1,2}(?:st|nd|rd|th), \d{4} )?\d{1,2}:\d{2} [AP]M)", re.I)
+SYSTEM_PATHS = ("/usr", "/opt", "/etc", "/Library", "/Applications/Xcode.app", "/private/etc", "/private/var/select",
+                "/private/var/db")
 PRINCIPLES = "Read ~/.claude/PRINCIPLES.md completely before anything else. It holds the rules of this installation.\n\n"
 
 
-def permissions(role, home, readable):
+def permissions(role, readable):
     """The boundary of a Codex role is the sandbox of the CLI: its hook does not see what is typed into a running shell.
-    The system is readable, the home is closed but for the paths named, and only a worker writes, in its worktrees."""
-    rules = {":root": "read", home: "deny", "/run": "deny"}
-    rules.update({path: "read" for path in readable})
-    rules[":workspace_roots"] = "write" if role == "worker" else "read"
-    present = {path: rule for path, rule in rules.items() if path.startswith(":") or os.path.exists(path)}
-    table = ",".join("%s=%s" % (json.dumps(path), json.dumps(rule)) for path, rule in present.items())
+    Nothing is readable but the system and the paths named, the home least of all; only a worker writes, in its
+    worktrees. The sandbox of Linux opens no path below a closed one, so nothing is closed by name."""
+    rules = {path: "read" for path in (*SYSTEM_PATHS, *readable) if os.path.exists(path)}
+    rules.update({":minimal": "read", ":workspace_roots": "write" if role == "worker" else "read"})
+    table = ",".join("%s=%s" % (json.dumps(path), json.dumps(rule)) for path, rule in rules.items())
     return ["-c", 'default_permissions="factory"', "-c", "permissions.factory.filesystem={%s}" % table,
             "-c", "permissions.factory.network.enabled=false", "-c", "agents.enabled=false"]
 
