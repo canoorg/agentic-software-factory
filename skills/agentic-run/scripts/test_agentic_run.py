@@ -7,6 +7,7 @@ Docker is never asked (capacity is patched where a command needs it).
 import argparse
 import ast
 import base64
+import collections
 import contextlib
 import datetime
 import errno
@@ -3523,6 +3524,11 @@ SANDBOX_SAMPLE = "recorded on canoorg/m6-sandbox on 2026-12-09"
 def recorded(name):
     """The answer of the sitting MAN-50 kept under `name` in samples/gitlab.json, a copy to change."""
     return json.loads(read(RECORDED_GITLAB_ANSWERS))["sandbox_answers"][name]["answer"]
+def recorded_compare():
+    """The documented answer of compare kept under `compare` in samples/gitlab.json, a copy to change."""
+    return json.loads(read(RECORDED_GITLAB_ANSWERS))["compare"]
+
+
 RED_MAIN = "/api/v4/projects/grp%2Fapp/pipelines?ref=main&order_by=id&sort=desc&per_page=1"
 
 
@@ -3553,7 +3559,9 @@ class FakeProject:
     409 is an assumption, the sitting recorded no read after it), 409 with `conflict_on_cancel` while it is still set,
     409 with `merges_at_cancel` after GitLab merged it a moment before the cancel (a merged one keeps
     `merge_when_pipeline_succeeds` true), or with `refuse_cancel` 403 for a caller without the right to cancel. A read of a merge request in `failing_reads` answers 502; `web` is the address
-    of the project in the web_url of its merge requests."""
+    of the project in the web_url of its merge requests. The head of a branch carries the subject of its commit as `title`;
+    compare lists the commits between two commits of the bare repo; the list of project jobs answers `jobs`, newest first, in
+    the shape of the recorded jobs; with `unavailable` every call answers 503 as `answers.unavailable` of the sample."""
 
     def __init__(self, name, bare, plan):
         self.name, self.bare, self.plan, self.mrs, self.armed = name, bare, list(plan), {}, set()
@@ -3563,6 +3571,7 @@ class FakeProject:
         self.taking_back, self.conflict_on_cancel, self.ticket_pipeline = set(), False, None
         self.merges_at_cancel, self.reads_until_green, self.greening, self.armed_once = False, None, {}, set()
         self.refuse_second_arm, self.merges_on_refused_arm, self.unset_flag_on_retry = False, False, False
+        self.jobs, self.unavailable = [], False
 
     def head(self, branch):
         r = subprocess.run(["git", "-C", self.bare, "rev-parse", "--verify", "-q", "refs/heads/" + branch],
@@ -3728,7 +3737,15 @@ class FakeProject:
                                web_url="https://gitlab.example/grp/%s/-/pipelines/3158462690" % self.name))
         return sorted(listed, key=lambda p: -p["id"])
 
+    def compared(self, base, head):
+        """The answer of compare with `straight`, in the shape of the documented example (samples/gitlab.json, compare)."""
+        lines = git(self.bare, "log", "--format=%H %s", "%s..%s" % (base, head)).splitlines()
+        commits = [dict(recorded_compare()["commits"][0], id=line[:40], short_id=line[:11], title=line[41:]) for line in lines]
+        return dict(recorded_compare(), commit=commits[0] if commits else None, commits=commits, diffs=[])
+
     def answer(self, method, path, body):
+        if self.unavailable:
+            return 503, {"message": "503 Service Unavailable"}
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
         path = urllib.parse.urlsplit(path).path
         m = re.fullmatch(r"/merge_requests(?:/(\d+)(/merge|/cancel_auto_merge)?)?", path)
@@ -3751,7 +3768,12 @@ class FakeProject:
         if method == "GET" and path == "/repository/branches/main":
             return 200, {"name": "main", "merged": False, "protected": True, "default": True, "can_push": True,
                          "web_url": "https://gitlab.example/grp/%s/-/tree/main" % self.name,
-                         "commit": {"id": self.head("main"), "short_id": self.head("main")[:7], "title": "head"}}
+                         "commit": {"id": self.head("main"), "short_id": self.head("main")[:7],
+                                    "title": git(self.bare, "log", "-1", "--format=%s", "main")}}
+        if method == "GET" and path == "/repository/compare":
+            return 200, self.compared(query["from"][0], query["to"][0])
+        if method == "GET" and path == "/jobs":
+            return 200, self.jobs
         if method == "GET" and path == "/pipelines":
             return 200, self.listed_pipelines(query)
         m = re.fullmatch(r"/pipelines/(\d+)/retry", path)
@@ -8578,6 +8600,492 @@ class QaTextsOfTheCommand(unittest.TestCase):
         text = read(os.path.join(HERE, "..", "..", "..", "agents", "agentic-qa.md"))
         self.assertIn("The script that started you writes `sha`, `env`, `base_url` and `budget`", text)
 
+
+JOB_TRACES = os.path.join(HERE, "samples", "job-traces.json")
+LEGACY_CREDENTIAL_SOURCE = "the check of PLT-112, PLT-113 and PLT-117 in cloudmyself until 47897dc of 2026-12-13"
+LEGACY_CREDENTIAL_CHECK = ("make check && security find-generic-password -a \"$USER\" -s GITLAB_TOKEN -w | sed 's/^/PRIVATE-TOKEN: /' "
+                           "| curl -sf --max-time 30 -H @- \"https://gitlab.com/api/v4/projects/canoorg%2Fmyself-gitops/pipelines"
+                           "?sha=$(git rev-parse HEAD)\" | jq -e '.[0].status == \"success\"'")
+ADMISSION_FIXTURE = ("FakeGitLab of MAN-88, 2026-12-16: branches, pipelines and jobs in the shape of samples/gitlab.json (recorded "
+                     "2026-12-08 and 2026-12-09), compare and the list of project jobs in the shape of the GitLab API pages read "
+                     "2026-12-16; durations of promote (520 s) and verify (1099 s) from the changelog of cloudmyself, 2026-12-11 and "
+                     "2026-12-15; legacy credential check: " + LEGACY_CREDENTIAL_SOURCE)
+PROMOTION = "Promote svc to ca2e31d2c821d08b6a723dcdec7becb280e47518"
+
+
+PLAIN_TRACE = ("\x1b[0KRunning with gitlab-runner 18.6.1\n\x1b[0Ksection_start:1:step_script\r\x1b[0K\x1b[0K\x1b[36;1mExecuting "
+               "\"step_script\" stage of the job script\x1b[0;m\n\x1b[32;1m$ make check\x1b[0;m\nError: boom\nsection_end:2:step_script"
+               "\r\x1b[0Ksection_start:2:after_script\r\x1b[0K\x1b[0K\x1b[36;1mRunning after_script\x1b[0;m\n\x1b[32;1m$ make cleanup"
+               "\x1b[0;m\nremoved tmp\nsection_end:3:after_script\r\x1b[0K\x1b[31;1mERROR: Job failed: exit code 2\x1b[0;m\n")
+WEBHOOK_ERROR = ('Error from server (InternalError): Internal error occurred: failed calling webhook "webhook.cert-manager.io": '
+                 'failed to call webhook: Post')
+
+
+class FailedJob(unittest.TestCase):
+    """failed_job.py on the redacted pair of real traces of samples/job-traces.json, and on a log without time stamps in
+    the shape the reviewer of MAN-88 read on 2026-12-16."""
+
+    def setUp(self):
+        self.failed_job = load("failed_job", "failed_job.py")
+        self.traces = json.loads(read(JOB_TRACES))
+
+    def diagnose(self, name, passing=None):
+        return self.failed_job.diagnosis(self.traces[name], self.traces[passing] if passing else None)
+
+    def test_the_sample_names_its_dated_source_and_holds_no_name_host_or_runner(self):
+        self.assertRegex(self.traces["source"], r"2026-11-16")
+        text = json.dumps(self.traces, ensure_ascii=False)
+        for word in ("canberk", "canoorg", "gitlab.com", "Macmini", "/Users/", "10.42."):
+            self.assertNotIn(word, text)
+        self.assertEqual(re.findall(r"\b(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{16,}\b", text), [])
+
+    def test_the_earliest_failing_step_its_last_error_of_standard_error_and_the_first_line_that_changed(self):
+        lines, named = self.diagnose("failed", "passing")
+        self.assertTrue(named)
+        self.assertEqual(lines[:3], ["Job failed: exit status 2",
+                                     "Earliest failing step: $ make verify CLUSTER=myself-verify PORT=9443 (section step_script)",
+                                     "Evidence: make: *** [verify] Error 1"])
+        self.assertTrue(lines[3].startswith("Changed: " + WEBHOOK_ERROR), lines[3])
+
+    def test_an_option_named_timeout_reports_no_failure(self):
+        self.assertIsNone(self.failed_job.FAILURE.search("kubectl wait --for=condition=Established crd --all --timeout=60s"))
+        self.assertTrue(self.failed_job.FAILURE.search("error: timed out waiting for the condition"))
+
+    def test_numbers_ids_addresses_and_pod_suffixes_are_no_change_but_a_version_is(self):
+        same = self.failed_job.normalised
+        self.assertEqual(same("verify: free 1s at 192.0.2.7 pod myself-gateway-76c59f8dd7-4z5fm in 6bec22fe"),
+                         same("verify: free 0s at 192.0.2.9 pod myself-gateway-5d8b6c9f7b-x2k4p in 0a8c21a4"))
+        self.assertNotEqual(same("kustomize v5.4.3"), same("kustomize v5.5.0"))
+
+    def test_a_changed_version_is_named_whatever_stands_before_it(self):
+        for before, after in (("rendered 12 manifests with kustomize v5.4.3", "rendered 14 manifests with kustomize v5.5.0"),
+                              ("openjdk version 24", "openjdk version 25"), ("node v22", "node v24"), ("helm 4.0.1", "helm 4.1.0")):
+            with self.subTest(after=after):
+                passing, failed = ("$ make check\n%s\n%s\n" % (line, end) for line, end in (
+                    (before, "Job succeeded"), (after, "Error: boom\nERROR: Job failed: exit code 1")))
+                self.assertIn("Changed: " + after, "\n".join(self.failed_job.diagnosis(failed, passing)[0]))
+
+    def test_without_a_passing_log_the_step_is_named_and_no_change_is_invented(self):
+        lines, named = self.diagnose("failed")
+        self.assertTrue(named)
+        self.assertEqual(lines[3], "Changed: not shown, no passing log of the same job")
+
+    def test_a_failed_run_that_differs_in_no_script_line_names_no_change(self):
+        lines, _ = self.diagnose("failed", "failed")
+        self.assertEqual(lines[-1], "Changed: not shown, no line of the script differs from the passing log")
+
+    def test_a_passing_control_names_no_cause(self):
+        self.assertEqual(self.diagnose("passing", "passing"), (["Job succeeded: no failing step, no cause"], False))
+
+    def test_an_incomplete_trace_names_no_cause(self):
+        self.assertEqual(self.diagnose("incomplete", "passing"),
+                         (["The log does not end in a job result (incomplete trace): it shows no cause"], False))
+
+    def test_a_log_without_time_stamps_with_several_markers_in_a_line_read_from_its_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "plain.log")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(PLAIN_TRACE)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "failed_job.py"), path], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[1:3]),
+                         (0, ["Earliest failing step: $ make check (section step_script)", "Evidence: Error: boom"]), r.stdout)
+
+    def test_the_skill_runs_this_script_and_git_tracks_it(self):
+        skill = os.path.join(HERE, "..", "..", "agentic-failed-job", "SKILL.md")
+        self.assertIn("~/.claude/skills/agentic-run/scripts/failed_job.py", read(skill))
+        ignored = subprocess.run(["git", "-C", HERE, "check-ignore", "-q", skill])
+        self.assertEqual(ignored.returncode, 1)
+
+    def test_the_command_reads_the_logs_and_exits_3_when_it_names_no_cause(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = {}
+        for name in ("failed", "passing", "incomplete"):
+            paths[name] = os.path.join(tmp.name, name + ".log")
+            with open(paths[name], "w", encoding="utf-8", newline="") as f:
+                f.write(self.traces[name])
+        script = os.path.join(HERE, "failed_job.py")
+        named = subprocess.run([sys.executable, script, paths["failed"], paths["passing"]], capture_output=True, text=True)
+        self.assertEqual((named.returncode, named.stdout.splitlines()[2]), (0, "Evidence: make: *** [verify] Error 1"))
+        cut = subprocess.run([sys.executable, script, paths["incomplete"]], capture_output=True, text=True)
+        self.assertEqual(cut.returncode, 3, cut.stdout + cut.stderr)
+
+
+class OwnerCredential(unittest.TestCase):
+    def test_a_direct_store_call_or_a_named_token_variable_reads_an_owner_credential(self):
+        for command in (LEGACY_CREDENTIAL_CHECK, "secret-tool lookup service GITLAB_TOKEN", "security find-internet-password -s x -w",
+                        "curl -H \"PRIVATE-TOKEN: $GITLAB_TOKEN\" https://gitlab.example/api/v4/projects",
+                        "glab api projects --header \"Authorization: Bearer ${GITLAB_TOKEN}\"",
+                        "security -q find-generic-password -s GITLAB_TOKEN -w", "security -i <<< 'find-generic-password -s X -w'",
+                        "secret-tool search --all service GITLAB_TOKEN", "printenv GITLAB_TOKEN",
+                        "python3 -c 'import os; print(os.environ[\"GITLAB_TOKEN\"])'", "glab auth status -t",
+                        "git credential fill <<< 'host=gitlab.example'", "cat ~/.netrc", "curl -H \"Authorization: Bearer $TOKEN\" x",
+                        "security  find-generic-password -s X -w", "/usr/bin/security find-generic-password -s X -w",
+                        "make check && keyring get gitlab owner"):
+            self.assertTrue(ar.reads_owner_credential(command), command)
+
+    def test_a_file_name_or_a_plain_build_is_no_credential_read(self):
+        for command in ("make check", "python3 skills/agentic-run/scripts/test_rotate_token.py", "grep -n security docs/x.md",
+                        "./mvnw -q verify", "make secret-scan", "make security && export X=1",
+                        "npm run test -- private_token_redaction", "grep -rn 'PRIVATE-TOKEN' src", "make check-security export",
+                        "grep -rn GITLAB_TOKEN docs"):
+            self.assertFalse(ar.reads_owner_credential(command), command)
+
+
+class Admission(Case):
+    """`ar admit` against a FakeGitLab: per project of the contract the head of the default branch and the state of its
+    pipeline, then per ticket every reason it is held. Fixture: ADMISSION_FIXTURE."""
+
+    def setUp(self):
+        super().setUp()
+        claude = {"provider": "claude", "cost": 1, "for": "x"}
+        write(self.defaults, json.dumps({"gitlab_hosts": ["gitlab.example"], "providers": {"claude": {"cli": "claude"}},
+                                         "models": {"sonnet": claude, "haiku": claude, "opus": claude}}))
+        self.bin = os.path.join(self.root, "bin")
+        self.marks = os.path.join(self.root, "marks")
+        os.makedirs(self.marks)
+        launch = "#!/bin/sh\ntouch '%s/$(basename \"$0\")'\n" % self.marks
+        for name, body in (("security", KEYCHAIN), ("curl", CURL_TO_FAKE_GITLAB), ("claude", launch), ("codex", launch)):
+            fake = write(os.path.join(self.bin, name), body.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        self.heads = {}
+        bares = {name: self.bare(name) for name in ("app", "lib", "ops", "svc", "web", "run", "new")}
+        self.gitlab = FakeGitLab(bares["app"], os.path.join(self.root, "status.json"), ("merge",))
+        self.addCleanup(self.gitlab.close)
+        for name in list(bares)[1:]:
+            self.gitlab.add(name, bares[name])
+        for name, project in self.gitlab.projects.items():
+            project.default_pipelines = ["success"]
+        projects = self.gitlab.projects
+        projects["lib"].default_pipelines = ["failed"]
+        projects["run"].default_pipelines = ["running"]
+        parent = self.heads["new"]
+        self.on_main(bares["new"], "skip ci change")
+        projects["new"].default_pipelines = [{"sha": parent}]
+        promoted_from = self.heads["ops"]
+        self.on_main(bares["ops"], PROMOTION)
+        projects["ops"].default_pipelines = [{"sha": promoted_from, "status": "success"}]
+        projects["ops"].jobs = [dict(recorded_job("promote", 520), id=18909745999), dict(recorded_job("verify", 1099), id=18909745998)]
+        projects["web"].unavailable = True
+        repos = {name: {"path": name, "checklist": "core", "push_url": "https://gitlab.example/grp/%s.git" % name,
+                        "merge": "request"} for name in bares}
+        repos["ops"]["promoted_by"] = ["svc"]
+        repos["svc"]["check"] = "touch '%s/repo-check'; secret-tool lookup service GITLAB_TOKEN" % self.marks
+        repos["docs"] = {"path": ".", "checklist": "core", "pipeline": False}
+        self.repos = repos
+        write(os.path.join(self.p, ".gitignore"), ".agentic-run/\n" + "".join("%s/\n" % name for name in bares))
+        init_repo(self.p)
+        commit_all(self.p)
+        for name in bares:
+            init_repo(os.path.join(self.p, name))
+            write(os.path.join(self.p, name, "x.txt"), "x\n")
+            commit_all(os.path.join(self.p, name))
+        self.contract(repos=repos, runner_hours="echo 10.5 hours left", usd_left="echo USD 40", budget_usd={"S": 2.5, "M": 50})
+        write(os.path.join(self.p, "docs", "fixtures", "a.txt"), "input\n")
+        self.ticket("A-1", pool_hours="2", inputs="[docs/fixtures/a.txt]", probes="[ops promote 645]")
+
+    def bare(self, name):
+        path = os.path.join(self.root, "gitlab", name + ".git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", path], check=True)
+        for k, v in (("user.email", "gitlab@example.invalid"), ("user.name", "gitlab")):
+            git(path, "config", k, v)
+        self.on_main(path, "init")
+        return path
+
+    def on_main(self, bare, title):
+        name = os.path.basename(bare)[:-4]
+        tree = subprocess.run(["git", "-C", bare, "mktree"], input="", capture_output=True, text=True, check=True).stdout.strip()
+        parents = ["-p", self.heads[name]] if name in self.heads else []
+        self.heads[name] = git(bare, "commit-tree", tree, *parents, "-m", title)
+        git(bare, "update-ref", "refs/heads/main", self.heads[name])
+
+    def admit(self, *tickets):
+        with mock.patch.dict(os.environ, self.env()), mock.patch.object(ar, "READ_PAUSE_SECONDS", 0), \
+                mock.patch.object(ar, "reads_log", None):
+            return run(ar.cmd_admit, argparse.Namespace(project=self.p, tickets=list(tickets)))
+
+    def env(self):
+        return {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_GITLAB_URL": self.gitlab.url, "REAL_CURL": REAL_CURL,
+                "FAKE_CALLS": os.path.join(self.root, "curl-calls.jsonl")}
+
+    def project_line(self, out, name):
+        return next(line for line in out.splitlines() if line.startswith("Project %s: " % name))
+
+    def test_each_project_names_the_head_of_its_default_branch_and_the_state_of_its_pipeline(self):
+        out, err, _ = self.admit("A-1")
+        heads = {name: sha[:12] for name, sha in self.heads.items()}
+        self.assertRegex(self.project_line(out, "app"), r"^Project app: green at %s \(pipeline 3158462689 success " % heads["app"])
+        self.assertRegex(self.project_line(out, "lib"), r"^Project lib: red at %s \(pipeline 3158462689 failed " % heads["lib"])
+        self.assertRegex(self.project_line(out, "run"), r"^Project run: running at %s " % heads["run"])
+        self.assertRegex(self.project_line(out, "new"), r"^Project new: missing pipeline at %s \(newest pipeline 3158462689 is of " % heads["new"])
+        self.assertRegex(self.project_line(out, "ops"), r"^Project ops: promotion-only tip at %s \(pipeline 3158462689 success .* of " % heads["ops"])
+        self.assertRegex(self.project_line(out, "web"), r"^Project web: API unavailable \(GitLab call failed .*503")
+        self.assertEqual(self.project_line(out, "docs"), "Project docs: no pipeline (contract)")
+
+    def test_a_promotion_above_a_commit_without_pipeline_is_a_missing_pipeline(self):
+        bare = self.gitlab.projects["ops"].bare
+        base = self.heads["ops"]
+        self.on_main(bare, "unreviewed change")
+        self.on_main(bare, PROMOTION)
+        self.gitlab.projects["ops"].default_pipelines = [{"sha": base}]
+        out, _, _ = self.admit("A-1")
+        self.assertIn("Project ops: missing pipeline at %s" % self.heads["ops"][:12], out)
+
+    def test_a_default_branch_without_any_pipeline_is_shown_and_holds_nothing_as_in_the_merge_step(self):
+        self.gitlab.projects["app"].default_pipelines = [None]
+        out, err, code = self.admit("A-1")
+        self.assertIn("Project app: no pipeline of main at %s" % self.heads["app"][:12], out)
+        self.assertIn("A-1 admitted", out)
+        self.assertEqual(code, 0, out + err)
+
+    def test_only_a_failed_pipeline_is_red_and_one_the_merge_step_would_wait_for_holds(self):
+        self.ticket("B-1")
+        held = {}
+        for status in ("canceled", "skipped", "manual", "failed"):
+            self.gitlab.projects["app"].default_pipelines = [status]
+            out, _, _ = self.admit("B-1")
+            held[status] = [line for line in out.splitlines() if line.startswith("B-1 held: repo app")]
+        self.assertEqual((held["canceled"], held["skipped"]), ([], []))
+        self.assertRegex(held["manual"][0], r"B-1 held: repo app: waits at .*pipeline 3158462689 manual .*: the merge step waits")
+        self.assertRegex(held["failed"][0], r"B-1 held: repo app: red at ")
+
+    def test_without_a_connection_the_first_read_marks_every_project_unavailable_without_waiting(self):
+        sleep = mock.Mock()
+        with mock.patch.dict(os.environ, dict(self.env(), FAKE_GITLAB_URL="http://127.0.0.1:9")), \
+                for_script_only("time", sleep=sleep), mock.patch.object(ar, "reads_log", None):
+            out, err, code = run(ar.cmd_admit, argparse.Namespace(project=self.p, tickets=["A-1"]))
+        calls = read(os.path.join(self.root, "curl-calls.jsonl")).splitlines()
+        self.assertEqual((sleep.call_count, len(calls), code), (0, 1, 4), out + err)
+        for name in ("app", "lib", "ops", "svc"):
+            self.assertRegex(self.project_line(out, name), r"^Project %s: API unavailable \(no answer" % name)
+        self.assertIn("A-1 held: repo app: API unavailable (no answer", out)
+        self.assertIn("A-1 held: probe ops promote: API unavailable (no answer", out)
+
+    def test_after_a_read_that_timed_out_to_its_last_attempt_no_further_project_is_asked(self):
+        timed_out = subprocess.CompletedProcess([], ar.CURL_TIMEOUT, "", "timed out")
+        with mock.patch.object(ar, "gitlab_call", return_value=(timed_out, "", "000", "")) as asked:
+            out, _, code = self.admit("A-1")
+        self.assertEqual((asked.call_count, code), (ar.READ_ATTEMPTS, 4), out)
+        self.assertRegex(self.project_line(out, "svc"), r"^Project svc: API unavailable \(no answer")
+
+    def test_a_ticket_is_held_by_the_state_of_its_own_repos_only(self):
+        for tid, repo in (("B-1", "lib"), ("B-2", "new"), ("B-3", "web"), ("B-4", "run"), ("B-5", "ops"), ("B-6", "docs")):
+            self.ticket(tid, repo=repo)
+        out, _, code = self.admit("B-1", "B-2", "B-3", "B-4", "B-5", "B-6", "A-1")
+        self.assertIn("B-1 held: repo lib: red at", out)
+        self.assertIn("B-2 held: repo new: missing pipeline at", out)
+        self.assertIn("B-3 held: repo web: API unavailable", out)
+        for tid in ("B-4", "B-5", "B-6", "A-1"):
+            self.assertIn("%s admitted" % tid, out)
+        self.assertEqual(code, 4)
+
+    def test_a_fix_ticket_is_not_held_by_a_red_default_branch_as_in_the_merge_step(self):
+        self.ticket("B-9", repo="lib", tail="\n## Result\n\n- 2026-12-15 · done · sonnet · 1 round(s) · commits `abc1234`\n")
+        write(os.path.join(self.p, "docs", "epics", "a", "F-1.md"),
+              "---\nid: F-1\ntitle: \"Fix: lib red after B-9\"\nmilestone: M1\neffort: S\ndeps: [B-9]\nrepo: lib\n"
+              "other_repos: []\nmode: auto\n---\n# F-1\n\n**Why:** B-9 left the pipeline of lib red.\n\n**Acceptance:**\n- green\n")
+        out, _, code = self.admit("F-1")
+        self.assertIn("F-1 admitted", out)
+        self.assertEqual(code, 0, out)
+
+    def test_the_complete_control_is_admitted_with_exit_0_and_nothing_undeclared(self):
+        out, err, code = self.admit("A-1")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("A-1 admitted", out)
+        self.assertNotIn("not declared", out)
+        self.assertIn("Pool hours: 10.5 left", out)
+        self.assertIn("Money: 40 left", out)
+        self.assertNotIn("Admission:", out)
+
+    def test_one_planted_failure_each_holds_only_its_ticket(self):
+        self.ticket("A-2", pool_hours="9")
+        self.ticket("A-3", effort="M")
+        self.ticket("A-4")
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"),
+              "# Owner inbox\n\n## 2026-12-16 · A-4 · Live wake\n- Question: May A-4 wake the cluster?\n")
+        self.ticket("A-5", inputs="[docs/fixtures/a.txt, docs/fixtures/missing.txt]")
+        self.ticket("A-9", tail="\n## Result\n\n- 2026-12-15 · done · sonnet · 1 round(s) · commits `abc1234`\n")
+        self.ticket("A-6", deps="[A-9]")
+        write(os.path.join(self.p, "docs", "workflow", "leftovers.md"),
+              "# Leftovers\n\nWritten by agentic-run.\n\n## A-9 · 2026-12-15\n- the wait of the rotation is not measured\n")
+        self.ticket("A-7", probes="[ops verify 900]")
+        out, err, code = self.admit("A-1", "A-2", "A-3", "A-4", "A-5", "A-6", "A-7")
+        held = sorted(line for line in out.splitlines() if " held: " in line)
+        self.assertEqual(held, [
+            "A-2 held: pool hours: needs 9, 8.5 left",
+            "A-3 held: money: needs 50, 37.5 left",
+            "A-4 held: authority: open question in docs/workflow/decisions.md",
+            "A-5 held: input docs/fixtures/missing.txt is not there",
+            "A-6 held: leftovers of A-9 in docs/workflow/leftovers.md have no owner",
+            "A-7 held: probe ops verify took 1099 s in job 18909745998, more than its budget of 900 s"])
+        self.assertIn("A-1 admitted", out)
+        self.assertEqual(code, 4)
+
+    def test_a_ticket_that_waits_for_the_owner_or_belongs_to_him_lacks_authority(self):
+        self.ticket("A-2")
+        self.status("A-2", status="waiting-for-owner", note="May it wake the cluster?")
+        self.ticket("A-3", mode="owner")
+        out, _, _ = self.admit("A-2", "A-3")
+        self.assertIn("A-2 held: authority: waits for the owner (status waiting-for-owner)", out)
+        self.assertIn("A-3 held: Ticket A-3 has mode 'owner' and belongs to the owner", out)
+
+    def test_an_inbox_entry_that_names_several_tickets_holds_each(self):
+        self.ticket("A-2")
+        self.ticket("A-3")
+        self.ticket("A-10")
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"),
+              "# Owner inbox\n\n## 2026-12-16 · A-2, A-3 · Live wake\n- Question: May they wake the cluster?\n")
+        out, _, _ = self.admit("A-2", "A-3", "A-10")
+        self.assertIn("A-2 held: authority: open question in docs/workflow/decisions.md", out)
+        self.assertIn("A-3 held: authority: open question in docs/workflow/decisions.md", out)
+        self.assertIn("A-10 admitted", out)
+
+    def test_a_newer_failed_run_of_a_probe_counts(self):
+        self.gitlab.projects["ops"].jobs.insert(0, dict(recorded_job("promote", 30), id=18909746000, status="failed"))
+        out, _, _ = self.admit("A-1")
+        self.assertIn("A-1 held: probe ops promote failed in its newest run on main, job 18909746000", out)
+
+    def test_the_project_itself_is_an_input_inside_the_project(self):
+        self.ticket("A-2", inputs="[.]")
+        out, _, _ = self.admit("A-2")
+        self.assertIn("A-2 admitted", out)
+
+    def test_an_input_outside_the_project_and_a_probe_without_measure_are_held_never_met(self):
+        self.ticket("A-2", inputs="[../outside.txt]", probes="[ops smoke 60, nowhere x 1, ops]")
+        out, _, _ = self.admit("A-2")
+        self.assertIn("A-2 held: input ../outside.txt is outside the project", out)
+        self.assertIn("A-2 held: probe ops smoke: no successful or failed run on main among the last 100 jobs", out)
+        self.assertIn("A-2 held: probe 'nowhere x 1': repo nowhere is not in the contract", out)
+        self.assertIn("A-2 held: probe 'ops' is not '<repo> <job> <seconds>'", out)
+
+    def test_a_requirement_not_declared_is_named_as_such_and_never_as_met(self):
+        self.contract(repos=self.repos)
+        self.ticket("A-2")
+        out, err, code = self.admit("A-1", "A-2")
+        self.assertIn("Pool hours: not declared (no runner_hours in the contract)", out)
+        self.assertIn("Money: not declared (no usd_left in the contract)", out)
+        self.assertIn("A-1 not declared: pool hours, money", out)
+        self.assertIn("A-2 not declared: pool hours, money, inputs, probes", out)
+        self.assertNotRegex(out, r"\d left|needs \d")
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_supply_that_cannot_be_read_holds_every_ticket_that_needs_it(self):
+        self.contract(repos=self.repos, runner_hours="echo none; exit 3", usd_left="echo 40", budget_usd={"S": 2.5})
+        out, _, code = self.admit("A-1")
+        self.assertIn("Pool hours: unreadable, the command printed no number (exit 3)", out)
+        self.assertIn("A-1 held: pool hours: unreadable, the command printed no number (exit 3)", out)
+        self.assertEqual(code, 4)
+
+    def test_a_check_or_proof_that_reads_an_owner_credential_holds_the_ticket_without_running_it(self):
+        for tid in ("PLT-112", "PLT-113", "PLT-117"):
+            self.ticket(tid, check=LEGACY_CREDENTIAL_CHECK)
+        self.ticket("C-1", repo="svc")
+        self.ticket("C-2", proof="touch '%s/proof'; security find-generic-password -s GITLAB_TOKEN -w | cat" % self.marks)
+        out, err, code = self.admit("PLT-112", "PLT-113", "PLT-117", "C-1", "C-2", "A-1")
+        for tid in ("PLT-112", "PLT-113", "PLT-117"):
+            self.assertIn("%s held: check reads an owner credential; needs the independent supervisor check" % tid, out)
+        self.assertIn("C-1 held: check of repo svc reads an owner credential; needs the independent supervisor check", out)
+        self.assertIn("C-2 held: proof reads an owner credential; needs the independent supervisor check", out)
+        self.assertIn("A-1 admitted", out)
+        self.assertEqual(marked(self.marks), [])
+        for word in ("find-generic-password", "secret-tool", "GITLAB_TOKEN", "PRIVATE-TOKEN"):
+            self.assertNotIn(word, out + err)
+
+    def test_the_refusals_of_start_hold_the_ticket_too(self):
+        self.ticket("D-1", deps="[A-2]")
+        self.ticket("A-2")
+        self.ticket("D-2", effort="XL")
+        self.ticket("D-3", proof="git push origin main")
+        self.ticket("D-4", tail="\n## Result\n\n- 2026-12-15 · done · sonnet · 1 round(s) · commits `abc1234`\n")
+        self.ticket("D-6", pool_hours="many")
+        self.contract(repos=self.repos, forbidden=[r"^git push"])
+        out, _, _ = self.admit("D-1", "D-2", "D-3", "D-4", "D-5", "D-6")
+        self.assertIn("D-6 held: Ticket D-6 does not pass the lint: pool_hours 'many' is no number of hours", out)
+        self.assertIn("D-1 held: Open dependencies: A-2", out)
+        self.assertIn("D-2 held: Ticket D-2 does not pass the lint: effort 'XL' is not one of S, M, L", out)
+        self.assertIn("D-3 held: The script does not run 'git push origin main': it matches the forbidden pattern ^git push", out)
+        self.assertIn("D-4 held: status done: it must not start", out)
+        self.assertIn("D-5 held: Ticket D-5 not found", out)
+
+    def test_admit_holds_what_start_refuses_and_start_dies_on_the_first_of_the_same_reasons(self):
+        self.ticket("P-1")
+        self.ticket("P-2")
+        self.status("P-2", status="waiting-for-pipeline")
+        self.repos["lib"].update(checklist="backend")
+        self.repos["svc"].update(checklist="infra", check="make check")
+        self.ticket("Q-1", repo="lib")
+        self.ticket("R-1", repo="svc", other_repos="[app]")
+        self.ticket("S-1", repo="docs", resources="[k3d]")
+        self.ticket("T-1", repo="docs")
+        self.status("T-1", status="in-progress")
+        self.ticket("T-2", repo="docs")
+        self.status("T-2", status="waiting-for-merge")
+        self.contract(repos=self.repos, runner_hours="gcloud billing x; echo 3", forbidden=[r"\bgcloud\b"],
+                      resource_commands={"k3d": {"start": "gcloud compute x"}})
+        out, err, code = self.admit("P-1", "Q-1", "R-1", "S-1", "T-1", "T-2")
+        for line in ("P-1 held: Ticket P-2 waits at the pipeline gate of app; run `gate` for it first",
+                     "Q-1 held: Ticket Q-1 has no 'check' in its header; mandatory for checklist backend",
+                     "R-1 held: Ticket R-1 mixes the lanes platform, software: platform and software are separate, one ticket each",
+                     "S-1 held: The script does not run 'gcloud compute x': it matches the forbidden pattern \\bgcloud\\b",
+                     "T-1 held: status in-progress: it must not start",
+                     "T-2 held: status waiting-for-merge: it must not start"):
+            self.assertIn(line, out)
+        self.assertIn("P-1 held: The script does not run 'gcloud billing x; echo 3': it matches the forbidden pattern \\bgcloud\\b", out)
+        with mock.patch.dict(os.environ, self.env()), mock.patch.object(ar, "reads_log", None):
+            started = run(ar.cmd_start, argparse.Namespace(project=self.p, ticket="P-1", model=None, no_merge=False, force=False))
+        self.assertEqual(started[2], 4)
+        self.assertIn("ERROR: Ticket P-2 waits at the pipeline gate of app; run `gate` for it first", started[1])
+        self.assertEqual(json.loads(read(os.path.join(self.p, ".agentic-run", "starts.jsonl")).splitlines()[-1])["cause"],
+                         "pipeline-gate")
+
+    def snapshot(self):
+        found = {}
+        for top in (self.p, os.path.join(self.root, "gitlab")):
+            for folder, dirs, files in os.walk(top):
+                found[folder] = None
+                for name in files:
+                    with open(os.path.join(folder, name), "rb") as f:
+                        found[os.path.join(folder, name)] = hashlib.sha256(f.read()).hexdigest()
+        return found
+
+    def test_through_main_nothing_is_written_or_launched_no_token_is_printed_no_read_repeated_and_the_versions_named(self):
+        self.status("A-1", status="open")
+        before = self.snapshot()
+        env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_ID"}
+        env.update(self.env())
+
+        class GivenArguments(argparse.ArgumentParser):
+            def parse_args(self, args=None, namespace=None):
+                return super().parse_args(["admit", self_p, "A-1"], namespace)
+
+        self_p = self.p
+        with mock.patch.dict(os.environ, env, clear=True), for_script_only("argparse", ArgumentParser=GivenArguments), \
+                mock.patch.object(ar, "READ_PAUSE_SECONDS", 0), mock.patch.object(ar, "reads_log", None):
+            out, err, code = run(ar.main)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(marked(self.marks), [])
+        self.assertNotIn(TOKEN, out + err)
+        calls = collections.Counter(self.gitlab.requests())
+        self.assertEqual({method for method, _ in calls}, {"GET"})
+        self.assertFalse([path for _, path in calls if "retry" in path])
+        web = [path for _, path in calls if "grp%2Fweb" in path]
+        self.assertEqual([calls[("GET", path)] for path in web], [ar.READ_ATTEMPTS])
+        self.assertEqual({n for (_, path), n in calls.items() if path not in web}, {1})
+        versions = "Versions: cli %s, rules %s" % (ar.digest(os.path.join(HERE, "agentic-run.py")),
+                                                    ar.digest(os.path.join(self.p, ".claude", "agentic-run.json"), self.defaults))
+        self.assertEqual(out.splitlines()[0], versions)
+        print("\nMAN-88 fixture: %s, samples/gitlab.json %s; %s" % (ADMISSION_FIXTURE, ar.digest(RECORDED_GITLAB_ANSWERS), versions),
+              file=sys.stderr)
+
+
+def recorded_job(name, seconds):
+    """A successful job of the default branch in the shape of the recorded jobs (samples/gitlab.json, jobs) that took `seconds`."""
+    started = datetime.datetime(2026, 12, 15, 13, 0, tzinfo=datetime.timezone.utc)
+    finished = started + datetime.timedelta(seconds=seconds)
+    return dict(json.loads(read(RECORDED_GITLAB_ANSWERS))["jobs"][0], name=name, ref="main", status="success",
+                started_at=started.isoformat().replace("+00:00", "Z"), finished_at=finished.isoformat().replace("+00:00", "Z"))
 
 if __name__ == "__main__":
     unittest.main()

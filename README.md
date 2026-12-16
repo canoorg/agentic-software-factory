@@ -69,12 +69,13 @@ Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skil
 | `agentic-worker`, `agentic-acceptance`, `agentic-reviewer` (agents) | Implement, check the acceptance of, and review one ticket; started only by the script |
 | `agentic-qa` (agent) | Tests one scope of user stories against a running system as a QA engineer and writes `qa.json`; started only by `ar qa`, only where the contract says `qa: batch`, on a Claude model (a Codex session has no network), with no shell and only a list of tools |
 | `agentic-diagnose` (agent) | Finds why the environment is red, read-only |
+| `agentic-failed-job` | Finds the earliest failing step of one failed job and the assumption that changed, from its log, before a retry |
 | `agentic-watchdog` | Wakes the master after a usage limit paused it |
 | `agentic-milestone-review` | Reviews a finished milestone with the owner: decisions, fix tickets, findings, costs |
 | `agentic-milestone-close` | The end sitting of a milestone: acceptance file, owner's steps, hand-over, clean-up |
 | `agentic-test-driven-development`, `agentic-systematic-debugging`, `agentic-verification-before-completion` | Working rules the checklists switch on in ticket sessions |
 | `agentic-audit` | Read-only audit of a whole repo against `PRINCIPLES.md`: ranked findings, no changes, no tickets |
-| `adr` | Writes or reviews Architecture Decision Records |
+| `agentic-adr` | Writes or reviews Architecture Decision Records |
 | `agentic-install` | Installs this repo at `~/.claude` and proves it |
 
 Order in a project: `agentic-requirements-analyzer` → `agentic-spec-master` (with `agentic-spec-reviewer`) → `agentic-create` → `agentic-master` with `agentic-run` → `agentic-milestone-review` → `agentic-milestone-close`. `agentic-master-shell` runs once per project, before its first ticket.
@@ -114,7 +115,7 @@ The `.gitignore` is a whitelist: a file is tracked only when it names it. Everyt
 | | Global | Project |
 |---|---|---|
 | File | `~/.claude/agentic-run.defaults.json` | `<project>/.claude/agentic-run.json` |
-| Holds | `tools`, `services`, `main_branch`, `parallel`, `forbidden`, `preflight`, `checklists`, `providers`, `models`, `budget_usd`, `overrun_factor` (first values of a trial) | `tickets`, `decisions`, `repos` (`path`, `check`, `checklist`, `push_url`), optionally `main_branch`, `resource_commands`, `proof_setup` |
+| Holds | `tools`, `services`, `main_branch`, `parallel`, `forbidden`, `preflight`, `checklists`, `providers`, `models`, `budget_usd`, `overrun_factor` (first values of a trial) | `tickets`, `decisions`, `repos` (`path`, `check`, `checklist`, `push_url`), optionally `main_branch`, `resource_commands`, `proof_setup`, `runner_hours` and `usd_left` (read by `ar admit`) |
 
 The project contract wins; a default applies where the project leaves the key out, except `tools` (union), `services` (merged by name, project wins) and `checklists` (filled per repo). Formats: [`skills/agentic-run/agentic-ticket-format.md`](skills/agentic-run/agentic-ticket-format.md).
 
@@ -131,6 +132,7 @@ python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
 python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
 python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
+python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py
 ```
 
 The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.

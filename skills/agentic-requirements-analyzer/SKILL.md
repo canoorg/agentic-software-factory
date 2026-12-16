@@ -22,7 +22,7 @@ For each requirement propose its kind with one line of reason; he confirms or ch
 | bug fix | a fix ticket with its red evidence |
 | feature | user stories, then tickets, or a spec for a milestone |
 | refactoring | tickets that change no behaviour |
-| architecture | an ADR (skill `adr`), then tickets |
+| architecture | an ADR (skill `agentic-adr`), then tickets |
 | security | containment first when a secret or a system is exposed, then tickets |
 | analysis | a read-only subagent and a short-lived report |
 
@@ -77,7 +77,7 @@ Name the next skill per record and why, in one line:
 
 - one or a few tickets: `agentic-create`;
 - a milestone (several lanes or epics, an owner decision of scope, a cost model): `agentic-spec-master`;
-- architecture: an ADR (skill `adr`) first;
+- architecture: an ADR (skill `agentic-adr`) first;
 - analysis: a read-only subagent with the question, the time box and the form of the result;
 - a secret or a system exposed: containment first (what is exposed, where it is now, rotation or closing on the owner's word), then the fix.
 

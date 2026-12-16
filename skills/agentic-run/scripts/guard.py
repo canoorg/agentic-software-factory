@@ -80,6 +80,9 @@ SHELLS = {"bash", "sh", "zsh", "dash", "eval"}
 HEADER_STAGE = ["sed", "s/^/PRIVATE-TOKEN: /"]
 CURL_RESPONSE_TO_FILE = re.compile(r"\s\d?>{1,2}\s*[^\s|;&]+")
 TOKEN_ARGUMENT = re.compile(r"private[-_]token", re.I)
+AUTHORIZATION = re.compile(r"authorization\s*:", re.I)
+TOKEN_WORD = re.compile(r"\b%s\b" % re.escape(KEYCHAIN_SERVICE))
+CREDENTIAL_FILE = re.compile(r"(?<![\w.-])\.(?:netrc|git-credentials)\b")
 URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*")
 HTTPS_HOST = re.compile(r"https://([A-Za-z0-9.-]+)(?::[0-9]+)?(?:[/?#]|$)")
 SUBSTITUTION_PLACEHOLDER = "@"
@@ -232,11 +235,15 @@ def keychain_call_in(segment):
         KEYCHAIN_PROGRAM.match(call) and KEYCHAIN_CALL.search(call) for call in (" ".join([os.path.basename(t.lstrip("({"))] + tokens[i + 1:]) for i, t in enumerate(tokens)))
 
 
+def mentions_only(program):
+    """True for a program that only searches or shows text, or records a message: a word it holds is no call."""
+    return any(program[:len(start)] == start for start in TEXT_PROGRAMS)
+
+
 def names_secret_service(segment):
     """How often the segment names a client of the Secret Service, quotes dropped; a search, a listing of a file and a
     commit message only hold the word."""
-    program = program_of(segment)
-    if any(program[:len(start)] == start for start in TEXT_PROGRAMS):
+    if mentions_only(program_of(segment)):
         return 0
     return len(SECRET_SERVICE_CLIENT.findall(QUOTING.sub("", segment)))
 
@@ -325,6 +332,28 @@ def qa_refusal(tool, tool_input, command, environ=os.environ):
             if len(f.readlines()) > int(environ["AGENTIC_RUN_QA_ACTIONS"]):
                 return "the budget of browser actions is spent: write qa.json now and stop"
     return None
+
+
+def reads_owner_credential(command):
+    """True when a segment of the command, as written or with its wrappers dropped, calls a secret store of the owner (the
+    Keychain, a client of the Secret Service), the login of glab or of git, a credential file, names the GitLab token as
+    a word, or hands curl a private token or an authorization header. A literal scan of both variants of the command, as
+    token_misuse holds them: it runs nothing and cannot see what a program it calls reads."""
+    for variant in dict.fromkeys((command, join_continuations(command))):
+        for segment in TOKEN_SPLIT.split(variant)[0::2]:
+            if any(segment_reads_credential(segment, program_of(form)) for form in forms(segment.strip()) if form):
+                return True
+    return False
+
+
+def segment_reads_credential(segment, program):
+    if program[:1] in (["security"], ["secret-tool"]) or program[:2] in (["glab", "auth"], ["git", "credential"]):
+        return True
+    if program[:1] in (["curl"], ["wget"]) and (TOKEN_ARGUMENT.search(segment) or AUTHORIZATION.search(segment)):
+        return True
+    if mentions_only(program):
+        return bool(CREDENTIAL_FILE.search(segment))
+    return bool(names_secret_service(segment) or TOKEN_WORD.search(segment) or CREDENTIAL_FILE.search(segment))
 
 
 def main():

@@ -14,7 +14,6 @@
 /agents/impeccable-*
 !/skills/
 /skills/*
-!/skills/adr/
 !/skills/agentic-run/
 !/skills/agentic-create/
 !/skills/agentic-audit/
@@ -25,10 +24,12 @@
 !/skills/agentic-master-shell/
 !/skills/agentic-milestone-review/
 !/skills/agentic-watchdog/
+!/skills/agentic-failed-job/
 !/skills/agentic-install/
 !/skills/agentic-milestone-close/
 !/skills/agentic-requirements-analyzer/
 !/skills/agentic-spec-master/
+!/skills/agentic-adr/
 __pycache__/
 *.pyc
 .DS_Store

@@ -898,5 +898,27 @@
     "inherited": false
    }
   }
- }
+ },
+ "compare_source": "Repositories API | GitLab Docs, https://docs.gitlab.com/api/repositories/, read on 2026-12-16 for MAN-88: the example response of 'GET /projects/:id/repository/compare', trimmed to the keys named here; `straight` true compares from..to instead of the merge base. The page does not say in which order `commits` stands. Not a recorded answer.",
+ "compare": {
+  "commit": {
+   "id": "12d65c8dd2b2676fa3ac47d955accc085a37a9c1",
+   "short_id": "12d65c8dd2b",
+   "title": "JS fix",
+   "created_at": "2014-02-27T10:27:00+02:00"
+  },
+  "commits": [
+   {
+    "id": "12d65c8dd2b2676fa3ac47d955accc085a37a9c1",
+    "short_id": "12d65c8dd2b",
+    "title": "JS fix",
+    "created_at": "2014-02-27T10:27:00+02:00"
+   }
+  ],
+  "diffs": [],
+  "compare_timeout": false,
+  "compare_same_ref": false,
+  "web_url": "https://gitlab.example.com/janedoe/gitlab-foss/-/compare/ae73cb07c9eeaf35924a10f713b364d32b2dd34f...0b4bc9a49b562e85de7cc9e834518ea6828729b9"
+ },
+ "project_jobs_source": "Jobs API | GitLab Docs, https://docs.gitlab.com/api/jobs/, read on 2026-12-16 for MAN-88: 'List project jobs' (GET /projects/:id/jobs), `scope` a status or an array of them, 'Jobs are returned by ID in descending order', 20 per page by default; each job carries name, ref, status, started_at, finished_at and duration as the recorded jobs above. Not a recorded answer."
 }
