@@ -1989,6 +1989,10 @@ if agent == "agentic-worker" and mode == "limit":  # the CLI answers a session t
     print(json.dumps({"is_error": True, "num_turns": 1, "total_cost_usd": 0, "session_id": "s", "modelUsage": {},
                       "usage": {"input_tokens": 0, "output_tokens": 0}, "result": os.environ["FAKE_LIMIT"]}))
     sys.exit(0)
+if agent == "agentic-worker" and mode == "dies":
+    print("the last line it wrote", flush=True)
+    print("out of memory", file=sys.stderr, flush=True)
+    os.kill(os.getpid(), 9)
 if agent != "agentic-worker" and os.environ.get("FAKE_LATER_CHECK_ABORTS") and os.path.exists(os.path.join(run, "acceptance-r1.json")):
     print(json.dumps({"is_error": True, "num_turns": 1, "total_cost_usd": 0.25, "session_id": "s", "modelUsage": {},
                       "usage": {"input_tokens": 0, "output_tokens": 0}, "result": os.environ["FAKE_LATER_CHECK_ABORTS"]}))
@@ -2023,10 +2027,13 @@ elif agent == "agentic-worker":
     for name, path in re.findall(r"^- ([^:\s]+): (\S+), base commit", a[a.index("-p") + 1], re.M):
         files = json.loads(os.environ.get("FAKE_COMMIT_FILES", "{}")).get(name, {})
         for file, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(path, file)), exist_ok=True)
             open(os.path.join(path, file), "w").write(text)
         if files:
             git("-C", path, "add", "-A")
             git("-C", path, "commit", "-q", "-m", "A-1: files")
+            if os.environ.get("FAKE_PUSH_TICKET_BRANCH") and path != os.getcwd():
+                git("-C", path, "push", "-q", "origin", "HEAD:refs/heads/" + git("-C", path, "rev-parse", "--abbrev-ref", "HEAD"))
     for other in (worktrees()[1:] if os.environ.get("FAKE_ALL_REPOS") else []):
         if not os.path.exists(os.path.join(other, "built.txt")):
             open(os.path.join(other, "built.txt"), "w").write(other + "\n")
@@ -2100,6 +2107,17 @@ class Start(Case):
         fake = write(os.path.join(bin_dir, "claude"), FAKE_CLAUDE.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
         self.path_env = bin_dir + os.pathsep + os.environ["PATH"]
+
+    def test_a_session_that_ends_without_a_result_leaves_its_end_and_the_abort_line_hides_no_cost(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, preflight=True)
+        commit_all(self.p, "preflight on")
+        out, err, code = self.start("dies")
+        self.assertEqual(code, 5, out + err)
+        self.assertIn("worker of round 1 ended without a result, killed by signal 9; its last output is in died-worker-r1.txt", out)
+        self.assertIn("turns 2, 0 min, $0.50 recorded, some cost not reported", out)
+        died = read(os.path.join(self.run_dir, "died-worker-r1.txt"))
+        self.assertIn("the last line it wrote", died)
+        self.assertIn("out of memory", died)
 
     def start(self, mode, ticket="A-1", no_merge=False, **caller_env):
         """Nothing of the environment of the caller leaks in but `caller_env`."""
@@ -3218,6 +3236,19 @@ class PipelineGate(Case):
         out, err, code = self.gate(*green, app_jobs=[job("apply", "success"), job("plan-after-apply", "success", **later)])
         self.assertEqual(code, 0, out + err)
 
+    def test_a_red_pipeline_of_the_merged_commit_stays_red_when_a_later_commit_holding_it_is_green(self):
+        self.contract(repos=dict(self.repos, app=dict(self.repos["app"], merge="request")))
+        merged = git(self.p, "rev-parse", "HEAD")
+        git(self.p, "commit", "-q", "--allow-empty", "-m", "Fix: green again")
+        git(self.p, "update-ref", "refs/remotes/origin/main", "HEAD")
+        merges = {"app": {"reviewed": merged, "merged": merged}}
+        for landed, expected in (("failed", (3, "failed")), ("success", (0, "done"))):
+            self.status("A-1", status="waiting-for-pipeline", date=TODAY, model="opus", rounds="2",
+                        commit=" ".join(self.commits), note="built it", merges=merges)
+            out, err, code = self.gate([pipeline(landed, 11)], [pipeline("success", 12)])
+            self.assertEqual((code, self.state()), expected, out + err)
+            self.assertTrue(all("sha=%s&" % merged in call for call in self.pipeline_calls("grp%2Fapp")))
+
     def test_the_gate_of_a_merge_request_repo_judges_the_merged_commit_and_its_required_jobs(self):
         app = dict(self.repos["app"], merge="request", required_jobs=["apply", "plan-after-apply"])
         self.contract(repos=dict(self.repos, app=app))
@@ -4299,6 +4330,15 @@ class MergeRequest(Case):
         self.assertEqual((st["merges"]["app"]["reviewed"], st["merges"]["app"]["merged"]), (rebased, rebased))
         self.assertEqual(git(self.bare, "rev-parse", "main"), rebased)
 
+    def test_a_repo_that_only_carries_a_marker_for_another_repo_of_the_ticket_merges_before_it(self):
+        """The marker `.app/<slug>` names the ticket branch of app, which the merge of app deletes."""
+        self.contract(repos=self.more_repos("lib", "web"), merge_order=["app", "lib", "web"])
+        self.ticket("A-1", other_repos="[lib, web]")
+        out, err, code = self.start(FAKE_COMMIT_FILES=json.dumps({
+            "web": {".app/ticket-a-1": ""}, "lib": {".app/ticket-a-1": "", "change.txt": "own\n"}}))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([self.gitlab.project_of(c) for c in self.gitlab.calls if c["method"] == "PUT"], ["web", "app", "lib"])
+
     def test_the_lease_refuses_the_push_when_the_remote_branch_moved_and_the_ticket_fails_with_both_commits(self):
         self.land_on_main({"other.txt": "o\n"})
         out, err, code = self.start(fake=lambda g: setattr(g.projects["app"], "moves_after_open", True))
@@ -4980,7 +5020,7 @@ class MergeRequest(Case):
                         and not in_the_repo_without_hooks(call))
         self.assertEqual(around, [])
         self.assertEqual(sorted(name for name, call in calls if in_the_repo_without_hooks(call)),
-                         ["drop_branch", "remove_worktree", "worktree"])
+                         ["check_out", "drop_branch", "remove_worktree"])
 
     def test_every_call_to_a_remote_through_clean_git_names_its_timeout(self):
         tree = ast.parse(read(os.path.join(HERE, "agentic-run.py")))
@@ -6566,7 +6606,7 @@ class Guard(unittest.TestCase):
         key, header, url = "secret-tool lookup service GITLAB_TOKEN", self.HEADER, "https://gitlab.com/x"
         linux = self.enterContext(tempfile.TemporaryDirectory())
         for command in ("%s | %s | curl -sf -H @- %s" % (key, header, url), 'git commit -m "Read the token from libsecret"',
-                        "git log --grep=secret-tool", "grep -rn keyring src/", "cat docs/keyring.md"):
+                        "git log --grep=secret-tool", "git log -- docs/secret-tool.md", "grep -rn secret-tool .", "grep -rn keyring src/", "cat docs/keyring.md"):
             with self.subTest(command):
                 self.assertEqual(self.hook(command, path=linux).returncode, 0)
         for command in (key, "%s > /tmp/token" % key, "T=$(%s)" % key, "env %s | %s | curl -sf -H @- %s" % (key, header, url),
@@ -6587,7 +6627,7 @@ class Guard(unittest.TestCase):
         macos = self.enterContext(tempfile.TemporaryDirectory())
         write(os.path.join(macos, "security"), "")
         os.chmod(os.path.join(macos, "security"), 0o755)
-        for command in ("pip install keyring", "gpg --keyring ./k.gpg --list-keys", "echo $DBUS_SESSION_BUS_ADDRESS"):
+        for command in ("pip install keyring", "git add skills/secret-tool.md", "gpg --keyring ./k.gpg --list-keys", "echo $DBUS_SESSION_BUS_ADDRESS"):
             with self.subTest(command):
                 self.assertEqual(self.hook(command, path=macos).returncode, 0)
                 self.assertEqual(self.hook(command, path=os.path.join(macos, "absent")).returncode, 2)
