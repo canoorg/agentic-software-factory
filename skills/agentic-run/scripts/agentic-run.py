@@ -784,7 +784,8 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
 def commit_files(path, main, files, message):
     """Commits `files` of the checkout `path`, which stands on `main`, and stages them, as `git commit -- <files>` does:
     the commit made in a borrowed repo, the branch and the index entries moved through its view, so no hook, filter or
-    signing program a setting of the repo names runs. Nothing when the files hold what HEAD holds."""
+    signing program a setting of the repo names runs. Nothing when the files hold what HEAD holds, and nothing but an exit
+    when a name stands for another path, as a file that became a folder does."""
     def step(repo, *args, env=None):
         failed, out = clean_git(repo, *args, env=env)
         if failed:
@@ -799,6 +800,10 @@ def commit_files(path, main, files, message):
         tree = step(clean, "write-tree", env=staged)
         if tree == git(clean, "rev-parse", head + "^{tree}"):
             return
+        changed = step(clean, "diff-tree", "-r", "--no-renames", "--name-only", "-z", head, tree).split("\0")
+        others = set(filter(None, changed)) - {os.path.normpath(file.removeprefix(":(literal)")) for file in files}
+        if others:
+            die("Bookkeeping of %s not committed: %s was not named" % (path, ", ".join(sorted(others))))
         sha = step(clean, "commit-tree", tree, "-p", head, "-m", message, env=identity(path))
         unadopted = adopt(clean, path, sha)
         if unadopted:
@@ -1634,9 +1639,7 @@ def fill(clean, wt):
 def work_checkouts(run, wt_repos):
     """A checkout of every repo of the ticket under a new folder of the run, for one session of a worker in a sandbox. The
     worktrees of the ticket stay out of its reach, so what the checkers, the gate and the merge read or run is the commit,
-    whatever a process of the worker that runs on does in its own checkout. Those of an earlier session go first."""
-    for old in glob.glob(os.path.join(run, WORK + "*")):
-        drop_work(wt_repos, old)
+    whatever a process of the worker that runs on does in its own checkout."""
     root = os.path.realpath(tempfile.mkdtemp(prefix=WORK, dir=run))
     for name, _, wt in wt_repos:
         fresh = os.path.join(root, name)
@@ -1647,9 +1650,12 @@ def work_checkouts(run, wt_repos):
     return [(name, cfg, os.path.join(root, name)) for name, cfg, _ in wt_repos]
 
 
-def take_over(work, wt_repos, commit):
+def take_over(project, c, work, wt_repos, commit):
     """`commit` makes the commit of the ticket branch from the checkouts of the worker; the worktrees of the ticket then
-    take its files and the checkouts go."""
+    take its files and the checkouts go. ValueError before any commit when a worktree changed since the worker started."""
+    unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
+    if unsaved:
+        raise ValueError("Uncommitted changes appeared in the worktree of %s" % ", ".join(unsaved))
     try:
         commit()
     finally:
@@ -1659,6 +1665,11 @@ def take_over(work, wt_repos, commit):
             if failed:
                 die("The worktree of %s does not take the commit of the worker: %s" % (name, failed), 4, "worktree")
     drop_work(wt_repos, os.path.dirname(work[0][2]))
+
+
+def drop_old_work(run, wt_repos):
+    for root in glob.glob(os.path.join(run, WORK + "*")):
+        drop_work(wt_repos, root)
 
 
 def drop_work(wt_repos, root):
@@ -2320,11 +2331,12 @@ def start_ticket(a, ctx):
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
         work = wt_repos
+        drop_old_work(run, wt_repos)
         if session_provider(c, worker)[0] == "codex":
             unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
             if unsaved:
-                die("Uncommitted changes in %s: a Codex worker starts from the commit and would not see them; commit or drop "
-                    "them" % ", ".join(unsaved), 4, "repo-state", unsaved)
+                die("Uncommitted changes in %s: a Codex worker starts from the commit and would not see them. Commit "
+                    "them, or drop them when a run was killed while it took over a commit" % ", ".join(unsaved), 4, "repo-state", unsaved)
             work = work_checkouts(run, wt_repos)
             for (_, _, wt), (_, _, own) in zip(wt_repos, work):
                 prompt = prompt.replace(wt, own)
@@ -2339,9 +2351,9 @@ def start_ticket(a, ctx):
             from codex_worktree import finalize
 
             try:
-                take_over(work, wt_repos, lambda: finalize(work, project, t["id"], res, commit_files))
+                take_over(project, c, work, wt_repos, lambda: finalize(work, project, t["id"], res, commit_files))
             except ValueError as error:
-                why = "%s. The files of the worker stay in %s until the next start" % (error, os.path.dirname(work[0][2]))
+                why = "%s. The files of the worker stay in %s until the next start" % (str(error).rstrip("."), os.path.dirname(work[0][2]))
                 res = {"status": "blocked", "summary": why}
                 write_session_result(os.path.join(run, "result.json"), json.dumps(res, indent=2) + "\n")
                 write_session_result(os.path.join(run, "blocker.md"), why + "\n")
