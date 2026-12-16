@@ -5389,7 +5389,7 @@ def ticket_figures(project, t, state):
     for e in receipts(os.path.join(run, "sessions.jsonl")) or []:
         workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
         spent += e.get("usd") or 0
-        unreported = unreported or e.get("provider") == "codex" and e.get("usd") is None
+        unreported = unreported or "pause_minutes" not in e and e.get("usd") is None
     with open(t["path"], encoding="utf-8") as f:
         m = re.search(r"^## Result\n\n- .* · (\d+) min · (?:\$([\d.]+)(?: recorded, some cost )?)?(not reported)?$",
                       f.read(), re.M)

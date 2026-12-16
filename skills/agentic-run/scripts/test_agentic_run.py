@@ -6274,8 +6274,9 @@ class Report(Case):
             {"proof": "make p", "result": "failed", "date": TODAY, "minutes": 2.5},
             {"proof": "make p", "result": "passed", "date": TODAY}])
         write(os.path.join(self.p, ".agentic-run", "A-2", "sessions.jsonl"), "".join(j(e) + "\n" for e in (
-            {"role": "worker", "round": 1, "model": "sonnet"}, {"role": "review", "model": "opus"},
-            {"role": "worker", "round": 2, "model": "sonnet"}, {"role": "worker", "round": 3, "model": "opus"})) + "broken line\n")
+            {"role": "worker", "round": 1, "model": "sonnet", "usd": 0.5}, {"role": "review", "model": "opus", "usd": 1.0},
+            {"role": "worker", "round": 2, "model": "sonnet", "usd": 1.0},
+            {"role": "worker", "round": 3, "model": "opus", "usd": 1.0})) + "broken line\n")
         self.ticket("A-3")
         self.status("A-3", status="blocked", model="opus", rounds="1", usd=0.25, minutes=7)
         self.ticket("A-4", title="Fix: later")
