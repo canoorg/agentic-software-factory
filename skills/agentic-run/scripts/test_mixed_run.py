@@ -46,6 +46,8 @@ if role == "worker":
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _, path in repos:
         Path(path, "built.txt").write_text("built by codex\n")
+    if os.environ["FAKE_MODE"] == "codex-meanwhile":
+        Path(os.environ["FAKE_RUN"]).parent.joinpath("wt", "A-1", "app", "half.txt").write_text("half done\n")
     if os.environ["FAKE_MODE"] == "codex-undeclared":
         Path("undeclared.txt").write_text("x")
     answer = {"state": "Built.", "blocker": "", "result": {
@@ -141,6 +143,24 @@ class MixedProviders(CodexOnPath, test_agentic_run.Start):
         self.assertEqual(code, 4, out + err)
         self.assertIn("Uncommitted changes in app", out + err)
         self.assertEqual(read(os.path.join(worktree, "half.txt")), "half done\n")
+
+    def test_a_refused_start_keeps_the_files_an_earlier_codex_worker_left(self):
+        self.brief("Worker: gpt-worker high. Acceptance: haiku. Review: sonnet.")
+        self.start("codex-undeclared")
+        first, = self.rows("codex.jsonl")
+        write(os.path.join(self.p, ".agentic-run", "wt", "A-1", "app", "half.txt"), "half done\n")
+        out, err, code = self.start("codex")
+        self.assertEqual(code, 4, out + err)
+        self.assertTrue(os.path.exists(os.path.join(first["cwd"], "undeclared.txt")))
+
+    def test_changes_that_appear_in_the_worktree_while_a_codex_worker_runs_are_kept_and_nothing_is_committed(self):
+        self.brief("Worker: gpt-worker high. Acceptance: haiku. Review: sonnet.")
+        out, err, code = self.start("codex-meanwhile")
+        worktree = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("Uncommitted changes appeared in the worktree of app", read(os.path.join(self.run_dir, "blocker.md")))
+        self.assertEqual(read(os.path.join(worktree, "half.txt")), "half done\n")
+        self.assertEqual(git(self.p, "rev-parse", "ticket/A-1"), git(self.p, "rev-parse", "main"))
 
     def test_the_files_of_a_codex_worker_that_ends_blocked_stay_and_the_next_session_of_any_provider_starts_from_the_commit(self):
         self.brief("Worker: gpt-worker high. Acceptance: haiku. Review: sonnet.")
