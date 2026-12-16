@@ -20,7 +20,9 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 THIS_FILE = os.path.relpath(os.path.abspath(__file__), REPO)
 SKILL = "agentic-adr"
 FORMER = "adr"
-LEGACY_CALLER = re.compile("`%s`|(?<!\\.claude/)skills/%s\\b|^name: %s$|\\$%s\\b" % ((FORMER,) * 4), re.M)
+LEGACY_CALLER = re.compile(r"`%s`|\"%s\"|skills/%s\b|^name: %s$|\$%s\b|\bskill %s\b|\bSkill\(%s\)" % ((FORMER,) * 7), re.M)
+INSTALLER = "skills/agentic-install/SKILL.md"
+CLEAN_UP = "For the rename of the skill adr to agentic-adr:"
 LEFTOVERS = {".DS_Store": "", "__pycache__/x.pyc": "x"}
 
 
@@ -190,7 +192,7 @@ class SkillInventory(unittest.TestCase):
         shutil.rmtree(left)
         self.assert_found_once(home)
 
-    def test_the_sample_gets_the_same_next_number_and_valid_links_and_its_accepted_adr_stays_byte_identical_on_both_paths(self):
+    def test_the_rules_of_the_skill_are_the_same_on_both_paths_and_leave_an_accepted_adr_as_it_is(self):
         fresh, upgraded = self.clone("fresh-sample"), self.home_at_older("upgraded-sample")
         self.upgrade(upgraded)
         project = self.sample_project("project")
@@ -221,10 +223,23 @@ class SkillInventory(unittest.TestCase):
         self.assertEqual(tree_digest(os.path.join(project, "docs", "adr")), accepted)
         self.assertTrue(links_resolve(project))
 
+    def test_every_form_of_a_call_of_the_former_skill_is_found(self):
+        for call in ("the `adr` skill", '"skills": ["adr"]', "~/.claude/skills/adr/SKILL.md", "skills/adr", "name: adr", "$adr",
+                     "the skill adr", "Skill(adr)"):
+            with self.subTest(call=call):
+                self.assertRegex(call, LEGACY_CALLER)
+        for other in ("docs/adr/ADR-001-x.md", "the skill agentic-adr", "`agentic-adr`", "skills/agentic-adr"):
+            with self.subTest(other=other):
+                self.assertNotRegex(other, LEGACY_CALLER)
+
     def test_no_tracked_file_calls_the_former_skill(self):
-        callers = {name: LEGACY_CALLER.findall(read(os.path.join(REPO, name))) for name in repo_files()
-                   if name != THIS_FILE and not name.endswith(".pyc") and name != "LICENSE"
-                   and not os.path.dirname(name).endswith("scripts/samples")}
+        texts = {name: read(os.path.join(REPO, name)) for name in repo_files()
+                 if name != THIS_FILE and not name.endswith(".pyc") and name != "LICENSE"
+                 and not os.path.dirname(name).endswith("scripts/samples")}
+        self.assertEqual(texts[INSTALLER].count(CLEAN_UP), 1)
+        before, after = texts[INSTALLER].split(CLEAN_UP)
+        texts[INSTALLER] = before + after.partition("\n")[2]
+        callers = {name: LEGACY_CALLER.findall(text) for name, text in texts.items()}
         self.assertEqual({name: found for name, found in callers.items() if found}, {})
 
     def test_the_readme_names_the_skill_under_its_new_name(self):

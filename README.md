@@ -129,6 +129,7 @@ python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
 python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
 python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
+python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py
 ```
 
 The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.
