@@ -9,7 +9,7 @@ Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licens
 Required:
 
 - **Claude Code** (tested with 2.1.325), **Codex CLI 0.177.4** (pinned, the guard is proven with this version only), or both. Each uses the login the owner made with its own CLI; no API key is needed.
-- **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2. **curl 7.84 or newer** for the calls to GitLab.
+- **Git 2.40 or newer** (the merge step uses `git merge-tree --merge-base`; `ar check` reports an older one) and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2. **curl 7.84 or newer** for the calls to GitLab.
 - **macOS or Linux.** What differs is in the table under "Providers". The watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app, used on macOS; without it, and on Linux, the owner restarts a paused run (what a Linux watchdog would take: `skills/agentic-install/SKILL.md`, step 8).
 
 The author's choices, needed only by projects that use them:

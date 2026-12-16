@@ -849,6 +849,18 @@ class Check(Case):
         for what in ("Agent agentic-reviewer", "Tool no-such-tool-xyz", "Service Down"):
             self.assertIn(what, bad)
 
+    def test_a_git_older_than_2_40_is_missing_and_a_newer_one_ok(self):
+        self.contract()
+        self.ticket("A-1")
+        self.git_project()
+        shim = write(os.path.join(self.root, "bin", "git"), "#!/bin/sh\n[ \"$1\" = --version ] && { echo \"git version $FAKE_GIT\"; exit 0; }\n"
+                     "exec %s \"$@\"\n" % shutil.which("git"))
+        os.chmod(shim, 0o755)
+        for version, line in (("2.39.5", "MISSING   Git 2.40 or newer  git version 2.39.5"), ("2.40.0", "OK        Git 2.40 or newer")):
+            with mock.patch.dict(os.environ, {"PATH": os.path.dirname(shim) + os.pathsep + os.environ["PATH"], "FAKE_GIT": version}), \
+                    mock.patch.object(ar, "capacity", return_value=dict(CAP)):
+                self.assertIn(line, run(ar.cmd_check, argparse.Namespace(project=self.p))[0].splitlines())
+
     def test_dirty_repo_is_missing(self):
         """The owner inbox may be dirty."""
         self.contract()
