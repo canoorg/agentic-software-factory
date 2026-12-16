@@ -8615,10 +8615,10 @@ class QaFindings(QaCase):
 
     def test_the_report_counts_the_accepted_runs_only(self):
         write(os.path.join(self.p, ".agentic-run", "qa", "forged", "qa.json"), json.dumps(qa_verdict()))
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
         self.assertNotIn("QA forged", out)
         self.earlier()
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
         self.assertIn("QA earlier · ", out)
 
 
@@ -8713,7 +8713,7 @@ class QaOutcome(QaCase):
             qa_finding(id="F-1"), qa_finding(id="F-2", severity="major", fingerprint="b|b|b|b", becomes="test"),
             qa_finding(id="F-3", severity="minor", fingerprint="c|c|c|c", becomes="record"),
             qa_finding(id="F-4", severity="owner", fingerprint="d|d|d|d", becomes="owner")]), effort="high")
-        out, err, code = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))
+        out, err, code = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))
         line = [l for l in out.splitlines() if l.startswith("QA ")]
         self.assertEqual(len(line), 1, out)
         budget = self.verdict()["budget"]
@@ -8721,9 +8721,9 @@ class QaOutcome(QaCase):
                                   "1 became a ticket" % (TODAY, budget["minutes"]))
 
     def test_the_report_prints_an_unknown_cost_as_unknown_and_no_line_without_a_qa_run(self):
-        self.assertNotIn("\nQA ", run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0])
+        self.assertNotIn("\nQA ", run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0])
         self.qa("ok", fake={"FAKE_NO_COST": "1"})
-        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
         self.assertRegex(out, r"QA milestone · \S+ · resolved-sonnet · [\d.]+ min · unknown · ")
 
 
