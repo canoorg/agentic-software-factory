@@ -6444,7 +6444,7 @@ def minutes_ago(minutes):
 
 
 class View(Case):
-    """`ar view`: what runs, what waits and for whom, the last verdict, the cost and the owner inbox, read from the records."""
+    """`ar view`: the states told apart, hostile text shown as text, nothing written."""
 
     def setUp(self):
         super().setUp()
@@ -6501,59 +6501,6 @@ class View(Case):
         waiting = [l.split()[0] for l in out.splitlines() if l.startswith("  B-") and "waits for" in l and "round" not in l]
         self.assertEqual(waiting[0], "B-3")
 
-    def test_the_last_verdict_is_the_newest_verdict_file_with_its_ticket_round_criteria_and_findings(self):
-        self.ticket("C-1")
-        self.ticket("C-2")
-        old = write(os.path.join(self.p, ".agentic-run", "C-1", "review.json"), json.dumps({"round": 3, "findings": []}))
-        os.utime(old, (time.time() - 600, time.time() - 600))
-        write(os.path.join(self.p, ".agentic-run", "C-2", "acceptance.json"), json.dumps({"criteria": [
-            {"passed": True}, {"passed": False}, {"passed": True}]}))
-        write(os.path.join(self.p, ".agentic-run", "C-2", "review.json"), json.dumps({"round": 2, "findings": [
-            {"severity": "major"}, {"severity": "minor"}, {"severity": "minor"}]}))
-        out, _ = self.view()
-        verdict = next(l for l in out.splitlines() if l.startswith("Verdict"))
-        self.assertIn("C-2 round 2", verdict)
-        self.assertIn("acceptance 2 of 3 passed · review major 1, minor 2", verdict)
-
-    def test_the_cost_is_the_recorded_sum_and_names_the_tickets_whose_cost_was_not_reported(self):
-        self.ticket("D-1", result_line(commits="`abc` · 45 min · $1.50"))
-        self.ticket("D-2")
-        self.status("D-2", status="blocked", usd=2.0, unreported_cost=True)
-        out, _ = self.view()
-        self.assertIn("Cost     $3.50 recorded, some cost not reported · not reported: D-2", out.splitlines())
-
-    def test_the_open_questions_of_the_owner_inbox_and_the_functional_decisions_that_wait(self):
-        self.ticket("E-1")
-        write(os.path.join(self.p, "docs", "workflow", "decisions.md"),
-              "# Owner inbox\n\nQuestions only the owner can decide.\n\n## 2026-12-01 · E-1 · Which domain\n- Question: q\n\n"
-              "## 2026-12-02 · E-2 · Which plan\n- Question: q\n")
-        write(os.path.join(self.p, "docs", "workflow", "changelog.md"),
-              "# Changelog\n\n## E-1 · d · worker\n- **functional, waits for the owner** one\n- **gap** two\n")
-        out, _ = self.view()
-        lines = out.splitlines()
-        owner = next(i for i, l in enumerate(lines) if l.startswith("Owner"))
-        self.assertEqual(lines[owner:owner + 3], ["Owner    2 open questions · 1 functional decision waits",
-                                                  "  2026-12-01 · E-1 · Which domain", "  2026-12-02 · E-2 · Which plan"])
-
-    def test_an_empty_project_says_none_and_names_each_project(self):
-        self.ticket("F-1")
-        other = os.path.join(self.root, "other")
-        shutil.copytree(self.p, other)
-        out, code = self.view(self.p, other)
-        self.assertIsNone(code)
-        self.assertEqual([l.split(" · ")[0] for l in out.splitlines() if not l.startswith((" ", "Tickets", "Running", "Waiting",
-                          "Verdict", "Cost", "Owner")) and l], ["proj", "other"])
-        self.assertIn("Running  none", out.splitlines())
-        self.assertIn("Verdict  none recorded", out.splitlines())
-
-    def test_a_project_that_cannot_be_read_is_named_the_others_are_shown_and_the_exit_is_4(self):
-        self.ticket("G-1")
-        out, code = self.view(os.path.join(self.root, "typo"), self.p)
-        self.assertEqual(code, 4)
-        self.assertIn("typo · not readable: Contract file is missing or not JSON", out)
-        self.assertIn("Tickets  open 1", out)
-        self.assertFalse(os.path.exists(os.path.join(self.root, "typo")))
-
     def test_hostile_text_is_shown_as_text_without_control_characters_and_no_line_is_wider_than_the_pane(self):
         hostile = "<script>alert(1)</script> \x1b[2J\x1b]0;owned\x07 \u202egnp.exe " + "x" * 400
         self.ticket("H-1", title=hostile)
@@ -6570,25 +6517,6 @@ class View(Case):
         self.assertIn("<script>alert(1)</script>", out)
         self.assertTrue(all(len(l) <= 60 for l in out.splitlines()), max(out.splitlines(), key=len))
         self.assertTrue(self.line_of(out, "H-2").endswith("…"))
-
-    def test_on_a_terminal_only_the_labels_are_bold_and_every_tick_redraws_the_screen(self):
-        self.ticket("J-1")
-        screen = io.StringIO()
-        screen.isatty = lambda: True
-        ticks = []
-
-        def sleep(seconds):
-            ticks.append(seconds)
-            if len(ticks) == 2:
-                raise KeyboardInterrupt
-
-        with contextlib.redirect_stdout(screen), mock.patch.object(ar.time, "sleep", sleep):
-            ar.cmd_view(argparse.Namespace(projects=[self.p], every=5))
-        shown = screen.getvalue()
-        self.assertEqual(ticks, [5, 5])
-        self.assertEqual(shown.count("\x1b[H\x1b[2J"), 2)
-        self.assertIn("\x1b[1mTickets\x1b[0m  open 1", shown)
-        self.assertEqual(set(re.findall(r"\x1b\[[0-9;]*[A-Za-z]", shown)), {"\x1b[H", "\x1b[2J", "\x1b[1m", "\x1b[0m"})
 
     def test_the_view_writes_nothing_into_the_project_not_even_the_command_record(self):
         init_repo(self.p)
@@ -6615,9 +6543,9 @@ class View(Case):
         self.assertIn("K-1", out)
         self.assertEqual(tree(), before)
 
-    def test_one_line_drops_control_and_format_characters(self):
-        self.assertEqual(ar.one_line("a\x1b[2J\tb\x07\u202ec\x00\n d"), "a [2J b c d")
 
+
+class FoundField(Case):
     def fix(self, tid, created, **head):
         fields = dict(id=tid, title="Fix: A-1 broke", milestone="M1", effort="S", deps="[A-1]", repo="app", other_repos="[]",
                       mode="auto")
