@@ -8515,7 +8515,7 @@ class QaLines(QaCase):
             self.assertIn("findings[0].fingerprint", problems[0])
 
     def test_the_id_of_a_finding_is_f_and_a_number_so_it_carries_no_link_and_a_later_duplicate_can_name_it(self):
-        for bad in ("F 1", "[F-1](https://evil.example/x)", "www.evil.example", "F-", "F-1\n## x", "", None, 1):
+        for bad in ("F 1", "F-" + "1" * 5, "[F-1](https://evil.example/x)", "www.evil.example", "F-", "F-1\n## x", "", None, 1):
             problems = ar.qa_problems(one_finding_changed(id=bad))
             self.assertTrue(any("findings[0].id" in p for p in problems), (bad, problems))
 

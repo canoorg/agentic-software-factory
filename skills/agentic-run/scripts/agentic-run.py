@@ -1369,7 +1369,7 @@ QA_FINDING_FIELDS = ("id", "severity", "class", "story", "steps", "expected", "a
 QA_LINE_LIMIT = 500
 QA_FINGERPRINT = re.compile(r"(?!.*(?:://|(?i:www\.)))[\w./:#-]{1,60}(?:\|[\w./:#-]{1,60}){3}", re.ASCII)
 QA_DUPLICATE = re.compile(r"[\w+][\w.+-]*/[\w+][\w.-]*", re.ASCII)
-QA_FINDING_ID = re.compile(r"F-[0-9]+")
+QA_FINDING_ID = re.compile(r"F-[0-9]{1,4}")
 QA_STORY = re.compile(r"[A-Z]+-[0-9]+")
 QA_FINDING_LINES = ("expected", "actual", "oracle")
 QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
@@ -1444,7 +1444,7 @@ def qa_finding_problems(n, f, scope):
         return [where + " is not an object"]
     problems = [where + ".%s is missing" % key for key in QA_FINDING_FIELDS if key not in f]
     if "id" in f and not (isinstance(f["id"], str) and QA_FINDING_ID.fullmatch(f["id"])):
-        problems.append(where + ".id must be F- and a number")
+        problems.append(where + ".id must be F- and a number of at most four digits")
     for key in QA_FINDING_LINES:
         if key in f:
             problems += qa_line_problems(where + "." + key, f[key])
