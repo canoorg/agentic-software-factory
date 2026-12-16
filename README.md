@@ -74,7 +74,7 @@ Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skil
 | `agentic-milestone-close` | The end sitting of a milestone: acceptance file, owner's steps, hand-over, clean-up |
 | `agentic-test-driven-development`, `agentic-systematic-debugging`, `agentic-verification-before-completion` | Working rules the checklists switch on in ticket sessions |
 | `agentic-audit` | Read-only audit of a whole repo against `PRINCIPLES.md`: ranked findings, no changes, no tickets |
-| `adr` | Writes or reviews Architecture Decision Records |
+| `agentic-adr` | Writes or reviews Architecture Decision Records |
 | `agentic-install` | Installs this repo at `~/.claude` and proves it |
 
 Order in a project: `agentic-requirements-analyzer` → `agentic-spec-master` (with `agentic-spec-reviewer`) → `agentic-create` → `agentic-master` with `agentic-run` → `agentic-milestone-review` → `agentic-milestone-close`. `agentic-master-shell` runs once per project, before its first ticket.
@@ -130,6 +130,7 @@ python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
 python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
 python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
+python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py
 ```
 
 The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.

@@ -1,5 +1,5 @@
 ---
-name: adr
+name: agentic-adr
 description: Write or review Architecture Decision Records. Use when asked to add an ADR, change or extend a decision (always a new ADR), decide whether something deserves an ADR, or review an ADR set for non-decisions.
 ---
 
