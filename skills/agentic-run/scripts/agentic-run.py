@@ -2601,9 +2601,9 @@ def gitlab_read(url, retry_minutes=GITLAB_RETRY_MINUTES):
         if r.returncode in (0, CURL_TIMEOUT):
             unanswered, pause = unanswered + 1, READ_PAUSE_SECONDS
             if unanswered >= READ_ATTEMPTS:
-                die("GitLab call failed (%s): %s" % (url, failure[:300]), 1)
+                die("GitLab call failed (%s): %s" % (url, failure[:300]), 1, "" if r.returncode == 0 else "no-answer")
         elif time.time() >= deadline:
-            die("GitLab call failed for %d min (%s): %s" % (retry_minutes, url, failure[:300]), 1, "no-connection")
+            die("GitLab call failed for %d min (%s): %s" % (retry_minutes, url, failure[:300]), 1, "no-answer")
         print("GitLab read failed, again in %d s: %s" % (pause, failure[:300]), file=sys.stderr, flush=True)
         time.sleep(pause)
 
@@ -4320,27 +4320,27 @@ def digest(*paths):
 
 
 def read_now(url):
-    """A read of the preflight: one without a connection ends at once (cause no-connection) instead of being asked again
+    """A read of the preflight: one without a connection ends at once (cause no-answer) instead of being asked again
     for GITLAB_RETRY_MINUTES; the bounded repetition of a timeout or a 5xx stays."""
     return gitlab_get(url, 0)
 
 
 def default_branches(c, main):
-    """(text, hold) of the default branch of every repo of the contract, and the state of the first one read without a
-    connection, or None: the repos after it are not asked."""
+    """(text, hold) of the default branch of every repo of the contract, and the state of the first one GitLab gave
+    no answer for, or None: the repos after it are not asked."""
     states, offline = {}, None
     for name, cfg in c["repos"].items():
         try:
             states[name] = offline or default_branch_state(name, cfg, main)
         except Refused as e:
-            offline = states[name] = ("API unavailable (no connection: %s)" % e, "unknown")
+            offline = states[name] = ("API unavailable (no answer: %s)" % e, "unknown")
     return states, offline
 
 
 def default_branch_state(name, cfg, main):
     """(text, hold) of the default branch of a repo: hold None when it admits, 'red' for a failed pipeline (a fix ticket is
     not held by it, as in the merge step), 'unknown' when the state cannot be shown or the merge step would wait for a
-    pipeline that does not run. Refused only for a read without a connection."""
+    pipeline that does not run. Refused only for a read without an answer."""
     if cfg.get("pipeline", True) is False:
         return "no pipeline (contract)", None
     problem = gitlab_api_problem(name, cfg)
@@ -4349,7 +4349,7 @@ def default_branch_state(name, cfg, main):
     try:
         return branch_verdict(gitlab_api(name, cfg), cfg, main)
     except Refused as e:
-        if e.cause == "no-connection":
+        if e.cause == "no-answer":
             raise
         return "API unavailable (%s)" % e, "unknown"
 
@@ -4425,7 +4425,7 @@ def start_reasons(t, ctx):
     refusals = list(ticket_refusals(ctx.c, ctx.ts, ctx.state, t)) + list(run_refusals(ctx.project, ctx.c, t, None))
     reasons = [message.replace(":\n  ", ": ").replace("\n  ", "; ") for message, _, _ in refusals]
     status = status_of(ctx.state, t["id"])
-    return reasons + (["status %s: start begins no new run" % status] if status in NO_NEW_RUN else [])
+    return reasons + (["status %s: it must not start" % status] if status in NO_NEW_RUN else [])
 
 
 def repo_reasons(t, ctx):
