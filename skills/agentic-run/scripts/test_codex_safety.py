@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location('runner', HERE / 'agentic-run.py')
@@ -74,6 +75,20 @@ class Commit(unittest.TestCase):
         (self.wt / 'file[1]').unlink()
         self.finish([{'repo': 'app', 'paths': ['file[1]']}])
         self.assertEqual(self.git('ls-tree', '--name-only', 'ticket/A-1'), 'change.txt')
+
+    def test_a_declared_file_that_became_a_folder_after_the_check_is_not_committed(self):
+        import codex_worktree
+        verify = codex_worktree.verify
+
+        def swapped_after(*args):
+            verify(*args)
+            (self.wt / 'change.txt').unlink()
+            (self.wt / 'change.txt').mkdir()
+            (self.wt / 'change.txt/undeclared.txt').write_text('x')
+        with mock.patch.object(codex_worktree, 'verify', swapped_after), self.assertRaises(SystemExit) as stopped:
+            self.finish([{'repo': 'app', 'paths': ['change.txt']}])
+        self.assertIn('change.txt/undeclared.txt was not named', str(stopped.exception))
+        self.assertEqual(self.git('rev-parse', 'ticket/A-1'), self.git('rev-parse', 'main'))
 
     def test_only_ticket_branch_changes_and_index_is_clean(self):
         self.finish([{'repo': 'app', 'paths': ['change.txt']}])
