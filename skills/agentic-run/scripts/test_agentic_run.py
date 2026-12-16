@@ -2678,8 +2678,12 @@ class Start(Case):
             {"time": at("0%d:00" % n), "ticket": "Z-%d" % n, "outcome": "started", "cause": "passed", "named": [],
              "version": COUNTED}) + "\n" for n in range(1, 6)))
         for n in range(1, 6):
+            self.ticket("Z-%d" % n, result_line(date=TODAY))
             write(os.path.join(self.p, ".agentic-run", "Z-%d" % n, "sessions.jsonl"),
                   json.dumps({"role": "worker", "round": 1, "effort": "high", "start": at("01:00")}) + "\n")
+        commit_all(self.p, "five completed tickets")
+        report = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
+        self.assertIn(" estimate c0ffee000001/claude/S: Z-1 rejected, incomplete sample", report)
         out, err, code = self.start("ok")
         self.assertEqual(code, 0, out + err)
         self.assertEqual(out.splitlines()[0], "TICKET A-1: DONE (done)")
