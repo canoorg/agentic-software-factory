@@ -66,6 +66,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codex_session  # noqa: E402
 from guard import blocked  # noqa: E402  the same matching as the hook of the sessions
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
+from sandbox_processes import end_processes  # noqa: E402
 
 HOME = os.path.expanduser("~")
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1403,7 +1404,7 @@ class Sessions:
     def start_codex(self, cli, prompt, agent, model, effort, role, env):
         from codex_guard import configure
 
-        schema_path = None
+        schema_path = own_tmp = None
         try:
             if effort not in MODEL_EFFORTS:
                 raise ValueError("Codex requires an explicit reasoning effort for every role")
@@ -1414,14 +1415,18 @@ class Sessions:
                 schema_path = schema.name
                 json.dump(codex_session.SCHEMAS[role], schema)
             cmd = codex_session.command(cli, model, effort, role, self.worktrees, schema_path)
-            cmd += codex_session.permissions(role, self.codex_reads())
+            own_tmp = os.path.realpath(tempfile.mkdtemp(prefix="tmp-%s-" % role, dir=self.run))
+            env["TMPDIR"] = own_tmp
+            cmd += codex_session.permissions(role, self.codex_reads(), own_tmp)
             proc = subprocess.Popen(cmd + flags + ["--", task], cwd=self.cwd, env=env, text=True,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            proc.tr_schema = schema_path
+            proc.tr_schema, proc.tr_tmp = schema_path, own_tmp
             return proc
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             if schema_path:
                 os.remove(schema_path)
+            if own_tmp:
+                shutil.rmtree(own_tmp)
             message = str(error) if isinstance(error, ValueError) else "Codex CLI or role instructions could not be opened"
             return SimpleNamespace(tr_out=("", ""), tr_launch_error=message, returncode=1)
 
@@ -1496,6 +1501,11 @@ class Sessions:
             return {"is_error": True, "result": proc.tr_launch_error}
         with contextlib.suppress(FileNotFoundError):
             os.remove(proc.tr_schema)
+        try:
+            end_processes(proc.tr_tmp)
+        except TimeoutError as error:
+            return {"is_error": True, "result": str(error)}
+        shutil.rmtree(proc.tr_tmp, ignore_errors=True)
         sess, result = codex_session.parse(out, proc.returncode, role)
         if result is None:
             return sess

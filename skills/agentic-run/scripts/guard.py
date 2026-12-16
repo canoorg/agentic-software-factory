@@ -16,7 +16,7 @@ import re
 import shlex
 import sys
 
-from gitlab_token import KEYCHAIN_SERVICE, SECRET_SERVICE_READ
+from gitlab_token import KEYCHAIN_SERVICE, SECRET_SERVICE_READ, on_macos
 
 SEGMENT = re.compile(r"\$\(|[|;&\n`]")  # a new command starts after | ; & newline, $( and a backtick
 
@@ -76,6 +76,7 @@ SECRET_SERVICE_PROGRAM = re.compile(r"^secret-tool\b")
 SECRET_SERVICE_CLIENT = re.compile(r"secret-?tool|org\.freedesktop\.secrets|libsecret|secretstorage|\bkeyring\b|\bgdbus\b|"
                                    r"\bbusctl\b|\bdbus-send\b|DBUS_SESSION_BUS_ADDRESS|kwallet", re.I)
 QUOTING = re.compile(r"[\\'\"]")
+TEXT_PROGRAMS = (["grep"], ["cat"], ["git", "commit"], ["git", "log"])
 SHELLS = {"bash", "sh", "zsh", "dash", "eval"}
 HEADER_STAGE = ["sed", "s/^/PRIVATE-TOKEN: /"]
 CURL_RESPONSE_TO_FILE = re.compile(r"\s\d?>{1,2}\s*[^\s|;&]+")
@@ -231,6 +232,15 @@ def keychain_call_in(segment):
                for call in (" ".join([os.path.basename(t.lstrip("({"))] + tokens[i + 1:]) for i, t in enumerate(tokens)))
 
 
+def names_secret_service(segment):
+    """How often the segment names a client of the Secret Service, quotes dropped; a search, a listing of a file and a
+    commit message only hold the word."""
+    program = program_of(segment)
+    if any(program[:len(start)] == start for start in TEXT_PROGRAMS):
+        return 0
+    return len(SECRET_SERVICE_CLIENT.findall(QUOTING.sub("", segment)))
+
+
 def token_misuse(command, hosts=("gitlab.com",)):
     """True when the command puts the GitLab token anywhere but standard input: a Keychain call for GITLAB_TOKEN
     that is not the program of its segment (no prefix, since a prefix may keep the output) or whose output is not piped
@@ -240,8 +250,8 @@ def token_misuse(command, hosts=("gitlab.com",)):
     for variant in dict.fromkeys((command, join_continuations(command))):
         parts = TOKEN_SPLIT.split(variant)
         segments, delimiters = parts[0::2], parts[1::2]
-        if sum(program_of(segment) == SECRET_SERVICE_READ for segment in segments) < len(
-                SECRET_SERVICE_CLIENT.findall(QUOTING.sub("", variant))):
+        if not on_macos() and any(names_secret_service(segment) > (program_of(segment) == SECRET_SERVICE_READ)
+                                  for segment in segments):
             return True
         for index, segment in enumerate(segments):
             program = program_of(segment)
