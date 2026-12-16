@@ -4943,24 +4943,29 @@ def from_ticket_session():
 
 
 def read_jsonl(path):
-    """The lines of a .jsonl record as dicts; None without the file. A line a crash cut short is no record, and a line that
-    repeats an earlier one of the file is the same receipt replayed, counted once: every line carries its time."""
+    """The lines of a .jsonl record as dicts; None without the file. A line a crash cut short is no record."""
     if not os.path.isfile(path):
         return None
-    rows, seen = [], set()
+    rows = []
     with open(path, encoding="utf-8") as f:
         for line in f:
             try:
-                rows += [] if line in seen else [json.loads(line)]
+                rows.append(json.loads(line))
             except ValueError:
                 continue
-            seen.add(line)
     return rows
+
+
+def receipts(path):
+    """The lines of a record whose every line carries its time, so one that repeats an earlier line is the same receipt
+    replayed and counts once; None without the file."""
+    rows = read_jsonl(path)
+    return None if rows is None else list({json.dumps(row, sort_keys=True): row for row in rows}.values())
 
 
 def run_records(project, tickets, name):
     """The lines of one record file per ticket of the scope, None for a ticket without the file."""
-    return {t["id"]: read_jsonl(os.path.join(project, ".agentic-run", t["id"], name)) for t in tickets}
+    return {t["id"]: receipts(os.path.join(project, ".agentic-run", t["id"], name)) for t in tickets}
 
 
 def recorded(per_ticket):
@@ -5021,9 +5026,9 @@ def measures(project, scope):
     sessions = recorded(sessions_by_ticket) or []
     era = any("effort" in e for e in sessions)
     events = recorded(run_records(project, scope, "events.jsonl"))
-    starts = read_jsonl(os.path.join(project, ".agentic-run", "starts.jsonl"))
+    starts = receipts(os.path.join(project, ".agentic-run", "starts.jsonl"))
     starts = None if starts is None else [r for r in starts if r.get("ticket") in ids]
-    commands = read_jsonl(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"))
+    commands = receipts(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"))
     fixes = [t for t in scope if is_fix(t) and "found" in t]
     first = first_round_findings(sessions_by_ticket)
     pauses = [e["pause_minutes"] for e in sessions if "pause_minutes" in e]
@@ -5111,8 +5116,8 @@ def throughput(project, scope):
     hours = sorted((h for st in statuses for h in st.get("runner_hours", [])), key=lambda h: h["time"])
     pipelines = [x for st in statuses for x in st.get("pipelines", [])] if any("pipelines" in st for st in statuses) else None
     ids = {t["id"] for t in scope}
-    starts = read_jsonl(os.path.join(project, ".agentic-run", "starts.jsonl"))
-    commands = read_jsonl(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"))
+    starts = receipts(os.path.join(project, ".agentic-run", "starts.jsonl"))
+    commands = receipts(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"))
     spans = [(datetime.datetime.fromisoformat(e["start"]), datetime.datetime.fromisoformat(e["end"])) for e in measured]
     paused = [(datetime.datetime.fromisoformat(e["start"]), datetime.datetime.fromisoformat(e["start"])
                + datetime.timedelta(minutes=e["pause_minutes"])) for e in pauses]
@@ -5189,7 +5194,7 @@ def ticket_figures(project, t, state):
     st = load_json(os.path.join(run, "status.json")) or {}
     workers, spent = [], 0.0
     unreported = st.get("unreported_cost", False)
-    for e in read_jsonl(os.path.join(run, "sessions.jsonl")) or []:
+    for e in receipts(os.path.join(run, "sessions.jsonl")) or []:
         workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
         spent += e.get("usd") or 0
         unreported = unreported or e.get("provider") == "codex" and e.get("usd") is None

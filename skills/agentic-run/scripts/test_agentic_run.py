@@ -8573,9 +8573,11 @@ class QaFindings(QaCase):
         self.assertIsNone(self.verdict()["findings"][0]["duplicate_of"])
 
     def test_the_accepted_verdict_is_copied_to_the_control_folder_and_the_next_run_names_its_old_folder(self):
-        self.assertEqual(self.qa("ok")[2], 3)
+        out, err, code = self.qa("ok")
+        self.assertEqual(code, 3, out + err)
         self.assertEqual(json.loads(read(os.path.join(self.control, "accepted.json"))), self.verdict())
-        self.assertEqual(self.qa("ok")[2], 0)
+        out, err, code = self.qa("ok")
+        self.assertEqual(code, 0, out + err)
         names = sorted(os.listdir(os.path.join(self.p, ".agentic-run", "qa", ".control")))
         self.assertEqual(len(names), 2, names)
         old = [n for n in names if n != "milestone"][0]
