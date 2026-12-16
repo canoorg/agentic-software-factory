@@ -35,8 +35,9 @@ A Codex role always needs an effort level. The [Codex session contract](skills/a
 | Writes | the worker edits and commits | the worker edits, the runner commits the files it declared |
 | Boundary | guard hook on every shell command | the sandbox of the CLI: home closed, no network, checkers read-only; the guard hook on top |
 | Cost | dollars as reported by the CLI | tokens only, dollars are named "not reported" |
+| Model | the main one the CLI reports (`effective` in `sessions.jsonl`); another than the brief names ends the run, nothing is merged | "not reported", nothing is compared |
 
-Offline proofs, without a model call: `test_mixed_run.py` runs whole tickets with both providers mixed, `prove_codex_cli.py` runs all four roles with the real Codex CLI against a local stand-in for the model. Run the second one again before raising the pinned version. On Linux the Codex sandbox needs `bubblewrap` and the right to create user namespaces, which a default Docker container does not have.
+Offline proofs, without a model call: `test_mixed_run.py` runs whole tickets with both providers mixed, and in `Matrix` the three roles of one ticket on each provider; `prove_codex_cli.py` runs all four roles with the real Codex CLI against a local stand-in for the model. Run the second one again before raising the pinned version. What they show is the runner, its records and its gate, never a live route: the fake CLIs report the model `resolved-<name>`, which no provider uses, or none, and the stand-in answers for the model. A live route is a run on a provider whose own record names the model the brief named; another alias or model of the same provider is the same route, and no record of Codex names its model. On Linux the Codex sandbox needs `bubblewrap` and the right to create user namespaces, which a default Docker container does not have.
 
 | Part | macOS | Linux |
 |---|---|---|
