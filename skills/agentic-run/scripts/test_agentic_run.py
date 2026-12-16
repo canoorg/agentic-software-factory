@@ -6439,7 +6439,185 @@ class MasterCommands(Case):
         self.assertFalse(os.path.exists(nothing))
 
 
-class FoundField(Case):
+def minutes_ago(minutes):
+    return (datetime.datetime.now() - datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+class View(Case):
+    """`ar view`: what runs, what waits and for whom, the last verdict, the cost and the owner inbox, read from the records."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract()
+        columns = mock.patch.dict(os.environ, {"COLUMNS": "100"})
+        columns.start()
+        self.addCleanup(columns.stop)
+
+    def event(self, tid, minutes, state, round_no, waiting_for):
+        path = os.path.join(self.p, ".agentic-run", tid, "events.jsonl")
+        with open(path if os.path.isdir(os.path.dirname(path)) else write(path, ""), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": minutes_ago(minutes), "state": state, "round": round_no,
+                                "waiting_for": waiting_for, "id": uuid.uuid4().hex}) + "\n")
+
+    def view(self, *projects):
+        out, err, code = run(ar.cmd_view, argparse.Namespace(projects=list(projects or [self.p]), every=None))
+        return out, code
+
+    def line_of(self, out, tid):
+        return next(l for l in out.splitlines() if l.split()[:1] == [tid])
+
+    def test_a_running_ticket_shows_its_role_round_and_minutes_in_that_step(self):
+        self.ticket("A-1")
+        self.status("A-1", status="in-progress", model="sonnet")
+        self.event("A-1", 30, "worker", 1, "session:worker")
+        self.event("A-1", 14, "worker", 2, "session:worker")
+        self.ticket("A-2")
+        self.status("A-2", status="in-progress", model="opus")
+        self.event("A-2", 3, "checkers", 1, "session:acceptance,session:review")
+        out, code = self.view()
+        self.assertIsNone(code)
+        self.assertIn("worker · round 2 · 14 min · sonnet · Title A-1", self.line_of(out, "A-1"))
+        self.assertIn("acceptance, review · round 1 · 3 min · opus · Title A-2", self.line_of(out, "A-2"))
+
+    def test_a_waiting_ticket_names_whom_it_waits_for_and_why(self):
+        for tid in ("B-1", "B-2", "B-3", "B-4", "B-5", "B-6"):
+            self.ticket(tid)
+        self.status("B-1", status="waiting-for-merge", note="merge request !7 is open")
+        self.event("B-1", 5, "waiting-for-merge", 1, "merge")
+        self.status("B-2", status="waiting-for-pipeline", note="pipeline 42 running")
+        self.status("B-3", status="waiting-for-owner", note="needs the DNS entry")
+        self.status("B-4", status="in-progress")
+        self.event("B-4", 2, "waiting-for-lock", 1, "lock:merge-app")
+        self.status("B-5", status="blocked", note="blocker.md: no token")
+        self.status("B-6", status="open", note="Session aborted: usage limit")
+        out, _ = self.view()
+        self.assertIn("waiting-for-merge · waits for its merge request · merge request !7 is open",
+                      self.line_of(out, "B-1"))
+        self.assertIn("waiting-for-pipeline · waits for its pipeline · pipeline 42 running", self.line_of(out, "B-2"))
+        self.assertIn("waiting-for-owner · waits for you · needs the DNS entry", self.line_of(out, "B-3"))
+        self.assertIn("waits for lock merge-app · round 1 · 2 min", self.line_of(out, "B-4"))
+        self.assertIn("blocked · waits for the master · blocker.md: no token", self.line_of(out, "B-5"))
+        self.assertIn("open · waits for the master · Session aborted: usage limit", self.line_of(out, "B-6"))
+        waiting = [l.split()[0] for l in out.splitlines() if l.startswith("  B-") and "waits for" in l and "round" not in l]
+        self.assertEqual(waiting[0], "B-3")
+
+    def test_the_last_verdict_is_the_newest_verdict_file_with_its_ticket_round_criteria_and_findings(self):
+        self.ticket("C-1")
+        self.ticket("C-2")
+        old = write(os.path.join(self.p, ".agentic-run", "C-1", "review.json"), json.dumps({"round": 3, "findings": []}))
+        os.utime(old, (time.time() - 600, time.time() - 600))
+        write(os.path.join(self.p, ".agentic-run", "C-2", "acceptance.json"), json.dumps({"criteria": [
+            {"passed": True}, {"passed": False}, {"passed": True}]}))
+        write(os.path.join(self.p, ".agentic-run", "C-2", "review.json"), json.dumps({"round": 2, "findings": [
+            {"severity": "major"}, {"severity": "minor"}, {"severity": "minor"}]}))
+        out, _ = self.view()
+        verdict = next(l for l in out.splitlines() if l.startswith("Verdict"))
+        self.assertIn("C-2 round 2", verdict)
+        self.assertIn("acceptance 2 of 3 passed · review major 1, minor 2", verdict)
+
+    def test_the_cost_is_the_recorded_sum_and_names_the_tickets_whose_cost_was_not_reported(self):
+        self.ticket("D-1", result_line(commits="`abc` · 45 min · $1.50"))
+        self.ticket("D-2")
+        self.status("D-2", status="blocked", usd=2.0, unreported_cost=True)
+        out, _ = self.view()
+        self.assertIn("Cost     $3.50 recorded, some cost not reported · not reported: D-2", out.splitlines())
+
+    def test_the_open_questions_of_the_owner_inbox_and_the_functional_decisions_that_wait(self):
+        self.ticket("E-1")
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"),
+              "# Owner inbox\n\nQuestions only the owner can decide.\n\n## 2026-12-01 · E-1 · Which domain\n- Question: q\n\n"
+              "## 2026-12-02 · E-2 · Which plan\n- Question: q\n")
+        write(os.path.join(self.p, "docs", "workflow", "changelog.md"),
+              "# Changelog\n\n## E-1 · d · worker\n- **functional, waits for the owner** one\n- **gap** two\n")
+        out, _ = self.view()
+        lines = out.splitlines()
+        owner = next(i for i, l in enumerate(lines) if l.startswith("Owner"))
+        self.assertEqual(lines[owner:owner + 3], ["Owner    2 open questions · 1 functional decision waits",
+                                                  "  2026-12-01 · E-1 · Which domain", "  2026-12-02 · E-2 · Which plan"])
+
+    def test_an_empty_project_says_none_and_names_each_project(self):
+        self.ticket("F-1")
+        other = os.path.join(self.root, "other")
+        shutil.copytree(self.p, other)
+        out, code = self.view(self.p, other)
+        self.assertIsNone(code)
+        self.assertEqual([l.split(" · ")[0] for l in out.splitlines() if not l.startswith((" ", "Tickets", "Running", "Waiting",
+                          "Verdict", "Cost", "Owner")) and l], ["proj", "other"])
+        self.assertIn("Running  none", out.splitlines())
+        self.assertIn("Verdict  none recorded", out.splitlines())
+
+    def test_a_project_that_cannot_be_read_is_named_the_others_are_shown_and_the_exit_is_4(self):
+        self.ticket("G-1")
+        out, code = self.view(os.path.join(self.root, "typo"), self.p)
+        self.assertEqual(code, 4)
+        self.assertIn("typo · not readable: Contract file is missing or not JSON", out)
+        self.assertIn("Tickets  open 1", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "typo")))
+
+    def test_hostile_text_is_shown_as_text_without_control_characters_and_no_line_is_wider_than_the_pane(self):
+        hostile = "<script>alert(1)</script> \x1b[2J\x1b]0;owned\x07 \u202egnp.exe " + "x" * 400
+        self.ticket("H-1", title=hostile)
+        self.status("H-1", status="in-progress")
+        self.event("H-1", 1, "worker", 1, "session:worker")
+        self.ticket("H-2")
+        self.status("H-2", status="waiting-for-owner", note=hostile)
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"), "# Owner inbox\n\n## 2026-12-01 · H-1 · " + hostile + "\n")
+        write(os.path.join(self.p, ".agentic-run", "H-1", "review.json"),
+              json.dumps({"round": "\x1b[31m1", "findings": [{"severity": hostile}, "not an object"]}))
+        with mock.patch.dict(os.environ, {"COLUMNS": "60"}):
+            out, _ = self.view()
+        self.assertFalse(re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]", out), repr(out))
+        self.assertIn("<script>alert(1)</script>", out)
+        self.assertTrue(all(len(l) <= 60 for l in out.splitlines()), max(out.splitlines(), key=len))
+        self.assertTrue(self.line_of(out, "H-2").endswith("…"))
+
+    def test_on_a_terminal_only_the_labels_are_bold_and_every_tick_redraws_the_screen(self):
+        self.ticket("J-1")
+        screen = io.StringIO()
+        screen.isatty = lambda: True
+        ticks = []
+
+        def sleep(seconds):
+            ticks.append(seconds)
+            if len(ticks) == 2:
+                raise KeyboardInterrupt
+
+        with contextlib.redirect_stdout(screen), mock.patch.object(ar.time, "sleep", sleep):
+            ar.cmd_view(argparse.Namespace(projects=[self.p], every=5))
+        shown = screen.getvalue()
+        self.assertEqual(ticks, [5, 5])
+        self.assertEqual(shown.count("\x1b[H\x1b[2J"), 2)
+        self.assertIn("\x1b[1mTickets\x1b[0m  open 1", shown)
+        self.assertEqual(set(re.findall(r"\x1b\[[0-9;]*[A-Za-z]", shown)), {"\x1b[H", "\x1b[2J", "\x1b[1m", "\x1b[0m"})
+
+    def test_the_view_writes_nothing_into_the_project_not_even_the_command_record(self):
+        init_repo(self.p)
+        self.ticket("K-1")
+        self.status("K-1", status="in-progress")
+        self.event("K-1", 1, "worker", 1, "session:worker")
+        commit_all(self.p)
+
+        def tree():
+            return {os.path.join(d, f): (os.stat(os.path.join(d, f)).st_mtime_ns, read(os.path.join(d, f)) if ".git" not in d else "")
+                    for d, dirs, files in os.walk(self.p) for f in files} | {d: "dir" for d, _, _ in os.walk(self.p)}
+
+        before = tree()
+
+        class GivenArguments(argparse.ArgumentParser):
+            def parse_args(self, args=None, namespace=None):
+                return super().parse_args(["view", self.p_], namespace)
+
+        GivenArguments.p_ = self.p
+        env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_ID"}
+        with mock.patch.dict(os.environ, env, clear=True), for_script_only("argparse", ArgumentParser=GivenArguments):
+            out, _, code = run(ar.main)
+        self.assertIsNone(code)
+        self.assertIn("K-1", out)
+        self.assertEqual(tree(), before)
+
+    def test_one_line_drops_control_and_format_characters(self):
+        self.assertEqual(ar.one_line("a\x1b[2J\tb\x07\u202ec\x00\n d"), "a [2J b c d")
+
     def fix(self, tid, created, **head):
         fields = dict(id=tid, title="Fix: A-1 broke", milestone="M1", effort="S", deps="[A-1]", repo="app", other_repos="[]",
                       mode="auto")
