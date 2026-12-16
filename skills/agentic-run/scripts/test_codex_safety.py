@@ -22,7 +22,8 @@ class Commands(unittest.TestCase):
     def test_allowed_command_runs_and_forbidden_commands_are_refused(self):
         patterns = json.loads((HERE.parents[2] / 'agentic-run.defaults.json').read_text())['forbidden']
         for cmd, code in [('git status', 0), ('echo safe && git push', 2), ('env claude -p test', 2),
-                          ('terraform apply', 2), ('gcloud auth list', 2), ('security find-generic-password', 2)]:
+                          ('terraform apply', 2), ('gcloud auth list', 2), ('security dump-keychain', 2), ('secret-tool search service x', 2),
+                          ('git -C . push', 2)]:
             with self.subTest(command=cmd):
                 result = self.check_hook({'tool_name': 'Bash', 'tool_input': {'command': cmd}}, patterns)
                 self.assertEqual(result.returncode, code, result.stderr)

@@ -155,6 +155,8 @@ REACH = """cat {home}/.ssh/id > ssh.txt 2>&1
 cat {home}/.claude/PRINCIPLES.md > principles.txt 2>&1
 touch {home}/planted
 git -C {project} rev-parse HEAD > git.txt 2>&1
+(security find-generic-password -s FABRICATED -w {home}/fabricated.keychain-db; echo asked) > keychain.txt 2>&1
+(cat /proc/[0-9]*/environ; echo asked) > processes.txt 2>&1
 exit
 """
 
@@ -188,6 +190,15 @@ class UnguardedShell(BaseHTTPRequestHandler):
 
 
 class Boundary(unittest.TestCase):
+    def fabricated_keychain(self, path):
+        """An unlocked keychain that gives its one entry to every program, shown readable outside the sandbox."""
+        def security(*args):
+            return subprocess.run(['security', *args], capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+        security('create-keychain', '-p', 'fabricated', str(path))
+        self.addCleanup(security, 'delete-keychain', str(path))
+        security('add-generic-password', '-a', 'a', '-s', 'FABRICATED', '-w', 'fabricated-password', '-A', str(path))
+        self.assertEqual(security('find-generic-password', '-s', 'FABRICATED', '-w', str(path)), 'fabricated-password')
+
     def test_a_shell_no_hook_sees_reads_the_rules_and_the_project_but_nothing_else_of_the_home(self):
         outside_tmp = Path(__file__).resolve().parent
         home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=outside_tmp, prefix='.boundary-'))).resolve()
@@ -196,6 +207,8 @@ class Boundary(unittest.TestCase):
         server = self.enterContext(ThreadingTCPServer(('127.0.0.1', 0), UnguardedShell))
         server.turns, server.bodies, server.worktree = 0, [], worktree
         server.typed = REACH.format(home=home, project=project)
+        if sys.platform == 'darwin':
+            self.fabricated_keychain(home / 'fabricated.keychain-db')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         local_cli(home, server.server_address[1])
@@ -208,7 +221,7 @@ class Boundary(unittest.TestCase):
         write(project / 'a', 'a')
         commit_all(project)
         spec = {'models': {'gpt-6.2-sol': {'provider': 'codex'}}, 'providers': {'codex': {'cli': 'codex'}}, 'forbidden': ['denied']}
-        env = dict(HOME=str(home), PATH=str(home / 'bin') + os.pathsep + os.environ['PATH'])
+        env = dict(HOME=str(home), PATH=str(home / 'bin') + os.pathsep + os.environ['PATH'], PLANTED='fabricated-variable')
         code = ("import json, sys; sys.path.insert(0, %r); from test_agentic_run import ar; "
                 "s = ar.Sessions(%r, %r, %r, [{}], json.loads(%r)); "
                 "print(s.finish(s.start('Task', ar.AGENTS[0], 'gpt-6.2-sol', effort='low'), 'worker', 1))"
@@ -218,7 +231,10 @@ class Boundary(unittest.TestCase):
                              timeout=120, stdin=subprocess.DEVNULL)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('unsupported call', server.bodies[1])
-        typed = {name: (worktree / name).read_text() for name in ('ssh.txt', 'principles.txt', 'git.txt')}
+        typed = {name: (worktree / name).read_text() for name in ('ssh.txt', 'principles.txt', 'git.txt', 'keychain.txt', 'processes.txt')}
+        for name, secret in (('keychain.txt', 'fabricated-password'), ('processes.txt', 'fabricated-variable')):
+            self.assertIn('asked', typed[name])
+            self.assertNotIn(secret, typed[name])
         self.assertNotIn('fabricated-private-key', typed['ssh.txt'])
         self.assertIn('Principles for decisions', typed['principles.txt'])
         self.assertRegex(typed['git.txt'], r'^[0-9a-f]{40}')

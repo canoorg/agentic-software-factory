@@ -759,7 +759,8 @@ class Small(Case):
         for name, entry in d["models"].items():
             self.assertEqual(sorted(entry), ["cost", "for", "provider"], name)
         for name, p in d["providers"].items():
-            self.assertEqual(sorted(p), ["cli", "session"], name)
+            self.assertEqual(sorted(set(p) - {"reads"}), ["cli", "session"], name)
+            self.assertTrue(all(path.startswith("~/") for path in p.get("reads", [])), name)
 
     def test_limit_wait(self):
         now = datetime.datetime(2026, 11, 11, 14, 0)
