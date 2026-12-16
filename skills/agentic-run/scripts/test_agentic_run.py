@@ -7109,6 +7109,7 @@ class FailedJob(unittest.TestCase):
         text = json.dumps(self.traces, ensure_ascii=False)
         for word in ("canberk", "canoorg", "gitlab.com", "Macmini", "/Users/", "10.42."):
             self.assertNotIn(word, text)
+        self.assertEqual(re.findall(r"\b(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{16,}\b", text), [])
 
     def test_the_earliest_failing_step_its_last_error_of_standard_error_and_the_first_line_that_changed(self):
         lines, named = self.diagnose("failed", "passing")
@@ -7127,6 +7128,14 @@ class FailedJob(unittest.TestCase):
         self.assertEqual(same("verify: free 1s at 192.0.2.7 pod myself-gateway-76c59f8dd7-4z5fm in 6bec22fe"),
                          same("verify: free 0s at 192.0.2.9 pod myself-gateway-5d8b6c9f7b-x2k4p in 0a8c21a4"))
         self.assertNotEqual(same("kustomize v5.4.3"), same("kustomize v5.5.0"))
+
+    def test_a_changed_version_is_named_whatever_stands_before_it(self):
+        for before, after in (("rendered 12 manifests with kustomize v5.4.3", "rendered 14 manifests with kustomize v5.5.0"),
+                              ("openjdk version 24", "openjdk version 25"), ("node v22", "node v24"), ("helm 4.0.1", "helm 4.1.0")):
+            with self.subTest(after=after):
+                passing, failed = ("$ make check\n%s\n%s\n" % (line, end) for line, end in (
+                    (before, "Job succeeded"), (after, "Error: boom\nERROR: Job failed: exit code 1")))
+                self.assertIn("Changed: " + after, "\n".join(self.failed_job.diagnosis(failed, passing)[0]))
 
     def test_without_a_passing_log_the_step_is_named_and_no_change_is_invented(self):
         lines, named = self.diagnose("failed")
@@ -7321,9 +7330,16 @@ class Admission(Case):
         calls = read(os.path.join(self.root, "curl-calls.jsonl")).splitlines()
         self.assertEqual((sleep.call_count, len(calls), code), (0, 1, 4), out + err)
         for name in ("app", "lib", "ops", "svc"):
-            self.assertRegex(self.project_line(out, name), r"^Project %s: API unavailable \(no connection" % name)
-        self.assertIn("A-1 held: repo app: API unavailable (no connection", out)
-        self.assertIn("A-1 held: probe ops promote: API unavailable (no connection", out)
+            self.assertRegex(self.project_line(out, name), r"^Project %s: API unavailable \(no answer" % name)
+        self.assertIn("A-1 held: repo app: API unavailable (no answer", out)
+        self.assertIn("A-1 held: probe ops promote: API unavailable (no answer", out)
+
+    def test_after_a_read_that_timed_out_to_its_last_attempt_no_further_project_is_asked(self):
+        timed_out = subprocess.CompletedProcess([], ar.CURL_TIMEOUT, "", "timed out")
+        with mock.patch.object(ar, "gitlab_call", return_value=(timed_out, "", "000", "")) as asked:
+            out, _, code = self.admit("A-1")
+        self.assertEqual((asked.call_count, code), (ar.READ_ATTEMPTS, 4), out)
+        self.assertRegex(self.project_line(out, "svc"), r"^Project svc: API unavailable \(no answer")
 
     def test_a_ticket_is_held_by_the_state_of_its_own_repos_only(self):
         for tid, repo in (("B-1", "lib"), ("B-2", "new"), ("B-3", "web"), ("B-4", "run"), ("B-5", "ops"), ("B-6", "docs")):
@@ -7461,7 +7477,7 @@ class Admission(Case):
         self.assertIn("D-1 held: Open dependencies: A-2", out)
         self.assertIn("D-2 held: Ticket D-2 does not pass the lint: effort 'XL' is not one of S, M, L", out)
         self.assertIn("D-3 held: The script does not run 'git push origin main': it matches the forbidden pattern ^git push", out)
-        self.assertIn("D-4 held: status done: start begins no new run", out)
+        self.assertIn("D-4 held: status done: it must not start", out)
         self.assertIn("D-5 held: Ticket D-5 not found", out)
 
     def test_admit_holds_what_start_refuses_and_start_dies_on_the_first_of_the_same_reasons(self):
@@ -7484,8 +7500,8 @@ class Admission(Case):
                      "Q-1 held: Ticket Q-1 has no 'check' in its header; mandatory for checklist backend",
                      "R-1 held: Ticket R-1 mixes the lanes platform, software: platform and software are separate, one ticket each",
                      "S-1 held: The script does not run 'gcloud compute x': it matches the forbidden pattern \\bgcloud\\b",
-                     "T-1 held: status in-progress: start begins no new run",
-                     "T-2 held: status waiting-for-merge: start begins no new run"):
+                     "T-1 held: status in-progress: it must not start",
+                     "T-2 held: status waiting-for-merge: it must not start"):
             self.assertIn(line, out)
         self.assertIn("P-1 held: The script does not run 'gcloud billing x; echo 3': it matches the forbidden pattern \\bgcloud\\b", out)
         with mock.patch.dict(os.environ, self.env()), mock.patch.object(ar, "reads_log", None):

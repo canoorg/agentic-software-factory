@@ -11,8 +11,8 @@ line before). Sections are `section_start:<epoch>:<name>` and `section_end:<epoc
 several of them in one line too; each command of the script is a line `$ <command>`. The sections GitLab runs after a
 failure (after_script, uploads on failure, the clean-up of file variables) are never the failing step. The evidence is the
 last line of the failing step that reports a failure, a line of standard error first. Only lines of the script's own
-commands are compared, with addresses, ids, pod suffixes and numbers but version numbers made equal, and a line whose
-words before its first number the passing log holds counts as unchanged: runner, image, checkout, timing and status lines
+commands are compared, with addresses, ids, pod suffixes and numbers but version numbers made equal, and a line without
+a version number whose words before its first number the passing log holds counts as unchanged: runner, image, checkout, timing and status lines
 differ between any two runs."""
 import re
 import sys
@@ -29,7 +29,8 @@ FAILURE = re.compile(r"(?<![\w=-])(?:error|errors|failed|fails|fatal|denied|refu
 ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 HEX_ID = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b")
 POD_SUFFIX = re.compile(r"-[bcdfghjklmnpqrstvwxz2-9]{8,10}(?:-[bcdfghjklmnpqrstvwxz2-9]{5})?\b|-[bcdfghjklmnpqrstvwxz2-9]{5}\b")
-NUMBER = re.compile(r"(?<![\w.])v?\d+\.\d+\.\d+(?![\w.])|\d+")
+VERSION = re.compile(r"(?<![\w.])(v\d+(?:\.\d+)*|\d+\.\d+\.\d+|(?<=version )\d+(?:\.\d+)*)(?![\w.])")
+NUMBER = re.compile(VERSION.pattern + r"|\d+")
 
 
 def logical_lines(text):
@@ -95,7 +96,7 @@ def evidence(step):
 
 def normalised(line):
     line = POD_SUFFIX.sub("-<pod>", HEX_ID.sub("<id>", ADDRESS.sub("<address>", line)))
-    return NUMBER.sub(lambda number: number.group() if "." in number.group() else "#", line)
+    return NUMBER.sub(lambda number: number.group(1) or "#", line)
 
 
 def script_lines(found, until=None):
@@ -121,7 +122,7 @@ def changed_line(found, step, passing):
     known = {normalised(line) for _, line in script_lines(steps(passing)[0])}
     heads = set(filter(None, map(words_before_a_number, known)))
     for command, line in script_lines(found, step):
-        if normalised(line) not in known and words_before_a_number(normalised(line)) not in heads:
+        if normalised(line) not in known and (VERSION.search(line) or words_before_a_number(normalised(line)) not in heads):
             return "Changed: %s (step $ %s, not in the passing log)" % (line, command)
     return "Changed: not shown, no line of the script differs from the passing log"
 
