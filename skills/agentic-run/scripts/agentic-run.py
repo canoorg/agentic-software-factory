@@ -2040,6 +2040,13 @@ def cmd_start(a):
         raise
 
 
+def note_judged(run, t, wt_of):
+    """What the clean verdicts in the run folder judged: the head of every repo, the ticket and the verdicts themselves."""
+    amend_status(run, judged={name: git(path, "rev-parse", "HEAD") for name, path in wt_of.items()},
+                 judged_ticket=ticket_digest(t),
+                 judged_verdicts={name: (read_verdict(os.path.join(run, name)) or ("",))[0] for name in VERDICTS})
+
+
 def standing_verdicts(project, c, run, wt_repos, t):
     """What `start` on a `checked` ticket may keep: ('', (findings, criteria, failed)) while every repo stands at the
     commit the script recorded as `judged` when the verdicts were clean and both verdicts in the run folder still pass
@@ -2060,6 +2067,26 @@ def standing_verdicts(project, c, run, wt_repos, t):
     problems, findings, crit, failed = gate(wt_repos, parsed(read["review.json"]), parsed(read["acceptance.json"]),
                                             project, c, len(acceptance_items(t)))
     return ("the verdicts do not hold: " + "; ".join(problems), ()) if problems else ("", (findings, crit, failed))
+
+
+def take_up_lost_place(project, c, t):
+    """A failed ticket whose merge request only lost its place goes back to waiting-for-merge while every repo stands at
+    the commit the clean verdicts judged: the merge step needs no worker for it. False when it needs a round."""
+    run = os.path.join(project, ".agentic-run", t["id"])
+    merges = recorded_merges(run)
+    lost = [name for name, merge in merges.items() if merge.get("lost_place") and merge["lost_place"] == merge["reviewed"]]
+    wt_repos = [(name, cfg, os.path.join(project, ".agentic-run", "wt", t["id"], name))
+                for name, cfg, _ in ticket_repos(t, c, project)]
+    if not lost or not all(os.path.isdir(path) for _, _, path in wt_repos):
+        return False
+    why_not, _ = standing_verdicts(project, c, run, wt_repos, t)
+    if why_not:
+        print("Start %s: not taken up in the merge step, %s" % (t["id"], why_not), flush=True)
+        return False
+    for name in lost:
+        note_merge(run, name, lost_place="")
+    record(project, c, t["id"], WAITING_MERGE, note="taken up in the merge step: %s" % ", ".join(lost))
+    return True
 
 
 def pointers(project, c, t, wt_repos, base_ref):
@@ -2107,6 +2134,9 @@ def start_ticket(a, ctx):
             die("Ticket %s %s of %s; run `%s` for it first" % (
                 other["id"], HOLDS_REPOS[other_status], ", ".join(shared), "gate" if other_status == WAITING else "start"), 4,
                 "pipeline-gate", [other["id"]])
+    if status_of(state, t["id"]) == "failed" and not a.no_merge and take_up_lost_place(project, c, t):
+        ctx["begun"] = True
+        take_up_merge(project, c, t)
     repos = ticket_repos(t, c, project)
     main = c.get("main_branch", "main")
     branch = ticket_branch(t["id"])
@@ -2261,9 +2291,7 @@ def start_ticket(a, ctx):
     status = {0: "checked", 2: "blocked", 3: "failed", 5: "open"}[code]
     commits = [git(path, "rev-parse", "--short", "HEAD") for _, _, path in wt_repos]
     if code == 0:
-        amend_status(run, judged={name: git(path, "rev-parse", "HEAD") for name, _, path in wt_repos},
-                     judged_ticket=ticket_digest(t),
-                     judged_verdicts={name: (read_verdict(os.path.join(run, name)) or ("",))[0] for name in VERDICTS})
+        note_judged(run, t, {name: path for name, _, path in wt_repos})
     requested, merge_failed = merge_sequence(c, [r for r in repos if requests_merge(r[1])]), False
     if code == 0 and not a.no_merge and requested:
         use_reads_log(project)
@@ -2421,6 +2449,11 @@ def gitlab_get(url):
 
 class MergeFailed(Exception):
     """GitLab does not merge the ticket, or merged what was not reviewed; the text is the note of the failed ticket."""
+
+
+class LostPlace(MergeFailed):
+    """GitLab does not merge the ticket only because its branch fell behind or its auto-merge is gone: the merge request
+    is still opened on the reviewed commit and no pipeline of it failed."""
 
 
 class GitLabRefused(MergeFailed):
@@ -2800,17 +2833,22 @@ def merge_step(project, c, t, run, repo, wt_of, rounds):
             if red:
                 die("Merge step %s: the newest pipeline of %s, %s, failed; no merge step opens there until a revert or a "
                     "fix ticket (title `Fix:`) merged" % (name, main, red), 4, "red-default-branch", [name])
-            if not (onto_default_branch(project, c, t, run, repo, wt_of, rounds) and arm(run, name, cfg, main, deadline)):
+            if not onto_default_branch(project, c, t, run, repo, wt_of, rounds):
                 return False
         try:
-            if not await_merge(run, name, cfg, main, deadline):
-                disarm_at_deadline(run, name, cfg, "merges")
+            if "auto_merge" not in record and not arm(run, name, cfg, main, deadline):
                 return False
+            merged = await_merge(run, name, cfg, main, deadline)
+        except LostPlace as e:
+            raise MergeFailed("; ".join(filter(None, [str(e), give_up_place(run, name, cfg)]))) from e
         except MergeFailed as e:
             raise MergeFailed("; ".join(filter(None, [str(e), disarmed(name, cfg, record["iid"])]))) from e
-        except SystemExit:
+        except (SystemExit, KeyboardInterrupt):
             disarm_after_error(run, name, cfg)
             raise
+        if not merged:
+            disarm_at_deadline(run, name, cfg, "merges")
+            return False
         problems = compare_merged(run, [repo], main)
         record = recorded_merges(run)[name]
         if record.get("merged") not in (None, record["reviewed"]):
@@ -2878,8 +2916,22 @@ def disarm_at_deadline(run, name, cfg, kind):
     return "auto-merge %s" % cancelled
 
 
+def give_up_place(run, name, cfg):
+    """Takes auto-merge back from a merge request that only lost its place (LostPlace) and records the commit it stands
+    on as `lost_place`, so the next `start` takes the ticket up in the merge step. What was done, as `disarmed` says it;
+    a cancel that fails leaves the record as it is."""
+    record = recorded_merges(run)[name]
+    try:
+        outcome = cancel_auto_merge(name, cfg, record["iid"])
+    except MergeFailed as e:
+        return "auto-merge of !%s may still merge, its cancel failed: %s" % (record["iid"], e)
+    forget_auto_merge(run, name, "merges")
+    note_merge(run, name, lost_place=record["reviewed"])
+    return "" if outcome == NOT_SET else "auto-merge of !%s %s" % (record["iid"], outcome)
+
+
 def disarm_after_error(run, name, cfg):
-    """A merge step that ends by an error after it set auto-merge takes it back, once, before its merge locks end. The
+    """A merge step that ends by an error or a stop after it set auto-merge takes it back, once, before its merge locks end. The
     ticket stays in waiting-for-merge with what was done as its note. Where GitLab merged it, merges it right now or
     cannot be asked, the record keeps `auto_merge`: the next `start` awaits the merge, and no other run merges into the
     repo meanwhile (running_promotion)."""
@@ -2893,10 +2945,10 @@ def disarm_after_error(run, name, cfg):
         amend_status(run, note="auto-merge of !%s may still merge, its cancel failed: %s" % (record["iid"], e))
         return
     if state in ("merged", "locked"):
-        amend_status(run, note="merge step ended by an error, GitLab shows !%s %s" % (record["iid"], state))
+        amend_status(run, note="merge step ended early, GitLab shows !%s %s" % (record["iid"], state))
         return
     forget_auto_merge(run, name, "merges")
-    amend_status(run, note="merge step ended by an error, auto-merge of !%s %s" % (record["iid"], outcome))
+    amend_status(run, note="merge step ended early, auto-merge of !%s %s" % (record["iid"], outcome))
 
 
 def merge_locks(project, c, name, owner, deadline, waiting):
@@ -2992,8 +3044,8 @@ def default_head(api, main):
 
 def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
     """A ticket branch behind the default branch of the remote is rebased onto it in its worktree and pushed under the same
-    name with a lease on the reviewed commit. A rebase that leaves the patch unchanged keeps the verdicts; one that
-    changes it gets acceptance and review again first. The pushed head becomes the reviewed commit. True when the branch
+    name with a lease on the reviewed commit, after acceptance and review judged the new commit, also when its patch is
+    the one of before. The pushed head becomes the reviewed commit. True when the branch
     stands on the default branch; MergeFailed for a fetch that fails, a fetched default branch that is not GitLab's, a
     conflict, verdicts that are not clean or a lease that refuses, and then the worktree holds the reviewed commit again,
     the one the remote ticket branch holds, so a restart continues on it."""
@@ -3022,20 +3074,16 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
         how = "rebased" if how == "rebased" else "merged origin/" + main
         if subprocess.run(["git", "-C", clean, "merge-base", "--is-ancestor", held, head]).returncode:
             raise MergeFailed("%s: the rebased %s does not stand on GitLab's %s %s" % (name, head[:12], main, held[:12]))
-        unchanged = patch_id(clean, held, head) == patch_id(clean, held, reviewed)
         failed = move_checkout(clean, wt, branch, head, reviewed)
         if failed:
             raise MergeFailed("%s: the worktree cannot take the %s head %s and keeps %s, git says: %s" % (
                 name, how, head[:12], reviewed[:12], failed))
         try:
-            if unchanged:
-                print("Merge step %s: %s, patch unchanged, verdicts kept" % (name, how), flush=True)
-            else:
-                print("Merge step %s: %s, patch changed, acceptance and review run again" % (name, how), flush=True)
-                problems = recheck(project, c, t, run, wt_of, rounds)
-                if problems:
-                    raise MergeFailed("%s: after the rebase onto origin/%s the check is not clean: %s" % (
-                        name, main, "; ".join(problems)))
+            print("Merge step %s: %s, acceptance and review run again" % (name, how), flush=True)
+            problems = recheck(project, c, t, run, wt_of, rounds)
+            if problems:
+                raise MergeFailed("%s: after the rebase onto origin/%s the check is not clean: %s" % (
+                    name, main, "; ".join(problems)))
             push_with_lease(name, cfg, wt, branch, head, reviewed)
         except (MergeFailed, SessionAborted) as e:
             failed = move_checkout(clean, wt, branch, reviewed, head)
@@ -3044,6 +3092,7 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
                     e, head[:12], reviewed[:12], failed)) from e
             raise
     note_merge(run, name, reviewed=head, rebased_from=reviewed)
+    note_judged(run, t, wt_of)
     return True
 
 
@@ -3090,15 +3139,6 @@ def clean_git(repo, *args, env=None, data="", seconds=None):
         text = out.read().decode(errors="replace")
         failed = " ".join((text + error.read().decode(errors="replace")).split())[-300:] or "exit %d" % code if code else ""
         return failed, text.strip()
-
-
-def patch_id(repo, base, head):
-    """`git patch-id --stable` of the diff from the merge base of `base` and `head` to `head`: equal for two heads whose
-    patch is the same, whatever they stand on."""
-    diff = subprocess.run(["git", "-C", repo, "diff", "--no-color", "--no-ext-diff", "%s...%s" % (base, head)],
-                          capture_output=True, check=True).stdout
-    return subprocess.run(["git", "-C", repo, "patch-id", "--stable"], input=diff, capture_output=True,
-                          check=True).stdout.split()[:1]
 
 
 def common_dir(path):
@@ -3202,7 +3242,7 @@ def keep_main(clean, path, main):
 
 def recheck(project, c, t, run, wt_of, rounds):
     """Acceptance and review once more, in the last round of the ticket (`rounds` as status.json holds it), on the heads
-    of the worktrees after a rebase that changed the patch: no verdict of before is kept. Their cost is added to the
+    of the worktrees after a rebase: no verdict of before is kept. Their cost is added to the
     run's. Their session rows say `recheck`, their verdicts are kept as <verdict>-r<N>-recheck.json. The problems of the
     gate, [] when both verdicts are clean; SessionAborted when a session aborted."""
     _, *checkers = session_choices(t, c, project=project)
@@ -3260,8 +3300,20 @@ def arm(run, name, cfg, main, deadline):
 
 
 def set_auto_merge(run, name, url, reviewed):
-    """The one write that sets auto-merge, bound by `sha` to the reviewed commit, and what GitLab answered to it."""
-    note_auto_merge(run, name, "merges", gitlab_write("PUT", url + "/merge", {"sha": reviewed, "auto_merge": True}))
+    """The one write that sets auto-merge, bound by `sha` to the reviewed commit, and what GitLab answered to it. A write
+    whose answer is lost (no answer, a status of 500 or above) may have been applied: the merge request is read instead,
+    and while that read fails the record holds `auto_merge`, so nothing else enters the merge step of the repo."""
+    try:
+        answer = gitlab_write("PUT", url + "/merge", {"sha": reviewed, "auto_merge": True})
+    except GitLabRefused as e:
+        if e.status.startswith("4"):
+            raise
+        note_merge(run, name, auto_merge=True)
+        answer = gitlab_get(url)
+        if not holds_auto_merge(answer) and answer.get("state") not in ("merged", "locked"):
+            forget_auto_merge(run, name, "merges")
+            raise
+    note_auto_merge(run, name, "merges", answer)
 
 
 def refused_merge(mr, record, main):
@@ -3344,10 +3396,19 @@ def await_merge(run, name, cfg, main, deadline, kind="merges"):
             print("Merge step %s: branch pipeline %s failed while %s was between its merges, run again" % (
                 name, pipeline["id"], other), flush=True)
         elif refusal:
-            raise MergeFailed("%s: %s %s" % (name, mr.get("web_url"), refusal))
+            raise (LostPlace if kind == "merges" and only_lost_its_place(mr, record) else MergeFailed)(
+                "%s: %s %s" % (name, mr.get("web_url"), refusal))
         elif time.time() >= deadline:
             return False
         time.sleep(POLL_SECONDS)
+
+
+def only_lost_its_place(mr, record):
+    """Whether a merge request GitLab will not merge needs no other commit: opened on the reviewed commit, without a
+    failed pipeline, a conflict or an error of the merge."""
+    return (mr.get("state") == "opened" and mr.get("sha") == record["reviewed"] and not mr.get("merge_error")
+            and mr.get("detailed_merge_status") != "conflict"
+            and (mr.get("head_pipeline") or {}).get("status") not in ("failed", "canceled"))
 
 
 def disarmed(name, cfg, iid):
@@ -4306,6 +4367,15 @@ def cmd_result(a):
         print(write_result(t, run, r[1], r[3], r[4], commits, r[6] if r[6] != "–" else "", date=r[2]))
 
 
+def end_at_a_stop():
+    """SIGTERM ends the script like an error does, so a merge step takes its auto-merge back; a second one is ignored
+    while it does."""
+    def stop(number, _):
+        signal.signal(number, signal.SIG_IGN)
+        sys.exit(128 + number)
+    signal.signal(signal.SIGTERM, stop)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -4389,6 +4459,7 @@ def main():
     w.add_argument("tickets", nargs="*")
     w.set_defaults(fn=cmd_result)
     a = p.parse_args()
+    end_at_a_stop()
     code = 1
     try:
         a.fn(a)

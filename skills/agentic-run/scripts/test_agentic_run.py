@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -4302,11 +4303,11 @@ class MergeRequest(Case):
         self.assertIn("GitLab's main is %s" % git(self.bare, "rev-parse", "main")[:12], st["note"])
         self.assertEqual((self.calls_of("PUT"), len(self.ticket_pushes())), ([], 1))
 
-    def test_a_replace_ref_a_session_set_plays_no_part_in_the_rebase_or_the_patch_comparison(self):
+    def test_a_replace_ref_a_session_set_plays_no_part_in_the_rebase(self):
         self.land_on_main({"other.txt": "o\n"})
         out, err, code = self.start(FAKE_REPLACE_MAIN="1")
         self.assertEqual(code, 0, out + err)
-        self.assertIn("Merge step app: rebased, patch unchanged, verdicts kept", out.splitlines())
+        self.assertIn("Merge step app: rebased, acceptance and review run again", out.splitlines())
         self.assertNotIn("evil.txt", git(self.bare, "ls-tree", "--name-only", "main").split())
 
     def test_no_code_path_of_the_script_but_the_merge_step_holds_a_forced_push(self):
@@ -4327,15 +4328,18 @@ class MergeRequest(Case):
                          ["delete_remote_branches", "push_new_branch", "push_with_lease"])
         self.assertNotIn("--force", " ".join(sorted(held["delete_remote_branches"])))
 
-    def test_a_rebase_that_leaves_the_patch_unchanged_keeps_both_verdicts_and_its_head_becomes_the_reviewed_commit(self):
+    def test_a_rebase_that_leaves_the_patch_as_it_was_still_gets_both_verdicts_on_the_new_commit_before_auto_merge(self):
         self.land_on_main({"other.txt": "o\n"})
         out, err, code = self.start()
         self.assertEqual(code, 0, out + err)
-        self.assertIn("Merge step app: rebased, patch unchanged, verdicts kept", out.splitlines())
-        self.assertEqual(self.sessions(), 3)
+        self.assertIn("Merge step app: rebased, acceptance and review run again", out.splitlines())
         rebased = self.ticket_pushes()[-1][1]
-        self.assertEqual(self.run_status()["merges"]["app"]["reviewed"], rebased)
-        self.assertEqual(self.calls_of("PUT")[0]["body"]["sha"], rebased)
+        put = self.calls_of("PUT")[0]
+        self.assertEqual((self.sessions(), put["sessions"], put["body"]["sha"]), (5, 5, rebased))
+        for name in ar.VERDICTS:
+            self.assertEqual(json.loads(read(os.path.join(self.run_dir, name)))["sha"], rebased)
+        st = self.run_status()
+        self.assertEqual((st["merges"]["app"]["reviewed"], st["judged"]["app"]), (rebased, rebased))
 
     def lines_on_main(self):
         """notes.txt with seven lines on the default branch, local and remote; the default branch of the remote then
@@ -4350,7 +4354,7 @@ class MergeRequest(Case):
         landed = git(self.bare, "rev-parse", "main")
         out, err, code = self.start(FAKE_APPEND="notes.txt")
         self.assertEqual(code, 0, out + err)
-        self.assertIn("Merge step app: rebased, patch changed, acceptance and review run again", out.splitlines())
+        self.assertIn("Merge step app: rebased, acceptance and review run again", out.splitlines())
         put = self.calls_of("PUT")[0]
         self.assertEqual((self.sessions(), put["sessions"]), (5, 5))
         for name in ar.VERDICTS:
@@ -4391,7 +4395,7 @@ class MergeRequest(Case):
 
         out, err, code = self.start(again=True, fake=main_moves_again, FAKE_MERGE_MAIN="1")
         self.assertEqual(code, 0, out + err)
-        self.assertIn("Merge step app: merged origin/main, patch unchanged, verdicts kept", out.splitlines())
+        self.assertIn("Merge step app: merged origin/main, acceptance and review run again", out.splitlines())
         self.assertEqual(len(self.calls_of("POST")), 1)
         for commit in (judged, landed[0]):
             self.assertEqual(subprocess.run(["git", "-C", self.bare, "merge-base", "--is-ancestor", commit, "main"]).returncode, 0)
@@ -4802,7 +4806,9 @@ class MergeRequest(Case):
             file = os.path.join(self.p, ".agentic-run", tid, "events.jsonl")
             return read(file) if os.path.isfile(file) else ""
 
-        with mock.patch.dict(os.environ, dict(self.env, FAKE_GITLAB_URL=self.gitlab.url)), \
+        second_run = os.path.join(self.p, ".agentic-run", "A-2")
+        with mock.patch.dict(os.environ, dict(self.env, FAKE_GITLAB_URL=self.gitlab.url, FAKE_MODE="ok", FAKE_RUN=second_run)), \
+                mock.patch.object(ar, "SESSION_ENV_PREFIXES", FAKE_SESSION_VARIABLES), \
                 for_script_only("time", sleep=lambda s: time.sleep(0.05)), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             for tid in ("A-1", "A-2"):
@@ -4847,8 +4853,8 @@ class MergeRequest(Case):
 
     def test_the_format_names_the_order_the_promoters_the_rebase_and_the_forced_push_of_the_merge_step(self):
         text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
-        for words in ("`merge_order`", "`promoted_by`", "git patch-id --stable", "--force-with-lease",
-                      "Merge step <repo>: rebased, patch unchanged, verdicts kept", "the one exception"):
+        for words in ("`merge_order`", "`promoted_by`", "--force-with-lease",
+                      "Merge step <repo>: rebased, acceptance and review run again", "the one exception"):
             self.assertIn(words, text)
 
     def revert_pushes(self):
@@ -5017,7 +5023,7 @@ class MergeRequest(Case):
         landed = self.land_on_main({"other.txt": "o\n"})
         out, err, code = self.start(fake=lambda g: setattr(g, "observe", self.plant))
         self.assertEqual(code, 0, out + err)
-        self.assertIn("Merge step app: rebased, patch unchanged, verdicts kept", out.splitlines())
+        self.assertIn("Merge step app: rebased, acceptance and review run again", out.splitlines())
         self.assertEqual(git(self.bare, "rev-parse", self.ticket_pushes()[-1][1] + "^"), landed)
         self.assertEqual(self.planted_runs(), [])
 
@@ -5034,7 +5040,7 @@ class MergeRequest(Case):
 
         out, err, code = self.start(again=True, fake=main_moves_and_the_session_plants, FAKE_MERGE_MAIN="1")
         self.assertEqual(code, 0, out + err)
-        self.assertIn("Merge step app: merged origin/main, patch unchanged, verdicts kept", out.splitlines())
+        self.assertIn("Merge step app: merged origin/main, acceptance and review run again", out.splitlines())
         self.assertEqual(self.planted_runs(), [])
 
     def test_a_revert_writes_one_line_to_the_changes_and_the_note_and_leaves_the_result_as_it_is(self):
@@ -5684,6 +5690,90 @@ class MergeRequest(Case):
         self.assertEqual(code, 3, out + err)
         self.assertEqual(len(self.calls_of("PUT")), 1)
 
+    def roles_started(self):
+        return re.findall(r"^=== (agentic-\w+)$", read(os.path.join(self.run_dir, "prompts.txt")), re.M)
+
+    def test_a_put_whose_answer_is_lost_is_read_back_and_not_sent_again(self):
+        def applied(gitlab):
+            own = gitlab.answer
+
+            def answer(method, path, body):
+                code, data = own(method, path, body)
+                return (500, {"message": "lost"}) if method == "PUT" else (code, data)
+            gitlab.answer = answer
+
+        out, err, code = self.start(("running", "merge"), fake=applied)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((len(self.calls_of("PUT")), self.cancels()), (1, []))
+        self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+
+    def test_a_put_whose_answer_is_lost_and_cannot_be_read_back_leaves_the_auto_merge_in_the_record(self):
+        def applied_then_silent(gitlab):
+            own, sent = gitlab.answer, []
+
+            def answer(method, path, body):
+                if sent:
+                    return 500, {"message": "down"}
+                code, data = own(method, path, body)
+                sent.extend([path] if method == "PUT" else [])
+                return (500, {"message": "lost"}) if sent else (code, data)
+            gitlab.answer = answer
+
+        out, err, code = self.start(("running",), fake=applied_then_silent)
+        self.assertEqual(code, 1, out + err)
+        st = self.run_status()
+        self.assertEqual((st["status"], st["merges"]["app"]["auto_merge"]), ("waiting-for-merge", True))
+        self.assertIn("may still merge", st["note"])
+
+    def test_a_ticket_that_only_fell_behind_is_taken_up_in_the_merge_step_with_new_verdicts_and_no_worker(self):
+        out, err, code = self.start(("behind",))
+        self.assertEqual((code, self.run_status()["status"]), (3, "failed"), out + err)
+        sessions, landed = self.sessions(), self.land_on_main({"other.txt": "o\n"})
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(sorted(self.roles_started()[sessions:]), ["agentic-acceptance", "agentic-reviewer"])
+        rebased = self.ticket_pushes()[-1][1]
+        self.assertEqual(git(self.bare, "rev-parse", rebased + "^"), landed)
+        self.assertEqual(self.calls_of("PUT")[-1]["body"]["sha"], rebased)
+        self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+
+    def test_a_ticket_that_only_lost_its_auto_merge_is_taken_up_without_a_session_while_no_commit_moved(self):
+        out, err, code = self.start(("behind",))
+        self.assertEqual(code, 3, out + err)
+        sessions, pushes = self.sessions(), self.ticket_pushes()
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((self.sessions(), self.ticket_pushes(), len(self.calls_of("PUT"))), (sessions, pushes, 2))
+
+    def test_a_ticket_that_fell_behind_gets_a_round_when_its_head_is_not_the_reviewed_commit(self):
+        out, err, code = self.start(("behind",))
+        self.assertEqual(code, 3, out + err)
+        wt, sessions = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app"), self.sessions()
+        write(os.path.join(wt, "later.txt"), "later\n")
+        commit_all(wt, "after the verdicts")
+        self.start(again=True)
+        self.assertEqual(self.roles_started()[sessions], "agentic-worker")
+
+    def test_a_ticket_whose_branch_pipeline_failed_is_not_taken_up_without_a_worker(self):
+        out, err, code = self.start(("taken-back",))
+        self.assertEqual((code, self.run_status()["status"]), (3, "failed"), out + err)
+        sessions = self.sessions()
+        self.start(again=True)
+        self.assertEqual(self.roles_started()[sessions], "agentic-worker")
+
+    def test_a_stop_of_the_wait_takes_auto_merge_off_and_the_next_start_sets_it_again_without_a_session(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        ar.end_at_a_stop()
+        out, err, code = self.start(("running",) * 3, on_sleep=lambda: os.kill(os.getpid(), signal.SIGTERM))
+        self.assertEqual(code, 128 + signal.SIGTERM, out + err)
+        st = self.run_status()
+        self.assertEqual((st["status"], len(self.cancels())), ("waiting-for-merge", 1))
+        self.assertNotIn("auto_merge", st["merges"]["app"])
+        sessions = self.sessions()
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((self.sessions(), len(self.calls_of("PUT"))), (sessions, 2))
+
     def test_a_merge_step_that_ends_by_an_error_takes_its_auto_merge_back_and_the_next_start_sets_it_again(self):
         out, err, code = self.start(("running",), fake=self.answering(500, 3, self.reads_after_arming))
         self.assertEqual(code, 1, out + err)
@@ -5994,6 +6084,14 @@ class MasterCommands(Case):
 
         with mock.patch.dict(os.environ, env, clear=True), for_script_only("argparse", ArgumentParser=GivenArguments):
             return run(ar.main)
+
+    def test_a_command_ends_at_a_sigterm_like_at_an_error(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        with mock.patch.object(ar, "cmd_next", side_effect=lambda a: os.kill(os.getpid(), signal.SIGTERM)):
+            _, _, code = self.call("next", self.p)
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertEqual(self.lines()[-1]["exit"], 128 + signal.SIGTERM)
 
     def lines(self):
         file = os.path.join(self.p, ".agentic-run", "_master", "commands.jsonl")
