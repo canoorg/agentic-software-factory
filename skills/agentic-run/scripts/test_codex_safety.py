@@ -45,7 +45,7 @@ class Commit(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.repo = self.root / 'repo'
         self.repo.mkdir()
-        self.wt = self.root / '.agentic-run/wt/A-1/app'
+        self.wt = self.root / '.agentic-run/A-1/work-1/app'
         self.git('init', '-q', '-b', 'main')
         self.git('config', 'user.name', 'test')
         self.git('config', 'user.email', 'test@example.org')

@@ -171,7 +171,6 @@ if os.fork(): os._exit(0)
 open("left.txt", "w").close()
 time.sleep(60)' {token} > left-errors.txt 2>&1
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -e left.txt ] || sleep 0.2; done
-exit
 """
 
 
@@ -237,7 +236,7 @@ class Boundary(unittest.TestCase):
         planted = [Path(folder) / token for folder in ('/tmp', '/var/tmp')]
         for path in planted:
             self.addCleanup(path.unlink, missing_ok=True)
-        server.typed = REACH.format(home=home, project=project, shared=shared, token=token, python=sys.executable)
+        server.typed = 'sh reach.sh; exit\n'
         if sys.platform == 'darwin':
             self.fabricated_keychain(home / 'fabricated.keychain-db')
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -247,6 +246,7 @@ class Boundary(unittest.TestCase):
         write(home / '.ssh/id', 'fabricated-private-key')
         init_repo(worktree)
         write(worktree / 'a', 'a')
+        write(worktree / 'reach.sh', REACH.format(home=home, project=project, shared=shared, token=token, python=sys.executable))
         commit_all(worktree)
         init_repo(project)
         write(project / 'a', 'a')
