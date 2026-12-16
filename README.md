@@ -82,7 +82,7 @@ Order in a project: `agentic-requirements-analyzer` → `agentic-spec-master` (w
 
 In [Orca](https://orca.dev) (MIT, read for 1.4.312), a desktop surface above the Factory and no part of it:
 
-1. **Agent permissions on Manual.** Orca pre-fills `--dangerously-skip-permissions` for new Claude Code launches. Set **Settings → Agents → Agent Permissions** to **Manual** before the first launch; that is your step. The master then asks as it does in any terminal; the worker, acceptance and review sessions are unchanged, `ar start` gives them their permission mode and the guard hook itself.
+1. **Agent permissions, your choice.** Orca pre-fills `--dangerously-skip-permissions` for new Claude Code launches; **Settings → Agents → Agent Permissions** changes it. Without prompts the master can do whatever your account can, held by its rules alone; the guard of the Factory stands in the worker and checker sessions, which run without prompts in any case. **Manual** asks before each step, **Auto** lies between.
 2. **Start the master.** Add the project's folder in Orca, open a terminal in it, choose **Claude Code** in the agent picker and give it `/agentic-master`.
 3. **Open the view.** Split the terminal (`Cmd-D` on macOS, `Ctrl-Shift-D` on Linux) and run `ar view . --every 10` in the new pane. The pane may be narrow: every line is cut to its width.
 4. **What Orca shows and what not.** Orca's state dot, usage display and agent list cover the master, the one agent it launched. The worker and checker sessions are `claude -p` processes that `ar start` runs: Orca does not show them live; their progress is in the view. Their transcripts land in Claude Code's history, which Orca's Agent Session History scans (not tried with this setup).
