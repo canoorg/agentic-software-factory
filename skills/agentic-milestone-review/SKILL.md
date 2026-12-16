@@ -24,7 +24,7 @@ Write `docs/workflow/milestone-review-<M>.md`, in English. It is short-lived: it
 1. **Result**: tickets done, rounds of proofs, total minutes and cost, in three lines.
 2. **Functional decisions**: every changelog entry marked `functional, waits for the owner`, numbered, one line each: ticket, what was decided, your recommendation (confirm, confirm with a follow-up, change) and the reason in a few words. Say plainly when you know an entry only by its wording and have not seen the code.
 3. **Other critical decisions**: the entries of the kinds `rule`, `security`, `outside`, `gap`, one line each, for information. Mark one only when you would decide it differently now, with the ticket that changes it.
-4. **ADR check**: which entries deserve their own ADR or a new ADR that extends an existing one, by the criteria of the `adr` skill. Most get neither. Write the ADR yourself; it is a technical decision.
+4. **ADR check**: which entries deserve their own ADR or a new ADR that extends an existing one, by the criteria of the `agentic-adr` skill. Most get neither. Write the ADR yourself; it is a technical decision.
 5. **Fix tickets**: a table with ticket, origin ticket, cause, kind (platform defect, product defect, proof defect) and cost.
 6. **Open findings and gaps**: every open review finding and every `gap` entry, each with the ticket that covers it or one line saying why it stays. One without either becomes a ticket now (skill `agentic-create`).
 7. **Patterns**: what cost time or money more than once, with the number that shows it. No pattern without a number.
