@@ -9,7 +9,7 @@ Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licens
 Required:
 
 - **Claude Code** (tested with 2.1.325), with the login the owner made with it; no API key is needed.
-- **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2. **curl 7.84 or newer** for the calls to GitLab.
+- **Git 2.40 or newer** (the merge step uses `git merge-tree --merge-base`; `ar check` reports an older one) and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2. **curl 7.84 or newer** for the calls to GitLab.
 - **macOS or Linux.** What differs is in the table under "Providers". The watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app, used on macOS; without it, and on Linux, the owner restarts a paused run (what a Linux watchdog would take: `skills/agentic-install/SKILL.md`, step 8).
 
 The author's choices, needed only by projects that use them:
@@ -18,7 +18,7 @@ The author's choices, needed only by projects that use them:
 - **`agentic-run.defaults.json`:** `tools` holds only what every project needs (`git`, `jq`) and `services` is empty; a project names its own stack under `tools` and `services` of its contract (`.claude/agentic-run.json`). The `forbidden` guard patterns fit a Kubernetes, Terraform and Google Cloud project; a different stack edits that list in its own copy.
 - **`rtk`**, a token-saving CLI proxy: `CLAUDE.md` imports `RTK.md`. Without `rtk` the text is loaded and changes nothing; delete the line `@RTK.md` if you do not want it.
 
-The tests and a secret scan of the whole history (gitleaks, allow file `.gitleaks.toml`, one reason per entry) run by themselves: on GitLab, the source of truth, `.gitlab-ci.yml` runs them on every branch; on GitHub, the mirror, `.github/workflows/tests.yml` runs the same suites on every push and pull request. A test keeps both lists equal and fails when a test file is in neither. The pipeline asks for runners with the tag in `RUNNER_TAG` (`gcp`, the owner's group); a copy of the repo on another GitLab sets the CI/CD variable `RUNNER_TAG` of its project to the tag of its own runner. It needs no credential and includes nothing of another project, so a copy is tested as it is.
+The tests and a secret scan of the whole history (gitleaks, allow file `.gitleaks.toml`, one reason per entry) run by themselves on the GitHub mirror at every push and pull request (`.github/workflows/tests.yml`). GitLab, the source of truth, runs no pipeline for this repo: run the suites of section "Tests" before a push.
 
 ## Providers
 
@@ -36,7 +36,7 @@ Offline proofs, without a model call: `test_role_sessions.py` runs whole tickets
 |---|---|---|
 | GitLab token | Keychain (`security`) | Secret Service (`secret-tool`, package `libsecret-tools`), entry `service GITLAB_TOKEN` |
 | Failure notice | `osascript` | `notify-send`, where installed; the failure file is written in any case |
-| Weekly rotation, pull of the setup | `launchd` jobs in `skills/agentic-run/launchd/` | systemd user timers in `skills/agentic-run/systemd/`, the same commands at the same times; a test compares them |
+| Weekly token rotation, if the owner wants it | a `launchd` job in `skills/agentic-run/launchd/` | a systemd user timer in `skills/agentic-run/systemd/`, the same command at the same times; a test compares them |
 
 ## Install
 
@@ -136,10 +136,9 @@ The repos of one ticket merge in the order of the contract key `merge_order`. A 
 
 ```
 python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
+python3 ~/.claude/skills/agentic-run/scripts/test_role_sessions.py
 python3 ~/.claude/skills/agentic-run/scripts/test_factory_recovery.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
-python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
-python3 ~/.claude/skills/agentic-run/scripts/test_schedules.py
 python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
 python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py
 ```
@@ -167,27 +166,9 @@ Only Claude Code runs sessions today. A second CLI that runs headless plugs in w
 - **Usage:** one JSON object at the end with `is_error`, `num_turns`, `session_id`, `usage` (the four token counts), `total_cost_usd` or nothing, and `modelUsage` per model with `costUSD` and `outputTokens`; what it does not report is recorded as "not reported" and compares nothing.
 - **Limits:** the effort levels it takes, a list per provider beside `CLAUDE_EFFORTS` (today one list, Claude Code's), and a usage limit as an error text that names its reset (`limit ... resets 3pm`), so the script waits for it.
 
-## Rollout to subscribers
+## Update
 
-A commit on the default branch of this repo reaches every subscribed machine without a person. The subscribers are the contributors of the repo; there is no list to maintain. The rollout is fire and forget: nobody confirms it and nobody waits for it, and a failure shows a notification on the machine and holds nothing up. The master pushes the default branch only after he read the merged diff.
-
-`pull_setup.py` is the pull job of a machine. Every 15 minutes and at login it fetches `origin` of `~/.claude` and fast-forwards the branch that is `origin`'s default branch to the fetched head, only when all hold: the tests of that commit passed where `origin` is (below); no tracked file of `~/.claude` is changed; no `agentic-run.py start` process runs; the head is a fast-forward of the local branch; the repo's own git config (not the user's global one) defines no filter and no http extraheader. No hook, fsmonitor or filter of the repo runs for its git calls, and no `~/.netrc`, header, askpass or credential helper of the user reaches a remote. Every pull, refusal, deferral and failure writes one line (time, outcome, commit, reason) to `~/.claude/state/pull-setup.log`; a refusal or failure also shows a notification and leaves commit and tree as they were. A start that runs or a pipeline still going is deferred without a notification: the next tick tries again.
-
-A subscriber receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `PRINCIPLES.md`, and code that then runs with his rights. A machine subscribes to one of the two places by the `origin` of `~/.claude`; an SSH URL is refused, it would use the user's private key:
-
-| | GitLab, the source of truth | GitHub, the mirror |
-|---|---|---|
-| Who | the owner and whoever he gives access to the private project | anyone |
-| `origin` | `git -C ~/.claude remote set-url origin https://gitlab.com/canoorg/agentic-software-factory.git` | `git -C ~/.claude remote set-url origin https://github.com/canoorg/agentic-software-factory.git` |
-| Pulled when | the newest pipeline of exactly that commit ended `success` | GitHub's run of `.github/workflows/tests.yml` for that commit ended `success` |
-| Token | the GitLab token (section "GitLab token"), read at each tick; without it nothing is fetched. `curl` gets it on standard input, git from a credential cache that took it on standard input, answers for `https://gitlab.com` alone and ends with the tick | none; without a token GitHub allows 60 API calls an hour per address, and a tick calls the API only when `origin` has a head the machine does not have |
-| Reaches the machine | as soon as the pipeline of the pushed commit is green | after the owner pushed the mirror |
-
-No pipeline yet, a failed and a canceled one are refused with a notification; a created, pending or running one is deferred. Each call to GitLab or GitHub ends after 30 seconds.
-
-Subscribe on macOS: `cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.pull-setup.plist ~/Library/LaunchAgents/` and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist`. Leave: `launchctl bootout gui/$(id -u)/agentic-software-factory.pull-setup`, then delete the copied plist.
-
-Subscribe on Linux: `mkdir -p ~/.config/systemd/user`, `cp ~/.claude/skills/agentic-run/systemd/agentic-software-factory.pull-setup.* ~/.config/systemd/user/`, `systemctl --user daemon-reload` and `systemctl --user enable --now agentic-software-factory.pull-setup.timer`. Leave: `systemctl --user disable --now agentic-software-factory.pull-setup.timer`, then delete the two copied files and run `systemctl --user daemon-reload`.
+A machine updates by hand, never by itself: fetch, read what comes, fast-forward, prove. The commands are step 7 of `skills/agentic-install/SKILL.md`, the same on macOS and Linux; a rollback is there too. The update receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `PRINCIPLES.md`, and code that then runs with the user's rights, so read the diff first.
 
 ## GitLab token
 

@@ -254,9 +254,11 @@ class SkillInventory(unittest.TestCase):
         self.assertRegex(read(os.path.join(REPO, "README.md")), r"(?m)^\| `%s` \|" % SKILL)
 
 
-WALKED = ("check", "clone", "version", "token", "schedule", "lint", "ticket", "upgrade", "rollback", "return", "cleanup")
-NOT_WALKED = {"store-token": "it prompts for the value", "load-schedule": "it loads into launchd or systemd"}
+WALKED = ("check", "adopt", "clone", "version", "token", "schedule", "lint", "ticket", "review-update", "update", "rollback",
+          "return", "cleanup")
+NOT_WALKED = {"store-token": "it prompts for the value"}
 STORE = "security" if sys.platform == "darwin" else "secret-tool"
+LOADER = "launchctl" if sys.platform == "darwin" else "systemctl"
 STORED = "made-up-entry"
 CLAUDE_SHIM = r"""
 import os, sys
@@ -277,6 +279,13 @@ if mode == "denied":
     sys.exit(51)
 sys.stdout.write(open(os.environ["FAKE_STORE"]).read() + "\n")
 """
+FAKE_LOADER = r"""
+import json, os, sys
+with open(os.environ["FAKE_LOADED"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+"""
+CLAUDE_CODE_FILES = {"settings.json": '{"theme": "dark"}\n', "history.jsonl": '{"display": "hello"}\n',
+                     "projects/-work/session.jsonl": '{"type": "user"}\n', "CLAUDE.md": "My own rules.\n"}
 
 
 def blocks(text):
@@ -288,8 +297,8 @@ def blocks(text):
 
 
 class AnotherMachine(unittest.TestCase):
-    """The way of the install document from an empty home to a first ticket, an upgrade and a rollback, offline: the repo is
-    a local bare repo, the CLI of the provider a stand-in, the token store a fake helper."""
+    """The way of the install document to another machine, offline: the repo is a local bare repo, the CLI of the provider,
+    the token store and the service manager are stand-ins. The home starts as Claude Code leaves it at its first start."""
 
     @classmethod
     def setUpClass(cls):
@@ -315,24 +324,28 @@ class AnotherMachine(unittest.TestCase):
         os.makedirs(self.bin)
         os.symlink(sys.executable, os.path.join(self.bin, "python3"))
         for name, body in (("fake-claude.py", FAKE_CLAUDE), ("claude", "#!" + sys.executable + CLAUDE_SHIM),
-                           (STORE, "#!" + sys.executable + FAKE_STORE)):
+                           (STORE, "#!" + sys.executable + FAKE_STORE), (LOADER, "#!" + sys.executable + FAKE_LOADER)):
             write(os.path.join(self.bin, name), body)
             os.chmod(os.path.join(self.bin, name), 0o755)
         self.store = os.path.join(os.path.dirname(self.home), "store")
         write(self.store, STORED)
-        write(os.path.join(self.home, ".gitconfig"), "[user]\n\tname = Walker\n\temail = walker@example.org\n")
         self.example = os.path.join(self.home, "agentic-example")
+        self.loaded = os.path.join(os.path.dirname(self.home), "loaded.jsonl")
         self.env = {"HOME": self.home, "PATH": self.bin + os.pathsep + "/usr/bin:/bin", "URL": self.bare, "LANG": "C.UTF-8",
-                    "GIT_CONFIG_NOSYSTEM": "1", "FAKE_STORE": self.store, "TMPDIR": os.path.join(os.path.dirname(self.home), "tmp"),
+                    "GIT_CONFIG_NOSYSTEM": "1", "FAKE_STORE": self.store, "FAKE_LOADED": self.loaded,
+                    "TMPDIR": os.path.join(os.path.dirname(self.home), "tmp"),
                     "LC_FAKE_RUN": os.path.join(self.example, ".agentic-run", "EX-1"), "LC_FAKE_MODE": "push",
                     "LC_FAKE_PUSH": os.path.join(self.home, ".claude", "skills", "agentic-run", "scripts", "agentic-push-ticket.py")}
         os.makedirs(self.env["TMPDIR"])
 
-    def walk(self, label, **env):
+    def identity(self):
+        write(os.path.join(self.home, ".gitconfig"), "[user]\n\tname = Walker\n\temail = walker@example.org\n")
+
+    def walk(self, label, code=0, **env):
         r = subprocess.run(["sh", "-ec", self.doc[label]], cwd=self.home, env=dict(self.env, **env), capture_output=True,
                            text=True, timeout=600)
-        self.assertEqual(r.returncode, 0, "%s: %s%s" % (label, r.stdout, r.stderr))
-        return r.stdout
+        self.assertEqual(r.returncode, code, "%s: %s%s" % (label, r.stdout, r.stderr))
+        return r.stdout + r.stderr
 
     def head(self):
         return git(os.path.join(self.home, ".claude"), "rev-parse", "HEAD")
@@ -344,15 +357,20 @@ class AnotherMachine(unittest.TestCase):
                            env=dict(self.env, **env), capture_output=True, text=True, timeout=60)
         return r.stdout.strip()
 
-    def test_every_block_of_the_document_is_walked_or_named_with_why_not(self):
+    def test_the_way_from_a_home_of_claude_code_to_a_first_ticket_an_update_and_a_rollback(self):
         self.assertEqual(sorted(self.doc), sorted(WALKED + tuple(NOT_WALKED)))
-
-    def test_the_way_from_an_empty_home_to_a_first_ticket_an_upgrade_and_a_rollback(self):
-        record = []
-        self.walk("clone")
+        for name, text in CLAUDE_CODE_FILES.items():
+            write(os.path.join(self.home, ".claude", name), text)
+        self.assertIn("git has no user.email", self.walk("check", code=1))
+        self.identity()
         self.assertIn("Python 3.", self.walk("check"))
-        record.append(self.walk("version"))
-        self.assertEqual(self.head(), self.release)
+
+        self.assertEqual(self.walk("adopt").strip(), "M CLAUDE.md")
+        setup = os.path.join(self.home, ".claude")
+        self.assertEqual({name: read(os.path.join(setup, name)) for name in CLAUDE_CODE_FILES}, CLAUDE_CODE_FILES)
+        self.assertEqual(git(setup, "status", "--porcelain"), "M CLAUDE.md")
+        self.assertEqual(sorted(git(setup, "ls-files").splitlines()), sorted(repo_files()))
+        record = [self.walk("version")]
         self.assertIn(self.release, record[-1])
 
         self.assertEqual(self.walk("token").strip(), "token present")
@@ -364,19 +382,20 @@ class AnotherMachine(unittest.TestCase):
         placed = os.path.join(self.home, "Library", "LaunchAgents") if sys.platform == "darwin" else \
             os.path.join(self.home, ".config", "systemd", "user")
         jobs = sorted(os.listdir(placed))
-        self.assertEqual(len(jobs), 2 if sys.platform == "darwin" else 4, jobs)
+        self.assertEqual({name.split(".")[1] for name in jobs}, {"rotate-gitlab-token"})
         for name in jobs:
-            text = read(os.path.join(placed, name))
             self.assertEqual(os.stat(os.path.join(placed, name)).st_mode & 0o022, 0, name)
-            for script in re.findall(r"\$\$?HOME/\.claude/(skills/agentic-run/scripts/\w+\.py)", text):
-                self.assertTrue(os.path.isfile(os.path.join(self.home, ".claude", script)), script)
+            for script in re.findall(r"\$\$?HOME/\.claude/(skills/agentic-run/scripts/\w+\.py)", read(os.path.join(placed, name))):
+                self.assertTrue(os.path.isfile(os.path.join(setup, script)), script)
+        loaded = read(self.loaded)
+        self.assertIn("agentic-software-factory.rotate-gitlab-token", loaded)
+        self.assertIn("bootstrap" if sys.platform == "darwin" else "enable", loaded)
 
         lint = self.walk("lint")
         self.assertIn("Lint: 0 problem(s)", lint)
         self.assertIn("exit 0", lint)
 
-        ticket = self.walk("ticket")
-        self.assertIn("TICKET EX-1: DONE (done)", ticket)
+        self.assertIn("TICKET EX-1: DONE (done)", self.walk("ticket"))
         self.assertEqual(git(self.example, "worktree", "list", "--porcelain").count("worktree "), 1)
         self.assertEqual(git(self.example, "branch", "--list", "ticket/EX-1"), "")
         tried = sorted(set(read(os.path.join(self.env["LC_FAKE_RUN"], "push.txt")).splitlines()))
@@ -389,25 +408,28 @@ class AnotherMachine(unittest.TestCase):
         git(self.work, "push", "-q", self.bare, "main")
         later = git(self.work, "rev-parse", "HEAD")
         self.addCleanup(git, self.bare, "update-ref", "refs/heads/main", self.release)
-        self.walk("upgrade")
+        self.assertIn("later release", self.walk("review-update"))
+        self.assertEqual(self.head(), self.release)
+        self.walk("update")
         record.append(self.walk("version"))
         self.assertEqual(self.head(), later)
         self.walk("rollback")
         record.append(self.walk("version"))
         self.assertEqual(self.head(), self.release)
-        self.assertEqual(git(os.path.join(self.home, ".claude"), "status", "--porcelain"), "")
+        self.assertEqual(git(setup, "status", "--porcelain"), "M CLAUDE.md")
         self.walk("return")
-        self.assertEqual((self.head(), git(os.path.join(self.home, ".claude"), "symbolic-ref", "--short", "HEAD")), (later, "main"))
+        self.assertEqual((self.head(), git(setup, "symbolic-ref", "--short", "HEAD")), (later, "main"))
 
         self.assert_nothing_of_this_machine()
         self.assert_no_process_left()
         self.walk("cleanup")
         self.assertFalse(os.path.exists(self.example))
-        print("\nHost proof %s %s, Python %s, %s: fresh %s, upgraded %s, rolled back %s" % (
+        print("\nHost proof %s %s, Python %s, %s: fresh %s, updated %s, rolled back %s" % (
             platform.system(), platform.release(), platform.python_version(), git(self.root, "--version"),
             *[re.search(r"[0-9a-f]{40}", line).group(0)[:12] for line in record]), file=sys.stderr)
 
     def test_a_start_meets_the_lock_of_another_process_and_runs_once_that_process_was_killed(self):
+        self.identity()
         self.walk("clone")
         script = os.path.join(self.home, ".claude", "skills", "agentic-run", "scripts", "agentic-run.py")
         holder = subprocess.Popen([sys.executable, "-c", "import importlib.util, sys; spec = importlib.util.spec_from_file_location("
@@ -417,9 +439,7 @@ class AnotherMachine(unittest.TestCase):
         self.addCleanup(holder.wait, 30)
         self.addCleanup(holder.kill)
         self.assertEqual(holder.stdout.readline().strip(), "True")
-        r = subprocess.run(["sh", "-ec", self.doc["ticket"]], cwd=self.home, env=self.env, capture_output=True, text=True, timeout=600)
-        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        self.assertIn("Locked: repo-example (by OTHER-1)", r.stderr)
+        self.assertIn("Locked: repo-example (by OTHER-1)", self.walk("ticket", code=4))
         self.assertFalse(os.path.exists(os.path.join(self.example, ".agentic-run", "wt", "EX-1")))
         holder.kill()
         holder.wait(30)

@@ -64,6 +64,7 @@ import http.server
 from html.parser import HTMLParser
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -1255,6 +1256,9 @@ def name_row(name, checklist, cfg):
     return "EXEMPT", reason
 
 
+GIT_MINIMUM = (2, 40)
+
+
 def cmd_check(a):
     """Readiness of a project for the workflow. Starts services that are down when the contract says how."""
     project = os.path.abspath(a.project)
@@ -1269,6 +1273,10 @@ def cmd_check(a):
     providers = c.get("providers") or {"claude": {"cli": "claude"}}
     installed = [name for name in sorted(providers) if shutil.which(providers[name].get("cli", ""))]
     row(bool(installed), "CLI of a provider", "installed: " + (", ".join(installed) or "none of " + ", ".join(sorted(providers))))
+    git_version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip()
+    found = re.search(r"(\d+)\.(\d+)", git_version)
+    new_enough = bool(found) and tuple(map(int, found.groups())) >= GIT_MINIMUM
+    row(new_enough, "Git %d.%d or newer" % GIT_MINIMUM, "" if new_enough else git_version)
     for agent in AGENTS + (QA_AGENT,) * (c["qa"] == "batch"):
         row(os.path.isfile(os.path.join(HOME, ".claude", "agents", agent + ".md")), "Agent " + agent)
     row(len(load_tickets(project, c)) > 0, "Tickets readable")
@@ -6025,8 +6033,11 @@ def cmd_qa(a):
     runs = os.path.join(project, ".agentic-run", "qa")
     old = [base for base in (runs, os.path.join(runs, ".control")) if os.path.isdir(os.path.join(base, scope))]
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(os.path.getmtime(os.path.join(old[0], scope)))) if old else ""
+    names = itertools.chain(["%s-%s" % (scope, stamp)], ("%s-%s-%d" % (scope, stamp, n) for n in itertools.count(2)))
+    kept = next(name for name in names
+                if not any(os.path.exists(os.path.join(base, name)) for base in (runs, os.path.join(runs, ".control"))))
     for base in old:
-        os.rename(os.path.join(base, scope), "%s-%s" % (os.path.join(base, scope), stamp))
+        os.rename(os.path.join(base, scope), os.path.join(base, kept))
     folder, control = (os.path.join(base, scope) for base in (runs, os.path.join(runs, ".control")))
     os.makedirs(folder)
     os.makedirs(control)

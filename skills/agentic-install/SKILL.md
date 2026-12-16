@@ -10,7 +10,9 @@ Sets the repo up as `~/.claude` and proves it. Every step looks first and change
 
 On a new machine this file is not yet in `~/.claude`: the owner clones the repo anywhere and tells you to read `<clone>/skills/agentic-install/SKILL.md`. Call that folder `<clone>` below.
 
-This is the one document that carries an installation to another machine, macOS or Linux: tools, place, token, schedules, proof, first ticket, upgrade and rollback. Its blocks marked `sh <name>` run in a POSIX shell on either system; run each with `sh -e`, so that the first error stops it, and with `URL` set to the `https://` address of the repo (`git -C <clone> remote get-url origin`). `test_skill_inventory.py` walks every block in an empty home, offline, with a stand-in for the CLI and the token store, on macOS and on Linux; a block it cannot walk is named there with the reason.
+This is the one document that carries an installation to another machine, macOS or Linux: tools, place, token, the rotation schedule, proof, first ticket, update and rollback. Its blocks marked `sh <name>` run in a POSIX shell on either system; run each with `sh -e`, so that the first error stops it, and with `URL` set to the `https://` address of the repo (`git -C <clone> remote get-url origin`). `test_skill_inventory.py` walks every block offline in a home that holds only what Claude Code made, with stand-ins for the CLI, the token store and the service manager, on macOS and on Linux; the one block it cannot walk is named there with the reason.
+
+Where to clone from: a stranger clones the public mirror `https://github.com/canoorg/agentic-software-factory.git` and needs no login. The owner and whoever he gives access clone the private source of truth `https://gitlab.com/canoorg/agentic-software-factory.git`: git asks for a user name and a password there, the password being a personal access token of his own with the scope `read_repository`, kept by his git credential helper (`osxkeychain` on macOS, `libsecret` on Linux); it is never written into the address. The update of step 7 fetches from the same place with the same login.
 
 ## 0. What only the human can do: ask first
 
@@ -20,9 +22,9 @@ Before you change anything, put these to the user as one numbered list, each wit
 2. **Decide on every file that exists and differs** (step 2): keep his, take the repo's, or merge; and whether an own `CLAUDE.md` gets the line `@PRINCIPLES.md`.
 3. **Say which other tools he uses** (Antigravity), so that only their links are made (step 3).
 4. **Log in to Claude Code**; you never see a login or a code.
-5. **Create the GitLab token** in his own account and type it into the Keychain or the Secret Service himself, in his own terminal (step 4); only when his projects use GitLab or the machine subscribes to the setup on GitLab.
+5. **Create the GitLab token** in his own account and type it into the Keychain or the Secret Service himself, in his own terminal (step 4); only when his projects use GitLab.
 6. **Install the plugins and skills the areas name** (step 4), or say which areas he does not use.
-7. **Say whether the token rotation and the pull of the setup are loaded** (step 4), and whether the line `@RTK.md` stays.
+7. **Say whether the weekly token rotation runs** (step 4), and whether the line `@RTK.md` stays.
 8. **Say what the setup may do on his machine by itself:** nothing is installed, deleted or overwritten without his yes; which questions he wants asked each time and which once.
 9. **Say whether the first ticket runs** (step 6): it starts real sessions of the CLI, which use his subscription or cost money.
 
@@ -35,20 +37,20 @@ Check each with the command given; report what is missing with its install comma
 | Tool | Check | Why |
 |---|---|---|
 | macOS or Linux | `uname -s` is `Darwin` or `Linux` | macOS: Keychain (`security`), `launchd`, `osascript` for notices. Linux: Secret Service (`secret-tool`, package `libsecret-tools`) for the GitLab token, systemd user timers for the schedules, `notify-send` for notices where installed |
-| Git | `git --version` | the repo, worktrees of the runs |
+| Git 2.40 or newer | `git --version` | the repo, worktrees of the runs; the merge step uses `git merge-tree --merge-base`, new in 2.40 |
 | Python 3.11 or newer | `python3 --version` | the scripts use the standard library only, no `pip`; the tests read TOML with `tomllib` |
 | The CLI of a listed provider | `claude --version` (today Claude Code) | the master and every ticket session |
 | git identity | `git config --global user.email` | the commits of a ticket and of its merge |
 
-The repo pins no version of these. The tests were last green on Python 3.15.2, Git 2.51.0 and Claude Code 2.1.325; report the versions you find next to these.
+Apart from these minimums the repo pins no version. The tests were last green on Python 3.15.2, Git 2.51.0 and Claude Code 2.1.325; report the versions you find next to these.
 
 The same checks in one block; it stops at the first that is missing:
 
 ```sh check
 uname -s
-git --version
-python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version; print("Python", sys.version.split()[0])'
-git config --global user.email
+git --version | awk '{ split($3, v, "."); if (v[1] < 2 || v[1] == 2 && v[2] < 40) { print "git " $3 " is older than 2.40" > "/dev/stderr"; exit 1 } print }'
+python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python %s is older than 3.11" % sys.version.split()[0]; print("Python", sys.version.split()[0])'
+git config --global user.email >/dev/null || { echo 'git has no user.email: git config --global user.name "<name>" and git config --global user.email "<address>"' >&2; exit 1; }
 claude --version
 ```
 
@@ -65,7 +67,20 @@ The scripts and the skills name `~/.claude/...`; the repo must be checked out th
 git clone -q "$URL" ~/.claude
 ```
 
-- **`~/.claude` exists without `.git`** (Claude Code made it): `git clone --no-checkout <url> <tmp>`, `mv <tmp>/.git ~/.claude/.git`, `git -C ~/.claude reset -q`. The working files are untouched. Restore `.gitignore` first (`git -C ~/.claude checkout -- .gitignore`, after asking if it exists), so the whitelist hides Claude Code's own files. Then `git -C ~/.claude status --short` lists every other tracked file that is not as in the repo: ` D` (missing) or ` M` (differs). Restore the missing ones with `git -C ~/.claude checkout -- <file>`. For each ` M` show `git -C ~/.claude diff -- <file>` and ask: the repo's version (`checkout`) or the local one (keep, the file stays modified). For `CLAUDE.md` offer a third choice: keep the owner's own file and add the line `@PRINCIPLES.md` to it; without that line the global rules are not loaded.
+- **`~/.claude` exists without `.git`**, the usual case: Claude Code made the folder at its first start. The block below takes the history in without touching a working file, restores the whitelist `.gitignore` when there is none (an existing one is listed below instead), so that Claude Code's own files stay untracked, restores every tracked file that is missing, and lists what differs:
+
+```sh adopt
+T=$(mktemp -d)
+git clone -q --no-checkout "$URL" "$T/setup"
+mv "$T/setup/.git" ~/.claude/.git
+rm -rf "$T"
+git -C ~/.claude reset -q
+[ -e ~/.claude/.gitignore ] || git -C ~/.claude checkout -- .gitignore
+git -C ~/.claude ls-files --deleted | while read -r file; do git -C ~/.claude checkout -- "$file"; done
+git -C ~/.claude status --short
+```
+
+  Every line it prints is a tracked file of the owner's that differs (` M`). For each show `git -C ~/.claude diff -- <file>` and ask: the repo's version (`git -C ~/.claude checkout -- <file>`) or the local one (keep, the file stays modified). For `CLAUDE.md` offer a third choice: keep the owner's own file and add the line `@PRINCIPLES.md` to it; without that line the global rules are not loaded.
 - **`~/.claude` is another Git repo:** stop and ask.
 
 Afterwards `<clone>` is no longer needed; say so, delete nothing.
@@ -103,41 +118,32 @@ Darwin) security add-generic-password -a "$USER" -s GITLAB_TOKEN -w ;;
 esac
 ```
 
-  The pipeline gate needs it, and so does the pull of the setup from GitLab. A store that is missing, locked or refuses is a failure and never falls back to a variable or a file. A project whose repos have `"pipeline": false` and no `push_url` runs without it, and so does the proof below.
+  The pipeline gate needs it. A store that is missing, locked or refuses is a failure and never falls back to a variable or a file. A project whose repos have `"pipeline": false` and no `push_url` runs without it, and so does the proof below.
 - **`rtk` (optional):** `CLAUDE.md` imports `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so, and offer to delete the line `@RTK.md` from `~/.claude/CLAUDE.md` (the file then stays modified).
-- **Setup pull job (optional, a subscription):** a contributor subscribes to the rollout by loading the pull job and leaves by unloading it; the README, section "Rollout to subscribers", has the commands for both systems. A subscriber receives the whole tracked setup, which then runs with his rights; the rollout is fire and forget, a failure shows a notification and a line in `~/.claude/state/pull-setup.log`. Load it only on the owner's word, and only when `origin` of `~/.claude` is the `https://` address of the GitLab project (then the GitLab token must be stored) or of the public GitHub mirror; the README table names both.
-- **Token rotation (optional):** weekly, with the commands of the README, section "GitLab token"; load it only on the owner's word.
-
-  Both schedules are files of the repo: launchd jobs on macOS, systemd user timers on Linux, the same commands at the same times. Place them (a launchd job that others may write is refused, hence `chmod`):
+- **Token rotation (optional, only on the owner's word):** `rotate_token.py` renews the token through GitLab every Sunday at 03:17 and at each login (README, section "GitLab token"). A launchd job on macOS, a systemd user timer on Linux, the same command at the same times. A file placed for launchd or systemd runs from the next login on, so placing is switching on: the block does both in one step, and nothing is placed without the owner's yes.
 
 ```sh schedule
 case "$(uname -s)" in
 Darwin) mkdir -p ~/Library/LaunchAgents
-  cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.*.plist ~/Library/LaunchAgents/
-  chmod 644 ~/Library/LaunchAgents/agentic-software-factory.*.plist ;;
+  cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.rotate-gitlab-token.plist ~/Library/LaunchAgents/
+  chmod 644 ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist ;;
 *) mkdir -p ~/.config/systemd/user
-  cp ~/.claude/skills/agentic-run/systemd/agentic-software-factory.* ~/.config/systemd/user/
-  chmod 644 ~/.config/systemd/user/agentic-software-factory.* ;;
+  cp ~/.claude/skills/agentic-run/systemd/agentic-software-factory.rotate-gitlab-token.* ~/.config/systemd/user/
+  chmod 644 ~/.config/systemd/user/agentic-software-factory.rotate-gitlab-token.*
+  systemctl --user daemon-reload
+  systemctl --user enable --now agentic-software-factory.rotate-gitlab-token.timer ;;
 esac
 ```
 
-  and load those the owner wants, `JOB` being `pull-setup` or `rotate-gitlab-token`:
-
-```sh load-schedule
-case "$(uname -s)" in
-Darwin) launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/agentic-software-factory.$JOB.plist ;;
-*) systemctl --user daemon-reload && systemctl --user enable --now agentic-software-factory.$JOB.timer ;;
-esac
-```
-
-  A placed file that is not loaded runs nothing; delete it when the owner wants neither.
+  Switch it off with the commands of the README, section "GitLab token", and delete the placed files.
 
 ## 5. Proof
 
 Run and quote the summary line of each; any other result is a failed installation, reported with its output:
 
 1. `python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py` ends with `OK`.
-2. `python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py`, `python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py` and `python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py` each end with `OK`.
+2. `python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py` and `python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py` each end with `OK`.
 3. Lint of an example project ends with `Lint: 0 problem(s)` and exit 0:
 
 ```sh lint
@@ -170,7 +176,7 @@ It ends with `TICKET EX-1: DONE (done)`: the ticket merged into `main`, its work
 rm -rf ~/agentic-example ~/agentic-example-remote.git
 ```
 
-## 7. Version, upgrade and rollback
+## 7. Version, update and rollback
 
 The version of an installation is the commit of `~/.claude`; quote it with the host in the report:
 
@@ -178,21 +184,29 @@ The version of an installation is the commit of `~/.claude`; quote it with the h
 printf 'setup %s on %s %s, %s, %s\n' "$(git -C ~/.claude rev-parse HEAD)" "$(uname -s)" "$(uname -r)" "$(python3 --version)" "$(git --version)"
 ```
 
-An upgrade is a fast-forward, nothing else; the commit before it is kept for a rollback. A machine with the pull job loaded upgrades by itself and needs no hand:
+Nothing updates the installation by itself. An update is: fetch, read what comes, fast-forward, prove. Fetch and list what comes:
 
-```sh upgrade
-mkdir -p ~/.claude/state
-git -C ~/.claude rev-parse HEAD > ~/.claude/state/setup-before-upgrade
-git -C ~/.claude pull -q --ff-only
+```sh review-update
+git -C ~/.claude fetch -q
+git -C ~/.claude log --oneline HEAD..@{u}
+git -C ~/.claude diff --stat HEAD...@{u}
 ```
 
-A rollback checks out the commit before the upgrade without a branch. Unload the pull job first (step 4): it refuses to pull while `~/.claude` stands on no branch, and would show a notification at each tick.
+Read the whole change with `git -C ~/.claude diff HEAD...@{u}`: it is code that runs with the owner's rights. Then fast-forward, keeping the commit before it for a rollback, and run the proof of step 5 again:
+
+```sh update
+mkdir -p ~/.claude/state
+git -C ~/.claude rev-parse HEAD > ~/.claude/state/setup-before-update
+git -C ~/.claude merge -q --ff-only @{u}
+```
+
+A rollback checks out the commit before the update without a branch:
 
 ```sh rollback
-git -C ~/.claude checkout -q --detach "$(cat ~/.claude/state/setup-before-upgrade)"
+git -C ~/.claude checkout -q --detach "$(cat ~/.claude/state/setup-before-update)"
 ```
 
-Back to the newest commit of the branch, and then load the pull job again:
+Back to the newest commit of the branch:
 
 ```sh return
 git -C ~/.claude checkout -q -
@@ -201,7 +215,8 @@ git -C ~/.claude checkout -q -
 ## 8. Limits on Linux
 
 - **The watchdog** that wakes the master after a usage limit is a scheduled task of the Claude desktop app (skill `agentic-watchdog`), which this setup uses on macOS only. On Linux the owner restarts a paused run himself. What a Linux watchdog would take, not built: the decision is already a script, `ar watchdog <project>` prints `IDLE <reason>` or `WAKE <session id> <reason>` and calls no model, so a systemd user timer could run it every few minutes at no cost; on `WAKE` it would resume the master with `claude -p --resume <session id> "Watchdog: <reason>"`. Missing for that: the standing task would have to name the CLI session id of a master that runs in a terminal (today it names the `local_…` id of the desktop app), the resumed session runs without a person watching it and needs the master's permission mode set on the command line, and its answer goes to no window, so the master would have to write what it did to its own files.
-- **Notices** need `notify-send` and a desktop session; without them the log lines and failure files of `~/.claude/state/` are the only notice.
+- **The Secret Service** answers only inside a session with a message bus and an unlocked keyring, as a desktop login has (GNOME Keyring, KWallet). On a headless machine `secret-tool` reaches none: the token cannot be stored or read, the rotation fails closed at each Sunday and login with one line in `~/.claude/state/gitlab-token-rotation-failed.txt`, and the pipeline gate has no token. There, do not load the rotation; renew the token in GitLab by hand before it ends, and use projects whose repos need no gate (`"pipeline": false`) or run the master in a desktop session.
+- **Notices** need `notify-send` and a desktop session; without them the files of `~/.claude/state/` are the only notice.
 - **A user timer** runs while the user is logged in, as a launchd agent does; `loginctl enable-linger` would let it run without a login, which this setup does not ask for.
 - **WSL2** follows the Linux layout and is not proven on a real host.
 

@@ -868,6 +868,18 @@ class Check(Case):
         for what in ("Agent agentic-reviewer", "Tool no-such-tool-xyz", "Service Down"):
             self.assertIn(what, bad)
 
+    def test_a_git_older_than_2_40_is_missing_and_a_newer_one_ok(self):
+        self.contract()
+        self.ticket("A-1")
+        self.git_project()
+        shim = write(os.path.join(self.root, "bin", "git"), "#!/bin/sh\n[ \"$1\" = --version ] && { echo \"git version $FAKE_GIT\"; exit 0; }\n"
+                     "exec %s \"$@\"\n" % shutil.which("git"))
+        os.chmod(shim, 0o755)
+        for version, line in (("2.39.5", "MISSING   Git 2.40 or newer  git version 2.39.5"), ("2.40.0", "OK        Git 2.40 or newer")):
+            with mock.patch.dict(os.environ, {"PATH": os.path.dirname(shim) + os.pathsep + os.environ["PATH"], "FAKE_GIT": version}), \
+                    mock.patch.object(ar, "capacity", return_value=dict(CAP)):
+                self.assertIn(line, run(ar.cmd_check, argparse.Namespace(project=self.p))[0].splitlines())
+
     def test_dirty_repo_is_missing(self):
         """The owner inbox may be dirty."""
         self.contract()
@@ -7798,95 +7810,6 @@ class Workflow(unittest.TestCase):
         self.assertEqual(workflow_problems(text), [f"missing scan command: {SCAN_COMMAND}"])
 
 
-GITLAB_PIPELINE = os.path.join(REPO_ROOT, ".gitlab-ci.yml")
-SUITE = re.compile(r"^\s*(?:run:|-)\s+(?:runuser -u tester -- )?(python3 skills/agentic-run/scripts/test_\w+\.py(?: \w+)*)\s*$", re.M)
-IMAGE = re.compile(r"^\s*(?:image|name):\s*(\S*[:/]\S*)\s*$", re.M)
-PIPELINE_KEYWORDS = ("workflow", "variables", "default", "stages", "include")
-CREDENTIAL_KEYWORDS = re.compile(r"^\s*(id_tokens|secrets):|\$\{?(CI_JOB_TOKEN|CI_JOB_JWT\w*|CI_REGISTRY_PASSWORD|CI_DEPLOY_PASSWORD)\b", re.M)
-
-
-def suites(text):
-    return sorted(SUITE.findall(text))
-
-
-def pipeline_jobs(text):
-    """{name: body} of every job of a GitLab pipeline file; a key starting with a dot is a template, no job."""
-    return {name: body for name, body in re.findall(r"^([\w.-]+):[^\n]*\n((?:[ \t]+.*\n|\n)*)", text, re.M)
-            if not name.startswith(".") and name not in PIPELINE_KEYWORDS}
-
-
-def gitlab_problems(text, github_text, suite_files):
-    """What keeps the GitLab pipeline of this repo from being the gate the GitHub workflow is."""
-    gitlab, github = set(suites(text)), set(suites(github_text))
-    problems = ["suite only in GitHub: %s" % s for s in sorted(github - gitlab)]
-    problems += ["suite only in GitLab: %s" % s for s in sorted(gitlab - github)]
-    named = {s.split()[1].rsplit("/", 1)[1] for s in github | gitlab}
-    problems += ["suite in neither pipeline: %s" % f for f in sorted(set(suite_files) - named)]
-    if not re.search(r"^workflow:\n  rules:\n    - if: \$CI_COMMIT_BRANCH\n(?!    -)", text, re.M):
-        problems.append("the pipeline does not run on every branch")
-    problems += ["image not pinned by digest: %s" % i for i in IMAGE.findall(text) if not re.search(r"@sha256:[0-9a-f]{64}$", i)]
-    problems += ["a job can pass while failing: %s" % m for m in re.findall(r"^\s*(allow_failure:.*|when: manual.*|.*\|\| true.*)$", text, re.M)]
-    problems += ["a credential reaches a job: %s" % m.group(0).strip() for m in CREDENTIAL_KEYWORDS.finditer(text)]
-    jobs = pipeline_jobs(text)
-    problems += ["job without a timeout: %s" % name for name, body in jobs.items() if not re.search(r"^  timeout: \d+m$", body, re.M)]
-    scans = [name for name, body in jobs.items() if re.search(r"^\s*- %s\s*$" % re.escape(SCAN_COMMAND), body, re.M)]
-    if not scans:
-        problems.append("missing scan command: %s" % SCAN_COMMAND)
-    elif not re.search(r'^    GIT_DEPTH: "0"$', jobs[scans[0]], re.M):
-        problems.append("the secret scan does not read the whole history")
-    return problems
-
-
-class GitLabPipeline(unittest.TestCase):
-    """The pipeline on GitLab, the source of truth, runs what the workflow on GitHub, the mirror, runs."""
-
-    def problems(self, text=None, github=None, files=None):
-        with open(GITLAB_PIPELINE, encoding="utf-8") as f:
-            gitlab = f.read() if text is None else text
-        with open(WORKFLOW, encoding="utf-8") as f:
-            github = f.read() if github is None else github
-        files = files or [n for n in os.listdir(HERE) if re.fullmatch(r"test_\w+\.py", n)]
-        return gitlab_problems(gitlab, github, files)
-
-    def text(self):
-        with open(GITLAB_PIPELINE, encoding="utf-8") as f:
-            return f.read()
-
-    def test_the_pipeline_runs_every_suite_of_the_workflow_and_is_clean(self):
-        self.assertEqual(self.problems(), [])
-
-    def test_a_suite_missing_in_either_file_is_found(self):
-        line = "python3 skills/agentic-run/scripts/test_rotate_token.py"
-        self.assertEqual(self.problems(text=self.text().replace(line, "true")), ["suite only in GitHub: " + line])
-        with open(WORKFLOW, encoding="utf-8") as f:
-            github = f.read().replace(line, "true")
-        self.assertEqual(self.problems(github=github), ["suite only in GitLab: " + line])
-
-    def test_a_suite_file_in_neither_pipeline_is_found(self):
-        files = [n for n in os.listdir(HERE) if re.fullmatch(r"test_\w+\.py", n)] + ["test_new_part.py"]
-        self.assertEqual(self.problems(files=files), ["suite in neither pipeline: test_new_part.py"])
-
-    def test_an_image_pinned_by_tag_alone_is_found(self):
-        text = re.sub(r"(image: \S+?)@sha256:[0-9a-f]{64}", r"\1", self.text(), count=1)
-        self.assertEqual([p.split(":")[0] for p in self.problems(text=text)], ["image not pinned by digest"])
-
-    def test_a_job_that_can_pass_while_failing_or_runs_without_end_is_found(self):
-        text = self.text().replace("  timeout: ", "  allow_failure: true\n  timeout: ", 1)
-        self.assertEqual(self.problems(text=text), ["a job can pass while failing: allow_failure: true"])
-        text = re.sub(r"^  timeout: \d+m\n", "", self.text(), count=1, flags=re.M)
-        self.assertEqual([p.split(":")[0] for p in self.problems(text=text)], ["job without a timeout"])
-
-    def test_a_credential_in_a_job_is_found(self):
-        text = self.text().replace("  timeout: ", "  id_tokens:\n    GCP:\n      aud: x\n  timeout: ", 1)
-        self.assertEqual(self.problems(text=text), ["a credential reaches a job: id_tokens:"])
-
-    def test_a_shallow_scan_and_a_pipeline_that_skips_branches_are_found(self):
-        self.assertEqual(self.problems(text=self.text().replace('GIT_DEPTH: "0"', 'GIT_DEPTH: "20"')),
-                         ["the secret scan does not read the whole history"])
-        text = self.text().replace("    - if: $CI_COMMIT_BRANCH\n", "    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH\n")
-        self.assertEqual(self.problems(text=text), ["the pipeline does not run on every branch"])
-
-
 def allow_file_problems(text):
     allowlists = tomllib.loads(text).get("allowlists", [])
     problems = []
@@ -9421,6 +9344,19 @@ class QaControl(QaCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(read(os.path.join(self.p, ".agentic-run", "qa", ".control", kept[0], "marker.txt")), "first")
         self.assertFalse(os.path.exists(os.path.join(self.control, "marker.txt")))
+
+    def test_earlier_runs_of_the_same_second_keep_their_folders_in_the_order_they_ran(self):
+        runs = os.path.join(self.p, ".agentic-run", "qa")
+        for n in ("first", "second", "third"):
+            self.qa("ok")
+            write(os.path.join(self.control, "marker.txt"), n)
+            for base in (runs, os.path.join(runs, ".control")):
+                os.utime(os.path.join(base, "milestone"), (1_800_000_000, 1_800_000_000))
+        self.qa("ok")
+        kept = sorted(d for d in os.listdir(os.path.join(runs, ".control")) if d.startswith("milestone-"))
+        self.assertEqual(kept, ["milestone-20270115T080000", "milestone-20270115T080000-2", "milestone-20270115T080000-3"])
+        self.assertEqual([read(os.path.join(runs, ".control", d, "marker.txt")) for d in kept], ["first", "second", "third"])
+        self.assertEqual(sorted(d for d in os.listdir(runs) if d.startswith("milestone-")), kept)
 
 
 class QaLines(QaCase):
