@@ -3248,22 +3248,30 @@ class PipelineGate(Case):
         self.assertRegex(sample["answers"]["unavailable"]["stdout"], r"^\{.*\}\n503$")
 
     def test_a_read_that_fails_by_the_network_is_repeated_and_the_gate_goes_on(self):
-        for down_as in ("timeout", "no_connection"):
+        for down_as, pause in (("timeout", ar.READ_PAUSE_SECONDS), ("no_connection", 7)):
             self.waiting()
             self.env.update(FAKE_DOWN="2", FAKE_DOWN_AS=down_as)
             out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
             self.assertEqual(code, 0, out + err)
             self.assertEqual(self.state(), "done")
-            self.assertEqual(err.count("GitLab read failed, again in 7 s"), 2, err)
+            self.assertEqual(err.count("GitLab read failed, again in %d s" % pause), 2, err)
             write(self.path, read(self.path).split("\n## Result")[0])
 
     def test_a_read_that_never_answers_ends_the_gate_after_the_bound(self):
-        self.env.update(FAKE_DOWN="100000")
+        self.env.update(FAKE_DOWN="100000", FAKE_DOWN_AS="no_connection")
         out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
         self.assertEqual(code, 1, out + err)
         self.assertIn("GitLab call failed for %d min" % ar.GITLAB_RETRY_MINUTES, err)
-        self.assertIn("curl: (28) Connection timed out after 30002 milliseconds", err)
+        self.assertIn("curl: (", err)
         self.assertEqual(sum(self.sleeps, ()), (7,) * -(-ar.GITLAB_RETRY_MINUTES * 60 // 7))
+        self.assertEqual(self.state(), "waiting-for-pipeline")
+
+    def test_a_read_that_times_out_three_times_ends_the_gate(self):
+        self.env.update(FAKE_DOWN="100000", FAKE_DOWN_AS="timeout")
+        out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("curl: (28)", err)
+        self.assertEqual(sum(self.sleeps, ()), (ar.READ_PAUSE_SECONDS,) * 2)
         self.assertEqual(self.state(), "waiting-for-pipeline")
 
     def test_an_answer_that_refuses_the_read_ends_the_gate_at_once(self):
@@ -3400,7 +3408,7 @@ class PipelineGate(Case):
         self.assertEqual(code, 0, out + err)
         lines = self.reads()
         self.assertEqual([(l.get("kind"), l.get("recovered_after_seconds")) for l in lines],
-                         [("timeout", None), ("timeout", None), (None, 14)])
+                         [("timeout", None), ("timeout", None), (None, 2 * ar.READ_PAUSE_SECONDS)])
         self.assertTrue(all(l["call"].startswith("https://gitlab.example/api/v4/projects/grp%2Fapp/pipelines?") for l in lines[:2]))
         self.assertEqual(sorted(lines[0]), ["call", "kind", "time"])
         self.assertEqual(sorted(lines[2]), ["recovered_after_seconds", "time"])
@@ -3415,7 +3423,7 @@ class PipelineGate(Case):
         self.env.pop("FAKE_REFUSE")
         out, err, code = self.gate([pipeline("success", 11)], [pipeline("success", 12)])
         self.assertEqual(code, 0, out + err)
-        self.assertEqual([("recovered_after_seconds" in l) for l in self.reads()], [False, True])
+        self.assertEqual([("recovered_after_seconds" in l) for l in self.reads()], [False] * ar.READ_ATTEMPTS + [True])
 
     def test_a_read_failure_is_named_by_its_curl_exit_and_its_body_is_cut_to_200_characters(self):
         self.assertEqual(ar.read_failure("u", 28, "000", "")["kind"], "timeout")
@@ -3714,6 +3722,8 @@ class FakeGitLab:
                     code, data = fake.answer(self.command, self.path, json.loads(raw) if raw else {})
                 out = json.dumps(data).encode()
                 self.send_response(code)
+                if code == 429:
+                    self.send_header("Retry-After", "17")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
@@ -5613,6 +5623,103 @@ class MergeRequest(Case):
         self.assertFalse(self.gitlab.mr["merge_when_pipeline_succeeds"])
         self.assertNotIn("auto_merge", self.run_status()["merges"]["app"])
         self.assertEqual(self.run_status()["status"], "waiting-for-merge")
+
+    def answering(self, status, times, applies, then=None):
+        """Sets the fake up to answer the first `times` calls `applies(method, path, calls)` holds for with `status`
+        instead of its own answer; `then` runs at each of them."""
+        def setup(gitlab):
+            own, left = gitlab.answer, [times]
+
+            def answer(method, path, body):
+                if left[0] and applies(method, path, gitlab.calls):
+                    left[0] -= 1
+                    if then:
+                        then(gitlab)
+                    return status, {"message": "planted %d" % status}
+                return own(method, path, body)
+            gitlab.answer = answer
+        return setup
+
+    MERGE_REQUEST = MERGE_REQUESTS + "/1"
+
+    def reads_after_arming(self, method, path, calls):
+        return method == "GET" and path == self.MERGE_REQUEST and any(c["method"] == "PUT" for c in calls)
+
+    def cancels(self):
+        return [c for c in self.calls_of("POST") if c["path"].endswith("/cancel_auto_merge")]
+
+    def test_a_read_gitlab_answers_with_500_is_asked_again_and_the_merge_step_goes_on(self):
+        out, err, code = self.start(fake=self.answering(500, 2, self.reads_after_arming))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+        self.assertEqual(self.cancels(), [])
+        self.assertEqual(self.sleeps[:2], [ar.READ_PAUSE_SECONDS] * 2)
+
+    def test_the_attempts_and_pauses_of_a_read_fit_in_sixty_seconds(self):
+        self.assertEqual(ar.READ_ATTEMPTS, 3)
+        self.assertLessEqual(ar.READ_ATTEMPTS * ar.READ_SECONDS + (ar.READ_ATTEMPTS - 1) * ar.READ_PAUSE_SECONDS, 60)
+
+    def test_the_third_500_ends_the_read_with_the_error_of_gitlab(self):
+        before_arming = lambda method, path, calls: method == "GET" and path == BRANCHES + "/main"
+        out, err, code = self.start(fake=self.answering(500, 99, before_arming))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("GitLab call failed", err)
+        self.assertIn("HTTP 500", err)
+        self.assertEqual(self.gitlab.requests().count(("GET", BRANCHES + "/main")), 3)
+
+    def test_a_read_refused_with_a_4xx_is_asked_once_and_429_names_the_wait_gitlab_asks_for(self):
+        for status, words in ((403, "HTTP 403"), (429, "retry after 17")):
+            with self.subTest(status):
+                out, err, code = self.start(fake=self.answering(status, 99, lambda m, p, _: p == BRANCHES + "/main"))
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(words, err)
+                self.assertEqual(self.gitlab.requests().count(("GET", BRANCHES + "/main")), 1)
+                shutil.rmtree(os.path.join(self.p, ".agentic-run"))
+                git(self.app, "worktree", "prune")
+                git(self.app, "branch", "-D", "ticket/A-1")
+                git(self.bare, "branch", "-D", "ticket/A-1")
+
+    def test_a_write_gitlab_answers_with_500_is_sent_once(self):
+        out, err, code = self.start(fake=self.answering(500, 99, lambda method, _, __: method == "PUT"))
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(len(self.calls_of("PUT")), 1)
+
+    def test_a_merge_step_that_ends_by_an_error_takes_its_auto_merge_back_and_the_next_start_sets_it_again(self):
+        out, err, code = self.start(("running",), fake=self.answering(500, 3, self.reads_after_arming))
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(len(self.cancels()), 1)
+        self.assertFalse(self.gitlab.mr["merge_when_pipeline_succeeds"])
+        st = self.run_status()
+        self.assertEqual(st["status"], "waiting-for-merge")
+        self.assertIn("auto-merge of !1 cancelled", st["note"])
+        self.assertNotIn("auto_merge", st["merges"]["app"])
+        sessions = self.sessions()
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((self.sessions(), len(self.calls_of("PUT"))), (sessions, 2))
+
+    def test_a_merge_request_gitlab_merged_meanwhile_keeps_auto_merge_in_the_record_of_a_step_that_ended_by_an_error(self):
+        out, err, code = self.start(("merge",), fake=self.answering(500, 3, self.reads_after_arming))
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(self.cancels(), [])
+        st = self.run_status()
+        self.assertEqual(st["status"], "waiting-for-merge")
+        self.assertTrue(st["merges"]["app"]["auto_merge"])
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.calls_of("PUT")), 1)
+
+    def test_an_error_whose_cancel_cannot_be_confirmed_keeps_auto_merge_in_the_record_and_holds_the_repo(self):
+        out, err, code = self.start(("running",), fake=self.answering(500, 99, self.reads_after_arming))
+        self.assertEqual(code, 1, out + err)
+        st = self.run_status()
+        self.assertEqual(st["status"], "waiting-for-merge")
+        self.assertTrue(st["merges"]["app"]["auto_merge"])
+        self.assertIn("may still merge", st["note"])
+        del self.gitlab.answer
+        with mock.patch.dict(os.environ, dict(self.env, FAKE_GITLAB_URL=self.gitlab.url)):
+            other = os.path.join(self.p, ".agentic-run", "A-2")
+            self.assertIn("app: merge request", ar.running_promotion(other, {"repos": {"app": self.repo}}, "app", self.repo, "main", {}))
 
     def test_a_refused_cancel_at_the_deadline_ends_with_exit_3_naming_the_merge_request(self):
         out, err, code = self.start(("running",), minutes=1, fake=lambda g: setattr(g.projects["app"], "refuse_cancel", True))

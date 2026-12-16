@@ -108,6 +108,11 @@ FETCH_SECONDS = limit_seconds("FETCH_SECONDS")
 CANCELLED, NOT_SET, TAKEN_BACK = "cancelled", "was not set", "was taken back by GitLab"
 BORROWED = "agentic-borrowed-"
 GITLAB_RETRY_MINUTES = 10
+READ_ATTEMPTS = 3
+READ_SECONDS = 18
+WRITE_SECONDS = 30
+READ_PAUSE_SECONDS = 3
+CURL_TIMEOUT = 28
 QUIET_MINUTES = 15
 MASTER = os.path.join(".agentic-run", "master.json")
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -2365,37 +2370,46 @@ def note_read_succeeded():
 def gitlab_call(url, method="GET", data=None):
     """One call to the GitLab API with the token of this moment, which a rotation may have replaced since the last one.
     The token goes on standard input into the header, never into an argument; a write sends its JSON body as an
-    argument. Returns the finished curl process and the body and status of the answer."""
+    argument. Returns the finished curl process, the body and status of the answer, and its Retry-After header."""
     token = read_token() or die("No GitLab token in the entry %s of the Keychain or the Secret Service" % KEYCHAIN_SERVICE, 4)
-    header, args = "PRIVATE-TOKEN: %s\n" % token, []
+    header, args, seconds = "PRIVATE-TOKEN: %s\n" % token, [], READ_SECONDS
     if method != "GET":
+        seconds = WRITE_SECONDS
         header += "Content-Type: application/json\n"
         args = ["-X", method, "--data-binary", json.dumps(data)]
-    r = subprocess.run(["curl", "-sS", "--max-time", "30", "-H", "@-", "-w", "\n%{http_code}"] + args + [url],
+    r = subprocess.run(["curl", "-sS", "--max-time", str(seconds), "-H", "@-", "-w", "\n%{http_code} %header{retry-after}"] + args + [url],
                        input=header, capture_output=True, text=True)
-    body, _, status = r.stdout.rpartition("\n")
-    return r, body, status
+    body, _, answered = r.stdout.rpartition("\n")
+    status, _, retry_after = answered.partition(" ")
+    return r, body, status, retry_after.strip()
 
 
 def gitlab_read(url):
-    """The body of one GitLab API read. A read is idempotent: one that gets no answer (timeout, no connection) is tried
-    again every POLL_SECONDS until GITLAB_RETRY_MINUTES have passed; an answer that is not 2xx (401, 403, 404) ends the
-    command at once."""
-    deadline = time.time() + GITLAB_RETRY_MINUTES * 60
+    """The body of one GitLab API read, which is idempotent. A read GitLab answers with 500 or above or that times out is
+    asked READ_ATTEMPTS times at most, within 60 seconds in all. One without a connection is asked again every
+    POLL_SECONDS until GITLAB_RETRY_MINUTES have passed. Any other answer ends the command at once; a 429 names the wait
+    GitLab asks for."""
+    deadline, unanswered = time.time() + GITLAB_RETRY_MINUTES * 60, 0
     while True:
-        r, body, status = gitlab_call(url)
+        r, body, status, retry_after = gitlab_call(url)
         if r.returncode == 0 and status.startswith("2"):
             note_read_succeeded()
             return body
         if reads_log:
             append_record(reads_log, read_failure(url, r.returncode, status, body))
         failure = r.stderr.strip() or "HTTP %s %s" % (status, " ".join(body.split())[:200])
-        if r.returncode == 0:
-            die("GitLab call failed (%s): %s" % (url, failure[:300]), 1)
-        if time.time() >= deadline:
+        if r.returncode == 0 and not status.startswith("5"):
+            wait = "; GitLab asks to retry after %s s" % retry_after if status == "429" and retry_after else ""
+            die("GitLab call failed (%s): %s%s" % (url, failure[:300], wait), 1)
+        pause = POLL_SECONDS
+        if r.returncode in (0, CURL_TIMEOUT):
+            unanswered, pause = unanswered + 1, READ_PAUSE_SECONDS
+            if unanswered >= READ_ATTEMPTS:
+                die("GitLab call failed (%s): %s" % (url, failure[:300]), 1)
+        elif time.time() >= deadline:
             die("GitLab call failed for %d min (%s): %s" % (GITLAB_RETRY_MINUTES, url, failure[:300]), 1)
-        print("GitLab read failed, again in %d s: %s" % (POLL_SECONDS, failure[:300]), file=sys.stderr, flush=True)
-        time.sleep(POLL_SECONDS)
+        print("GitLab read failed, again in %d s: %s" % (pause, failure[:300]), file=sys.stderr, flush=True)
+        time.sleep(pause)
 
 
 def gitlab_get(url):
@@ -2429,7 +2443,7 @@ class SessionAborted(Exception):
 def gitlab_write(method, url, data):
     """One write to the GitLab API and its JSON answer. A write is not repeated: one that fails raises MergeFailed with
     GitLab's answer, and the ticket ends with it."""
-    r, body, status = gitlab_call(url, method, data)
+    r, body, status, _ = gitlab_call(url, method, data)
     if r.returncode == 0 and status.startswith("2"):
         try:
             return json.loads(body)
@@ -2794,6 +2808,9 @@ def merge_step(project, c, t, run, repo, wt_of, rounds):
                 return False
         except MergeFailed as e:
             raise MergeFailed("; ".join(filter(None, [str(e), disarmed(name, cfg, record["iid"])]))) from e
+        except SystemExit:
+            disarm_after_error(run, name, cfg)
+            raise
         problems = compare_merged(run, [repo], main)
         record = recorded_merges(run)[name]
         if record.get("merged") not in (None, record["reviewed"]):
@@ -2861,6 +2878,27 @@ def disarm_at_deadline(run, name, cfg, kind):
     return "auto-merge %s" % cancelled
 
 
+def disarm_after_error(run, name, cfg):
+    """A merge step that ends by an error after it set auto-merge takes it back, once, before its merge locks end. The
+    ticket stays in waiting-for-merge with what was done as its note. Where GitLab merged it, merges it right now or
+    cannot be asked, the record keeps `auto_merge`: the next `start` awaits the merge, and no other run merges into the
+    repo meanwhile (running_promotion)."""
+    record = recorded_merges(run)[name]
+    if not record.get("auto_merge"):
+        return
+    try:
+        outcome = cancel_auto_merge(name, cfg, record["iid"])
+        state = "" if outcome == CANCELLED else gitlab_get(merge_request_url(name, cfg, record["iid"])).get("state")
+    except (MergeFailed, SystemExit) as e:
+        amend_status(run, note="auto-merge of !%s may still merge, its cancel failed: %s" % (record["iid"], e))
+        return
+    if state in ("merged", "locked"):
+        amend_status(run, note="merge step ended by an error, GitLab shows !%s %s" % (record["iid"], state))
+        return
+    forget_auto_merge(run, name, "merges")
+    amend_status(run, note="merge step ended by an error, auto-merge of !%s %s" % (record["iid"], outcome))
+
+
 def merge_locks(project, c, name, owner, deadline, waiting):
     """The locks of the merge step of a repo, taken in this order: merge-<repo>, so one merge request per repo is in its
     merge step, then merge-<other> of every repo whose `promoted_by` names it, so no merge that starts a promotion into
@@ -2887,7 +2925,7 @@ def promotions_ended(run, c, name, cfg, main, deadline):
     at the deadline."""
     unpiped = {}
     while True:
-        running = running_promotion(run, c, cfg, main, unpiped)
+        running = running_promotion(run, c, name, cfg, main, unpiped)
         if not running:
             return True
         if time.time() >= deadline:
@@ -2896,13 +2934,18 @@ def promotions_ended(run, c, name, cfg, main, deadline):
         time.sleep(POLL_SECONDS)
 
 
-def running_promotion(run, c, cfg, main, unpiped):
-    """The first repo of `promoted_by` that may still push a promotion, with why; '' when none. One may while a merge
+def running_promotion(run, c, name, cfg, main, unpiped):
+    """What may still change the default branch of repo `name` outside its merge locks, with why; '' when nothing. First a
+    merge request of another run on the repo itself that kept auto-merge after its step ended by an error. Then the repos
+    of `promoted_by` that may still push a promotion: one may while a merge
     request of another run is set to auto-merge on it and GitLab has not merged it yet (a merge step that reached its
     deadline released its locks, not the merge request), while the newest pipeline of its default branch has not ended,
     and while its head has no pipeline yet (a merge whose pipeline GitLab has still to create), but no longer than
     PIPELINE_APPEARS_SECONDS from the first read of that head in `unpiped`: a head GitLab runs no pipeline for (`[skip
     ci]`, workflow rules) gets none."""
+    left = armed_merge(run, name, cfg)
+    if left:
+        return "%s: merge request %s set to auto-merge" % (name, left)
     ref = urllib.parse.quote(main, safe="")
     for other in cfg.get("promoted_by", []):
         armed = armed_merge(run, other, c["repos"][other])
