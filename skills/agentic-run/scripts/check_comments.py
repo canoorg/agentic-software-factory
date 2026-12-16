@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """check_comments.py <repo>: print every comment of the Python and workflow files git tracks there, as file:line: text.
 
-Exit 1 when there is one. A docstring is no comment, nor is a line a tool reads (TOOL_LINES)."""
+Exit 1 when there is one. A docstring is no comment, nor is a line a tool reads: the interpreter in the
+first line and a directive of flake8 or Ruff."""
 import io
 import os
 import re
@@ -9,7 +10,8 @@ import subprocess
 import sys
 import tokenize
 
-TOOL_LINES = {"the kernel": re.compile(r"#!/\S+( \S+)?"), "flake8 and Ruff": re.compile(r"# noqa: [A-Z]+\d+")}
+INTERPRETER = re.compile(r"#!/\S+( \S+)?")
+LINTER_DIRECTIVE = re.compile(r"# noqa: [A-Z]+\d+")
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 WORKFLOW_COMMENT = re.compile(r"(?:^|\s)(#.*)")
 
@@ -36,7 +38,7 @@ def comments(repo):
         with open(os.path.join(repo, name), encoding="utf-8") as f:
             text = f.read()
         for number, comment in (python_comments if name.endswith(".py") else workflow_comments)(text):
-            if not any(line.fullmatch(comment) for line in TOOL_LINES.values()):
+            if not (number == 1 and INTERPRETER.fullmatch(comment) or LINTER_DIRECTIVE.fullmatch(comment)):
                 yield "%s:%d: %s" % (name, number, comment)
 
 

@@ -9,7 +9,7 @@ Licence: MIT, see [`LICENSE`](LICENSE). Three skills are derived from MIT-licens
 Required:
 
 - **Claude Code** (tested with 2.1.325), **Codex CLI 0.177.4** (pinned, the guard is proven with this version only), or both. Each uses the login the owner made with its own CLI; no API key is needed.
-- **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2.
+- **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2. **curl 7.84 or newer** for the calls to GitLab.
 - **macOS or Linux.** What differs is in the table under "Providers". The watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app; without it the owner restarts a paused run.
 
 The author's choices, needed only by projects that use them:
@@ -115,6 +115,8 @@ The `.gitignore` is a whitelist: a file is tracked only when it names it. Everyt
 | Holds | `tools`, `services`, `main_branch`, `parallel`, `forbidden`, `preflight`, `checklists`, `providers`, `models`, `budget_usd`, `overrun_factor` (first values of a trial) | `tickets`, `decisions`, `repos` (`path`, `check`, `checklist`, `push_url`), optionally `main_branch`, `resource_commands`, `proof_setup` |
 
 The project contract wins; a default applies where the project leaves the key out, except `tools` (union), `services` (merged by name, project wins) and `checklists` (filled per repo). Formats: [`skills/agentic-run/agentic-ticket-format.md`](skills/agentic-run/agentic-ticket-format.md).
+
+The repos of one ticket merge in the order of the contract key `merge_order`. A repo whose branch holds nothing but markers (`.<repo>/<slug>`) for another repo of the ticket merges before all of them, because the merge of the named repo deletes the branch the marker points to.
 
 `skills/agentic-run/scripts/migrate_english.py` converts a project written in the workflow's earlier German identifiers; the script names it when it finds one. A new project never needs it.
 
