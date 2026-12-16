@@ -2697,11 +2697,18 @@ class Start(Case):
             ("A-4", "refused", "lint", ["A-4"]), ("A-1", "started", "passed", [])])
         self.assertTrue(all(sorted(l) == ["cause", "id", "named", "outcome", "ticket", "time", "version"] for l in lines))
 
-    def test_every_start_line_names_the_version_of_the_factory_that_ran_it_and_whether_it_is_the_installed_one(self):
+    def test_every_start_line_names_the_version_of_the_factory_that_ran_it(self):
         self.assertEqual(self.start("ok")[2], 0)
-        self.assertEqual(self.records("starts.jsonl")[-1]["version"], {
+        self.assertEqual(self.records("starts.jsonl")[-1]["version"], ar.factory_version(self.p))
+        self.assertEqual(ar.factory_version(self.p) | {"installed": None}, {
             "cli": ar.digest(os.path.join(HERE, "agentic-run.py")),
-            "rules": ar.digest(os.path.join(self.p, ".claude", "agentic-run.json"), self.defaults), "installed": False})
+            "rules": ar.digest(os.path.join(self.p, ".claude", "agentic-run.json"), self.defaults), "installed": None})
+
+    def test_the_factory_is_the_installed_one_only_when_it_runs_from_the_claude_folder_of_the_home(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(ar, "HOME", home):
+            self.assertIs(ar.factory_version(self.p)["installed"], False)
+            os.symlink(os.path.abspath(os.path.join(HERE, "..", "..", "..")), os.path.join(home, ".claude"))
+            self.assertIs(ar.factory_version(self.p)["installed"], True)
 
     def test_a_start_runs_alike_beside_counted_completions_whose_samples_and_token_table_are_missing(self):
         write(os.path.join(self.p, ".agentic-run", "starts.jsonl"), "".join(json.dumps(

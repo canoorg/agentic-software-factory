@@ -4529,7 +4529,7 @@ def digest(*paths):
 
 def factory_version(project):
     """The version of the Factory that runs, as `ar admit` prints it, and whether this script is the installed one: the copy in
-    ~/.claude, which the setup pulls only after the tests of its commit ran green."""
+    ~/.claude."""
     return {"cli": digest(os.path.abspath(__file__)), "rules": digest(os.path.join(project, CONTRACT), DEFAULTS),
             "installed": os.path.realpath(__file__).startswith(os.path.realpath(os.path.join(HOME, ".claude")) + os.sep)}
 
