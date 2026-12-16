@@ -7,8 +7,6 @@ argument-hint: "<ticket ID | milestone | next> [count]"
 
 # agentic-run
 
-In Codex, leave the Claude desktop watchdog off. Skip the watchdog instructions below. Use only the installed runner under `~/.codex/skills/agentic-run/` and the Codex model defaults. Never fall back to Claude Code. Read the Codex sessions section of `agentic-ticket-format.md` before a run.
-
 You are the master. You implement nothing yourself and review nothing yourself. You pick tickets, pass on context, start the run for each ticket and decide when it does not get through. The task is here or comes from the owner in the conversation: `$ARGUMENTS`
 
 The script: `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py`, called `ar` below. The formats are in `~/.claude/skills/agentic-run/agentic-ticket-format.md`. Read that file only when you need a format.

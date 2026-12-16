@@ -16,7 +16,7 @@ import re
 import shlex
 import sys
 
-from gitlab_token import KEYCHAIN_SERVICE
+from gitlab_token import KEYCHAIN_SERVICE, SECRET_SERVICE_READ
 
 SEGMENT = re.compile(r"\$\(|[|;&\n`]")  # a new command starts after | ; & newline, $( and a backtick
 
@@ -72,6 +72,7 @@ def blocked(command, forbidden):
 TOKEN_SPLIT = re.compile(r"(\$\(|<\(|[|;&\n`])")
 KEYCHAIN_CALL = re.compile(r"\bsecurity\b.*\bfind-generic-password\b.*\b%s\b" % re.escape(KEYCHAIN_SERVICE))
 KEYCHAIN_PROGRAM = re.compile(r"^security\b")
+SECRET_SERVICE_PROGRAM = re.compile(r"^secret-tool\b")
 SHELLS = {"bash", "sh", "zsh", "dash", "eval"}
 HEADER_STAGE = ["sed", "s/^/PRIVATE-TOKEN: /"]
 CURL_RESPONSE_TO_FILE = re.compile(r"\s\d?>{1,2}\s*[^\s|;&]+")
@@ -85,7 +86,8 @@ CURL_VALUE_OPTIONS = {"-H", "--header", "-m", "--max-time", "--connect-timeout",
                       "--output", "-X", "--request", "-d", "--data", "--data-raw", "-A", "--user-agent"}
 ALLOWED_TOKEN_FORM = ("agentic-run: the GitLab token may only go through standard input into a header, in the same "
                       "call: security find-generic-password -a \"$USER\" -s GITLAB_TOKEN -w | sed 's/^/PRIVATE-TOKEN: /' "
-                      "| curl -sf --max-time 30 -H @- \"https://<gitlab host>/<path>\". Not into a variable, a file, "
+                      "| curl -sf --max-time 30 -H @- \"https://<gitlab host>/<path>\"; on Linux the call starts with "
+                      "secret-tool lookup service GITLAB_TOKEN instead. Not into a variable, a file, "
                       "an argument or the output; curl takes no proxy, config, resolve or trace option and only the "
                       "GitLab host of the installation (a polling loop puts that whole pipe inside its loop). "
                       "Do not work around it.")
@@ -201,7 +203,10 @@ def token_reaches_curl_by_stdin(segments, delimiters, start, hosts):
 
 def keychain_call_prints_only_to_stdout(program):
     """True when the words are `security find-generic-password` with `-a <value>`, `-s GITLAB_TOKEN` and `-w` and no
-    other option: `-g` would print the token to standard error, a keychain path would read another store."""
+    other option: `-g` would print the token to standard error, a keychain path would read another store. Of the
+    Secret Service only the lookup of GITLAB_TOKEN."""
+    if program == SECRET_SERVICE_READ:
+        return True
     rest, options = program[2:], []
     while rest:
         if rest[0] in ("-a", "-s") and len(rest) > 1 and not rest[1].startswith("-"):
@@ -219,7 +224,7 @@ def keychain_call_in(segment):
     """True when any unquoted word of the segment can start the Keychain call, whatever wrapper stands before it.
     A quoted mention stays one word and is no call."""
     tokens = words(segment)
-    return any(KEYCHAIN_PROGRAM.match(call) and KEYCHAIN_CALL.search(call)
+    return any(SECRET_SERVICE_PROGRAM.match(call) or KEYCHAIN_PROGRAM.match(call) and KEYCHAIN_CALL.search(call)
                for call in (" ".join([os.path.basename(t.lstrip("({"))] + tokens[i + 1:]) for i, t in enumerate(tokens)))
 
 
@@ -237,9 +242,9 @@ def token_misuse(command, hosts=("gitlab.com",)):
             text = " ".join(program)
             if keychain_call_in(segment):
                 plain = keychain_call_prints_only_to_stdout(program_of(re.sub(r"\d?>\s*/dev/null", "", segment)))
-                if program[:1] != ["security"] or not plain or not token_reaches_curl_by_stdin(segments, delimiters, index, hosts):
+                if program[:1] not in (["security"], ["secret-tool"]) or not plain or not token_reaches_curl_by_stdin(segments, delimiters, index, hosts):
                     return True
-            elif program[:1] and program[0] in SHELLS and KEYCHAIN_CALL.search(text):
+            elif program[:1] and program[0] in SHELLS and (KEYCHAIN_CALL.search(text) or "secret-tool" in text):
                 return True
             elif program[:1] in (["curl"], ["wget"]) and TOKEN_ARGUMENT.search(segment):
                 return True

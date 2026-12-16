@@ -2,20 +2,20 @@
 """rotate_token.py: rotate the GitLab token of the sessions through GitLab's self-rotate call and store the new one.
 
 Run by the launchd job `agentic-software-factory.rotate-gitlab-token` (../launchd/). The new token ends LIFETIME_DAYS from today;
-GitLab revokes the old one at once. A failure is reported to the owner by a macOS notification and the file
+GitLab revokes the old one at once. A failure is reported to the owner by a desktop notification and the file
 ~/.claude/state/gitlab-token-rotation-failed.txt, which the next successful run removes. Exit 0 rotated,
 1 not rotated (the Keychain entry is unchanged), 2 rotated but not stored (the token is lost).
 """
 import datetime
-import getpass
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
+from gitlab_token import KEYCHAIN_SERVICE, read_token, write_token  # noqa: E402
 
 LIFETIME_DAYS = 30
 ROTATE_URL = "https://gitlab.com/api/v4/personal_access_tokens/self/rotate"
@@ -32,9 +32,16 @@ def report(message, code):
     os.makedirs(os.path.dirname(FAILURE_FILE), exist_ok=True)
     with open(FAILURE_FILE, "a", encoding="utf-8") as f:
         f.write("%s %s\n" % (stamp, message))
-    subprocess.run(["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title "
-                    "\"agentic-software-factory\" sound name \"Basso\"", "-e", "end run", message], timeout=30)
+    notify(message)
     sys.exit(code)
+
+
+def notify(message):
+    if shutil.which("osascript"):
+        subprocess.run(["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title "
+                        "\"agentic-software-factory\" sound name \"Basso\"", "-e", "end run", message], timeout=30)
+    elif shutil.which("notify-send"):
+        subprocess.run(["notify-send", "--urgency=critical", "agentic-software-factory", message], timeout=30)
 
 
 def rotate(token, expires):
@@ -53,10 +60,8 @@ def rotate(token, expires):
 
 
 def store(new):
-    command = "add-generic-password -U -a \"%s\" -s %s -w %s\n" % (getpass.getuser(), KEYCHAIN_SERVICE, new)
     try:
-        written = subprocess.run(["security", "-i"], input=command, capture_output=True, text=True, timeout=30)
-        stored = written.returncode == 0 and read_token() == new
+        stored = write_token(new)
     except subprocess.TimeoutExpired:
         stored = False
     if not stored:

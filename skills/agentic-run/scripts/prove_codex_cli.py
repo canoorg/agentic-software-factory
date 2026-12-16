@@ -1,4 +1,4 @@
-"""Local Responses fixture for Codex CLI 0.177.4, checked on macOS and Linux 2026-12-16.
+"""Local Responses fixture for Codex CLI 0.177.4, checked on macOS 2026-12-16.
 Event format: https://developers.openai.com/api/docs/guides/streaming-responses
 """
 import json

@@ -103,17 +103,13 @@ Three rules of `ar lint` read the whole set and end it with exit 3: a loop in th
 
 ## Codex sessions
 
-In Codex, `ar` is `python3 ~/.codex/skills/agentic-run/scripts/agentic-run.py`. The settings in `~/.codex/agentic-run.defaults.json` override the generic installation paths and the Claude-specific instructions below. The project keeps `.claude/agentic-run.json`. The project can add command denials. It cannot remove global ones, choose the executable, or change the model catalog or role defaults.
-
-`model_defaults` gives three model and effort pairs per ticket size, in worker, acceptance, review order. Preflight uses the acceptance choice. A brief can override each choice on its own line.
+A role whose model has the provider `codex` runs on Codex CLI; the other roles of the same ticket may run on Claude Code. The brief names an effort level for every Codex role, `start` aborts the session otherwise:
 
 ```text
-Model: gpt-6.2-sol medium
-Acceptance: gpt-6-luna medium
-Review: gpt-6.2-astra high
+Worker: gpt-6.2-sol medium. Acceptance: gpt-6-luna medium. Review: opus high.
 ```
 
-The Codex installation refuses other providers and `resume: true`. Each role runs in a fresh `codex exec --json --ephemeral` session. The runner validates structured responses before writing run files. It records token counts and identifies unavailable dollar totals as unreported. The USD warning cannot measure unreported usage.
+The optional key `model_defaults` of the global defaults gives three model and effort pairs per ticket size, in worker, acceptance, review order, for an installation that wants other defaults than the built-in ones. Preflight uses the acceptance choice. A run that contains a Codex model refuses `resume: true` and an empty `forbidden` list. Each role runs in a fresh `codex exec --json --ephemeral` session. The runner validates structured responses before writing run files. It records token counts and identifies unavailable dollar totals as unreported. The USD warning cannot measure unreported usage.
 
 The isolated CLI ignores user configuration. For every role the runner reads the selected model's bundled context size and effective percentage from the pinned CLI. It passes 60% of the usable window as `model_auto_compact_token_limit`. A missing or invalid size stops the launch. The session ends after its answer, so it needs no additional end-of-turn compaction.
 
@@ -123,7 +119,7 @@ Preflight, acceptance and review run read-only. Report checks blocked by the san
 
 ## Claude Code sessions
 
-The original installation uses the model catalog and providers in `~/.claude/agentic-run.defaults.json`. A brief can name the worker, acceptance and review models and efforts. An unlisted model, missing CLI or unsupported provider stops the launch.
+The model catalog and the providers are in `~/.claude/agentic-run.defaults.json`. A brief can name the worker, acceptance and review models and efforts. An unlisted model, missing CLI or unsupported provider stops the launch.
 
 Models by effort, for every role the brief does not name:
 

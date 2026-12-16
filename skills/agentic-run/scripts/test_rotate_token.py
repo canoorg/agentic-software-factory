@@ -65,6 +65,8 @@ FAKE_OSASCRIPT = RECORD
 
 
 class Rotation(unittest.TestCase):
+    store_program, store_read, notifier = "security", ["find-generic-password", "-s", "GITLAB_TOKEN", "-w"], "osascript"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -107,9 +109,9 @@ class Rotation(unittest.TestCase):
 
     def assert_reported(self, r, *words):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-        notes = [" ".join(c) for c in self.calls_of("osascript")]
+        notes = [" ".join(c) for c in self.calls_of(self.notifier)]
         self.assertEqual(len(notes), 1, notes)
-        self.assertIn("display notification", notes[0])
+        self.assertIn("agentic-software-factory", notes[0])
         with open(self.failure) as f:
             text = f.read()
         for word in words:
@@ -126,7 +128,7 @@ class Rotation(unittest.TestCase):
         self.assertIn(curl[curl.index("--data") + 1], {"expires_at=" + d for d in self.days})
         self.assertEqual(self.keychain_value(), NEW)
         self.assertIn("ends ", r.stdout)
-        self.assertEqual(self.calls_of("osascript"), [])
+        self.assertEqual(self.calls_of(self.notifier), [])
         self.assertFalse(os.path.exists(self.failure))
 
     def test_a_success_clears_an_earlier_failure(self):
@@ -160,7 +162,7 @@ class Rotation(unittest.TestCase):
             self.assert_reported(r, "GitLab token rotation failed", "unchanged")
             [curl] = self.calls_of("curl")
             self.assertIn("--max-time", curl)
-            self.assertEqual(self.calls_of("security"), [["find-generic-password", "-s", "GITLAB_TOKEN", "-w"]])
+            self.assertEqual(self.calls_of(self.store_program), [self.store_read])
 
     def test_a_refused_keychain_write_after_the_rotation_reports_a_lost_token(self):
         r = self.rotate(FAKE_KEYCHAIN_REFUSES="1")
@@ -177,6 +179,41 @@ class Rotation(unittest.TestCase):
         r = self.rotate(FAKE_NEW_TOKEN="")
         self.assertEqual(self.keychain_value(), OLD)
         self.assert_reported(r, "token is lost")
+
+
+FAKE_SECRET_TOOL = RECORD + r"""
+store = os.environ["FAKE_KEYCHAIN"]
+if sys.argv[1:] == ["lookup", "service", "GITLAB_TOKEN"]:
+    if not os.path.exists(store):
+        sys.exit(1)
+    sys.stdout.write(open(store).read())
+    sys.exit(0)
+if sys.argv[1] == "store" and sys.argv[-2:] == ["service", "GITLAB_TOKEN"]:
+    if os.environ.get("FAKE_KEYCHAIN_REFUSES"):
+        print("secret-tool: Cannot create an item in a locked collection", file=sys.stderr)
+        sys.exit(1)
+    open(store, "w").write(sys.stdin.read())
+    sys.exit(0)
+sys.exit(2)
+"""
+
+
+class RotationOnLinux(Rotation):
+    """The same behaviour where the Secret Service holds the token and `security` and `osascript` do not exist."""
+
+    store_program, store_read, notifier = "secret-tool", ["lookup", "service", "GITLAB_TOKEN"], "notify-send"
+
+    def setUp(self):
+        super().setUp()
+        bin_dir = os.path.join(self.fake, "bin")
+        for name, body in (("secret-tool", FAKE_SECRET_TOOL), ("notify-send", RECORD)):
+            path = os.path.join(bin_dir, name)
+            with open(path, "w") as f:
+                f.write("#!" + sys.executable + "\n" + body)
+            os.chmod(path, 0o755)
+        for name in ("security", "osascript"):
+            os.remove(os.path.join(bin_dir, name))
+        self.env["PATH"] = bin_dir
 
 
 def schedule():

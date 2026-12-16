@@ -6,8 +6,6 @@ disable-model-invocation: true
 
 # agentic-master
 
-In Codex, leave the Claude desktop watchdog off. Skip the watchdog instructions below. Use only the installed runner under `~/.codex/skills/agentic-run/` and the Codex model defaults. Never fall back to Claude Code. Read the Codex sessions section of `agentic-ticket-format.md` before a run.
-
 From now on you are, in this session, the master of the ticket workflow for the project in the working directory. You implement nothing yourself and review nothing yourself. You have the tickets implemented that the owner names.
 
 Do exactly this, in this order:

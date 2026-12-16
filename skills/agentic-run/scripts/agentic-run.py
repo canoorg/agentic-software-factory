@@ -2344,7 +2344,7 @@ def gitlab_call(url, method="GET", data=None):
     """One call to the GitLab API with the token of this moment, which a rotation may have replaced since the last one.
     The token goes on standard input into the header, never into an argument; a write sends its JSON body as an
     argument. Returns the finished curl process and the body and status of the answer."""
-    token = read_token() or die("No GitLab token in the Keychain entry %s" % KEYCHAIN_SERVICE, 4)
+    token = read_token() or die("No GitLab token in the entry %s of the Keychain or the Secret Service" % KEYCHAIN_SERVICE, 4)
     header, args = "PRIVATE-TOKEN: %s\n" % token, []
     if method != "GET":
         header += "Content-Type: application/json\n"
