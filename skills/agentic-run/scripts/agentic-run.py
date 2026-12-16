@@ -798,6 +798,11 @@ def shorten_note(note):
     return " ".join("".join(parts).split())
 
 
+def unreported_session(run):
+    """True when a session of the run, of this start or of one that ended before its record, reported no cost."""
+    return any("pause_minutes" not in row and row.get("usd") is None for row in read_jsonl(os.path.join(run, "sessions.jsonl")) or [])
+
+
 def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), usd=None, minutes=None,
            unreported_cost=False):
     """Write the ticket's running state to .agentic-run/<ID>/status.json; commit the inbox and extra files on main.
@@ -814,7 +819,7 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
               runs=old.get("runs", 0) + (1 if usd is not None else 0),
               usd=round((old.get("usd") or 0) + (usd or 0), 2), minutes=int(old.get("minutes", 0) + (minutes or 0)),
               e2e=old.get("e2e", []))
-    if unreported_cost or old.get("unreported_cost"):
+    if unreported_cost or old.get("unreported_cost") or unreported_session(run):
         st.update(unreported_cost=True, usd=st["usd"] or None)
     write_status(run, st)
     if os.path.isdir(os.path.join(project, ".git")) and \

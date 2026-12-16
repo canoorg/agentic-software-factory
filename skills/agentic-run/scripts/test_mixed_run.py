@@ -225,6 +225,33 @@ class MixedProviders(CodexOnPath, test_agentic_run.Start):
                 self.assertIn(said, err)
                 self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
 
+    def test_a_session_without_reported_cost_of_a_run_that_ended_before_its_record_stays_not_reported_after_the_restart(self):
+        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
+        write(os.path.join(self.run_dir, "sessions.jsonl"), json.dumps({
+            "role": "worker", "round": 1, "model": "gpt-worker", "start": "2026-12-16T10:00:00", "end": "2026-12-16T10:05:00",
+            "turns": 1, "usd": None, "effort": "high", "resolved": [], "effective": "not reported", "provider": "codex",
+            "error": False, "session": THREAD, "message": "",
+            "tokens": {"input_tokens": 7, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2, "output_tokens": 5}}) + "\n")
+        self.status("A-1", status="in-progress", model="gpt-worker")
+        out, err, code = self.start("codex", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(read(self.path), r"\n- %s · done · sonnet · 1 round\(s\) · commits `\w+` · 0 min · \$1\.50 recorded, "
+                                          r"some cost not reported\n" % TODAY)
+
+    def test_a_gate_that_does_not_pass_in_a_mixed_plan_merges_nothing(self):
+        self.brief("Worker: gpt-worker high. Acceptance: haiku. Review: sonnet high.")
+        main = git(self.p, "rev-parse", "main")
+        with mock.patch.object(ar, "MAX_ROUNDS", 1):
+            out, err, code = self.start("codex")
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(out.splitlines()[0], "TICKET A-1: NOT PASSED (failed)")
+        self.assertIn("- [major] built.txt:1 wrong", out)
+        self.assertEqual([(s["role"], s["provider"]) for s in self.rows("sessions.jsonl")],
+                         [("worker", "codex"), ("acceptance", "claude"), ("review", "claude")])
+        self.assertEqual(git(self.p, "log", "--format=%s", "main", "--", "built.txt"), "")
+        self.assertEqual(git(self.p, "log", "--format=%H", "main", "--", ".", ":!docs"), main)
+        self.assertNotIn("## Result", read(self.path))
+
     def test_codex_without_a_command_policy_does_not_start(self):
         defaults = json.loads(read(self.defaults))
         write(self.defaults, json.dumps(dict(defaults, forbidden=[])))
