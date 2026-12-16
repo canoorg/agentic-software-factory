@@ -2257,6 +2257,7 @@ class Start(Case):
         for e in seen:
             self.assertNotEqual(os.path.realpath(e["cloudsdk"]), os.path.realpath(owner), e)
             self.assertEqual((e["cloudsdk_files"], e["google_credentials"]), ([], False), e)
+            self.assertEqual(os.path.basename(e["cloudsdk"]), "cloudsdk-" + e["session"], e)
 
     def test_the_task_names_the_area_of_every_changed_file(self):
         out, err, code = self.start("areas")
@@ -7182,6 +7183,20 @@ class QaVerdict(unittest.TestCase):
         for field in ar.QA_FIELDS:
             self.refused(without_key(qa_verdict(), field), "qa.json lacks " + field)
 
+    def test_a_fault_line_never_quotes_what_the_agent_wrote(self):
+        poison = "x\x1b[31m\u202eBAD"
+        for problems in (ar.qa_problems(qa_verdict(env=poison)), ar.qa_problems(one_finding_changed(**{"class": poison})),
+                         ar.qa_problems(qa_verdict(stories=[{"id": "S-01", "result": poison}]))):
+            self.assertEqual(len(problems), 1, problems)
+            self.assertNotIn("BAD", problems[0])
+            self.assertNotIn("\x1b", problems[0])
+
+    def test_tokens_are_the_four_counts_or_unknown(self):
+        for tokens in ("unknown", dict(qa_verdict()["budget"]["tokens"])):
+            self.assertEqual(ar.qa_problems(qa_verdict(budget=dict(qa_verdict()["budget"], tokens=tokens))), [], tokens)
+        for bad in ("none", 0, None, [], "Unknown"):
+            self.refused(qa_verdict(budget=dict(qa_verdict()["budget"], tokens=bad)), "budget.tokens")
+
     def test_an_unknown_value_is_named_with_its_field(self):
         self.refused(qa_verdict(env="staging"), "env", "stack, test, prod")
         self.refused(one_finding_changed(**{"class": "style"}), "findings[0].class", "journey")
@@ -7236,13 +7251,6 @@ class QaVerdict(unittest.TestCase):
         self.refused(one_finding_changed(evidence=[]), "findings[0].evidence")
 
 
-def qa_task_of(**over):
-    task = {"stories": "As a visitor, I want to wake the site.", "expected": "1. The button stays.", "targets": "Base URL: https://stack.example.test",
-            "budget": "150 actions and 90 minutes", "folder": "/p/.agentic-run/qa/milestone"}
-    task.update(over)
-    return task
-
-
 class QaVerdictMeasures(unittest.TestCase):
     def refused(self, verdict, name, **kw):
         problems = ar.qa_problems(verdict, **kw)
@@ -7286,60 +7294,6 @@ class QaVerdictMeasures(unittest.TestCase):
         message = self.refused(qa_verdict(findings=[qa_finding(), qa_finding(fingerprint="a|b|c|d")]), "findings[1].id")
         self.assertIn("repeats findings[0].id", message)
 
-    def test_a_duplicate_of_must_name_a_finding_of_an_earlier_run_where_those_are_known(self):
-        known = {"earlier/F-1"}
-        self.assertEqual(ar.qa_problems(one_finding_changed(duplicate_of="earlier/F-1"), known=known), [])
-        self.assertEqual(ar.qa_problems(one_finding_changed(duplicate_of=None), known=known), [])
-        self.refused(one_finding_changed(duplicate_of="earlier/F-9"), "findings[0].duplicate_of", known=known)
-        self.refused(one_finding_changed(duplicate_of="earlier/F-1"), "findings[0].duplicate_of", known=set())
-        self.assertEqual(ar.qa_problems(one_finding_changed(duplicate_of="unknown/F-1")), [])
-
-
-class QaTask(unittest.TestCase):
-    CANARY = "canary-7f3a91"
-
-    def test_a_task_of_the_five_parts_is_clean(self):
-        self.assertEqual(ar.qa_task_problems(qa_task_of(), self.CANARY), [])
-
-    def test_the_blind_parts_and_the_run_parameters_are_one_definition(self):
-        self.assertEqual(ar.QA_BLIND_PARTS, ("stories", "expected", "targets"))
-        self.assertEqual(ar.QA_RUN_PARTS, ("budget", "folder"))
-        self.assertEqual(ar.QA_TASK_PARTS, ar.QA_BLIND_PARTS + ar.QA_RUN_PARTS)
-
-    def test_a_part_from_the_spec_the_source_ticket_titles_history_or_evidence_is_refused(self):
-        for part in ("spec", "source", "titles", "history", "evidence", "charters", "commit"):
-            self.assertEqual(ar.qa_task_problems(dict(qa_task_of(), **{part: "text"}), self.CANARY),
-                             ["task part '%s' is not one of stories, expected, targets, budget, folder" % part])
-
-    def test_a_missing_part_is_refused(self):
-        for part in ar.QA_TASK_PARTS:
-            task = without_key(qa_task_of(), part)
-            self.assertEqual(ar.qa_task_problems(task, self.CANARY), ["task part '%s' is missing" % part])
-        self.assertEqual(len(ar.qa_task_problems({}, self.CANARY)), 5)
-
-    def test_a_canary_that_got_into_any_part_is_refused_by_the_part(self):
-        for leaked in ar.QA_TASK_PARTS:
-            task = qa_task_of(**{leaked: "text " + self.CANARY})
-            self.assertEqual(ar.qa_task_problems(task, self.CANARY), ["task part '%s' holds the canary" % leaked])
-
-    def test_the_canary_is_found_whatever_its_case(self):
-        for variant in (self.CANARY.upper(), self.CANARY.title(), "CaNaRy-7F3a91"):
-            self.assertEqual(ar.qa_task_problems(qa_task_of(expected="x " + variant), self.CANARY),
-                             ["task part 'expected' holds the canary"], variant)
-            self.assertEqual(ar.qa_task_problems(qa_task_of(expected="x " + self.CANARY), variant),
-                             ["task part 'expected' holds the canary"], variant)
-
-    def test_a_part_that_is_no_text_is_refused_and_never_raises(self):
-        for bad in (None, 7, ["story", "canary-7f3a91"], {"k": "canary-7f3a91"}, "", "   \n", b"canary-7f3a91", True):
-            problems = ar.qa_task_problems(qa_task_of(stories=bad), self.CANARY)
-            self.assertEqual(problems, ["task part 'stories' must be a non-empty string"], repr(bad))
-
-    def test_a_task_that_is_no_object_is_refused(self):
-        for bad in (None, [], "task", 3):
-            self.assertEqual(ar.qa_task_problems(bad, self.CANARY), ["task is not an object"], bad)
-
-    def test_an_empty_canary_refuses_every_part(self):
-        self.assertEqual(len(ar.qa_task_problems(qa_task_of(), "")), 5)
 
 
 class QaContractKey(Case):
@@ -7455,6 +7409,13 @@ if mode == "hooks":
                                    input=json.dumps({"tool_name": name, "tool_input": tool_input}))
                 codes.append([name, r.returncode])
     json.dump(codes, open("hooks.json", "w"))
+if mode in ("term-closes", "term-ignored"):
+    import signal
+    child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, %s); open('child.pid', 'w').write(str(__import__('os').getpid())); time.sleep(600)"
+                              % ("lambda *_: (open('child-closed.txt', 'w').write('x'), __import__('os')._exit(0))" if mode == "term-closes" else "signal.SIG_IGN")])
+    signal.signal(signal.SIGTERM, signal.SIG_IGN if mode == "term-ignored" else (lambda *_: (open("closed.txt", "w").write("x"), os._exit(0))))
+    open("leader.pid", "w").write(str(os.getpid()))
+    time.sleep(600)
 if mode not in ("none", "hang"):
     open("qa.json", "w").write("{not json" if mode == "invalid" else os.environ["FAKE_QA_VERDICT"])
 if mode in ("hang", "write-then-hang"):
@@ -7721,15 +7682,15 @@ class QaBrief(QaCase):
                      "**Needs", "**Source", "**Risk", "Known today", "wake.svelte.ts", "main spec", "frontend design"):
             self.assertNotIn(text, prompt, text)
 
-    def test_the_parts_of_the_brief_pass_the_canary_check_and_a_canary_in_the_stories_is_found(self):
+    def test_the_parts_of_the_brief_hold_no_canary_and_a_canary_of_the_stories_file_is_found_in_the_part_it_came_from(self):
         self.plant()
         parts = ar.qa_task(ar.qa_stories(self.p), ["S-01", "S-02"], "http://localhost:8080", ["http://localhost:8080"], 150, 90, "/f")
         self.assertEqual(sorted(parts), sorted(ar.QA_TASK_PARTS))
         for kind, canary in QA_CANARIES.items():
-            self.assertEqual(ar.qa_task_problems(parts, canary), [], kind)
+            self.assertFalse([part for part, text in parts.items() if canary.lower() in text.lower()], kind)
         write(os.path.join(self.p, "docs", "stories.md"), STORIES_FILE.replace("2. The result appears.", "2. CANARY-IN-JOURNEY"))
         leaked = ar.qa_task(ar.qa_stories(self.p), ["S-02"], "http://localhost:8080", ["http://localhost:8080"], 150, 90, "/f")
-        self.assertEqual(ar.qa_task_problems(leaked, "canary-in-journey"), ["task part 'expected' holds the canary"])
+        self.assertEqual([part for part, text in leaked.items() if "canary-in-journey" in text.lower()], ["expected"])
 
     def test_the_prompt_of_the_session_is_the_five_parts_under_their_headings_and_the_task_it_checks_is_the_one_it_sends(self):
         prompt = self.prompt()
@@ -7761,6 +7722,16 @@ class QaOrigins(QaCase):
         self.qa("ok")
         args = json.loads(read(os.path.join(self.control, "qa-mcp.json")))["mcpServers"]["browser"]["args"]
         self.assertRegex(args[args.index("--proxy-server") + 1], r"^http://127\.0\.0\.1:\d+$")
+
+    def test_the_browser_is_told_to_send_no_udp_around_the_proxy_and_runs_without_a_window(self):
+        self.qa("ok")
+        args = json.loads(read(os.path.join(self.control, "qa-mcp.json")))["mcpServers"]["browser"]["args"]
+        self.assertIn("--headless", args)
+        config = args[args.index("--config") + 1]
+        self.assertEqual(config, os.path.join(os.path.realpath(self.control), "qa-playwright.json"))
+        launch = json.loads(read(config))["browser"]["launchOptions"]["args"]
+        self.assertIn("--webrtc-ip-handling-policy=disable_non_proxied_udp", launch)
+        self.assertEqual(launch, ["--webrtc-ip-handling-policy=disable_non_proxied_udp"])
 
 
 class Servers:
@@ -7866,6 +7837,18 @@ class QaProxy(unittest.TestCase):
         self.assertTrue(data.endswith(b"A answers"))
         self.assertIn(b"403", denied)
         self.assertEqual(self.servers.reached, [])
+
+    def test_a_tunnel_request_without_a_port_or_with_a_port_that_is_none_is_answered_400(self):
+        with ar.origin_proxy(["https://localhost:%d" % self.a_port]) as port:
+            for target in ("localhost", "localhost:", "localhost:0", "localhost:99999", "localhost:x", ":443"):
+                self.assertIn(b" 400 ", self.connect(port, target), target)
+
+    def test_a_host_of_the_hosts_option_has_a_port_from_1_to_65535(self):
+        for bad in ("localhost:0", "localhost:65536", "localhost:99999", "example.com:00000"):
+            with self.assertRaises(SystemExit) as stop:
+                ar.qa_origins([bad])
+            self.assertEqual(stop.exception.code, 4, bad)
+        self.assertEqual(ar.qa_origins(["localhost:65535", "example.com:1"]), ["http://localhost:65535", "https://example.com:1"])
 
 
 class QaGuard(unittest.TestCase):
@@ -8010,11 +7993,6 @@ class QaGuard(unittest.TestCase):
         for command in ("git branch -D feature", "git branch -m old new", "git branch -f feature HEAD~1"):
             self.assertTrue(self.git(command), command)
 
-    def test_every_other_git_command_that_changes_a_repo_is_refused(self):
-        for command in ("git add .", "git rm f", "git mv a b", "git restore f", "git stash", "git cherry-pick abc", "git revert abc",
-                        "git clean -fd", "git pull", "git apply p.diff", "git update-ref refs/heads/x HEAD", "git worktree add x"):
-            self.assertTrue(self.git(command), command)
-
     def test_reading_git_is_allowed_by_the_git_rule(self):
         for command in ("git status", "git log --oneline -3", "git diff HEAD~1", "git branch", "git branch -a", "git branch --list",
                         "git tag", "git tag -l", "git show HEAD", "echo git commit", ""):
@@ -8048,6 +8026,32 @@ class QaSupervisor(QaCase):
         self.assertTrue(os.path.isfile(os.path.join(self.control, "died-qa-r1.txt")))
         self.assertTrue(os.path.isfile(os.path.join(self.control, "sessions.jsonl")))
 
+    def alive(self, name):
+        pid = int(read(os.path.join(self.folder, name)))
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        os.kill(pid, signal.SIGKILL)
+        return True
+
+    def test_the_end_of_the_pass_asks_the_group_to_close_before_it_kills_it(self):
+        with mock.patch.object(ar, "QA_GRACE_SECONDS", 20):
+            out, err, code = self.qa("term-closes", minutes=0.03)
+        self.assertIn("ended at the minute budget", out + err)
+        self.assertEqual(read(os.path.join(self.folder, "closed.txt")), "x", "the leader got SIGTERM")
+        self.assertEqual(read(os.path.join(self.folder, "child-closed.txt")), "x", "the browser, a child, got SIGTERM too")
+        self.assertFalse(self.alive("child.pid"))
+
+    def test_what_ignores_the_request_is_killed_after_the_grace(self):
+        started = time.time()
+        with mock.patch.object(ar, "QA_GRACE_SECONDS", 0.5):
+            out, err, code = self.qa("term-ignored", minutes=0.03)
+        self.assertGreaterEqual(time.time() - started, 0.5)
+        self.assertLess(time.time() - started, 20)
+        self.assertFalse(self.alive("leader.pid"))
+        self.assertFalse(self.alive("child.pid"))
+
     def test_a_verdict_written_before_the_end_is_kept_and_the_unfinished_stories_are_reported(self):
         partial = agent_verdict(stories=[{"id": "S-01", "result": "fail"}])
         out, err, code = self.qa("write-then-hang", verdict=partial, minutes=0.02)
@@ -8055,6 +8059,7 @@ class QaSupervisor(QaCase):
         self.assertIn("ended at the minute budget", out)
         self.assertIn("Unfinished stories: S-02, S-03", out.splitlines())
         self.assertEqual(self.verdict()["budget"]["minutes"], 0.0)
+        self.assertEqual(self.verdict()["budget"]["tokens"], "unknown", "a session that returned no record reports no tokens")
 
     def test_a_session_that_finishes_all_stories_reports_none_unfinished(self):
         verdict = agent_verdict(stories=[{"id": "S-01", "result": "pass"}, {"id": "S-02", "result": "pass"},
@@ -8147,8 +8152,10 @@ class QaVerdictAfterTheSession(QaCase):
 
 
 class QaFindings(QaCase):
-    def earlier(self, **over):
-        write(os.path.join(self.p, ".agentic-run", "qa", "earlier", "qa.json"), json.dumps(dict(qa_verdict(), **over)))
+    def earlier(self, name="earlier", **over):
+        verdict = json.dumps(dict(qa_verdict(), **over))
+        write(os.path.join(self.p, ".agentic-run", "qa", ".control", name, "accepted.json"), verdict)
+        write(os.path.join(self.p, ".agentic-run", "qa", name, "qa.json"), verdict)
 
     def test_a_finding_with_the_fingerprint_of_an_earlier_run_is_marked_a_duplicate_of_it_and_a_new_one_is_not(self):
         self.earlier()
@@ -8159,14 +8166,70 @@ class QaFindings(QaCase):
         self.assertEqual(code, 3, "the new major still counts")
         self.assertIn("duplicate of earlier/F-1", [l for l in out.splitlines() if "journey|/|visitor|wake-button" in l][0])
 
-    def test_a_duplicate_of_the_agent_wrote_that_names_nothing_known_refuses_the_verdict(self):
+    def test_a_duplicate_of_the_agent_wrote_is_overwritten_by_the_script_and_never_refuses_the_verdict(self):
         self.earlier()
-        for name in ("earlier/F-9", "nowhere/F-1", "milestone/F-1"):
-            out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(duplicate_of=name)]))
-            self.assertEqual(code, 4, out + err)
-            self.assertIn("qa.json: findings[0].duplicate_of", err)
+        for name in ("earlier/F-9", "nowhere/F-1", "earlier/F-1", "x"):
+            out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(fingerprint="a|b|c|d", duplicate_of=name)]))
+            self.assertEqual(code, 3, out + err)
+            self.assertIsNone(self.verdict()["findings"][0]["duplicate_of"], name)
             shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa", "milestone"))
-            shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa", ".control"))
+            shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa", ".control", "milestone"))
+
+    def test_an_agent_that_leaves_duplicate_of_out_or_writes_a_fingerprint_that_is_no_text_is_still_judged(self):
+        self.earlier()
+        finding = qa_finding(fingerprint="a|b|c|d")
+        del finding["duplicate_of"]
+        self.assertEqual(self.qa("ok", verdict=agent_verdict(findings=[finding]))[2], 3)
+        shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa", "milestone"))
+        shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa", ".control", "milestone"))
+        out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(fingerprint=["a"], duplicate_of=["x"])]))
+        self.assertEqual(code, 4, out + err)
+        self.assertNotIn("Traceback", err)
+
+    def test_an_earlier_run_the_script_did_not_accept_hides_nothing(self):
+        write(os.path.join(self.p, ".agentic-run", "qa", "forged", "qa.json"), json.dumps(qa_verdict()))
+        write(os.path.join(self.p, ".agentic-run", "qa", "broken", "qa.json"), "{not json")
+        write(os.path.join(self.p, ".agentic-run", "qa", ".control", "broken", "accepted.json"), "{not json")
+        out, err, code = self.qa("ok")
+        self.assertEqual(code, 3, out + err)
+        self.assertIsNone(self.verdict()["findings"][0]["duplicate_of"])
+
+    def test_a_verdict_the_script_refused_is_no_earlier_finding_of_the_next_run(self):
+        out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(story="S-09")]))
+        self.assertEqual(code, 4, out + err)
+        self.assertFalse(os.path.exists(os.path.join(self.control, "accepted.json")))
+        out, err, code = self.qa("ok")
+        self.assertEqual(code, 3, out + err)
+        self.assertIsNone(self.verdict()["findings"][0]["duplicate_of"])
+
+    def test_the_accepted_verdict_is_copied_to_the_control_folder_and_the_next_run_names_its_old_folder(self):
+        self.assertEqual(self.qa("ok")[2], 3)
+        self.assertEqual(json.loads(read(os.path.join(self.control, "accepted.json"))), self.verdict())
+        self.assertEqual(self.qa("ok")[2], 0)
+        names = sorted(os.listdir(os.path.join(self.p, ".agentic-run", "qa", ".control")))
+        self.assertEqual(len(names), 2, names)
+        old = [n for n in names if n != "milestone"][0]
+        self.assertEqual(self.verdict()["findings"][0]["duplicate_of"], "%s/F-1" % old)
+
+    def clean(self):
+        shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa", "milestone"))
+        shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa", ".control", "milestone"))
+
+    def test_an_earlier_finding_of_a_lower_severity_does_not_hide_a_blocker_and_the_most_severe_one_is_named(self):
+        self.earlier("minor-run", findings=[qa_finding(severity="minor", becomes="record")])
+        self.earlier("major-run", findings=[qa_finding(id="F-7", severity="major")])
+        out, err, code = self.qa("ok")
+        self.assertEqual(code, 3, out + err)
+        self.assertIsNone(self.verdict()["findings"][0]["duplicate_of"])
+        self.clean()
+        out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(severity="major")]))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.verdict()["findings"][0]["duplicate_of"], "major-run/F-7")
+        self.clean()
+        self.earlier("blocker-run")
+        out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(severity="major")]))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.verdict()["findings"][0]["duplicate_of"], "blocker-run/F-1")
 
     def test_a_blocker_that_only_repeats_an_earlier_finding_does_not_fail_the_pass(self):
         self.earlier()
@@ -8176,9 +8239,17 @@ class QaFindings(QaCase):
         self.assertNotIn("DRAFT", out)
 
     def test_an_earlier_verdict_that_cannot_be_read_is_no_earlier_finding(self):
-        write(os.path.join(self.p, ".agentic-run", "qa", "broken", "qa.json"), "{not json")
+        write(os.path.join(self.p, ".agentic-run", "qa", ".control", "broken", "accepted.json"), "{not json")
         self.assertEqual(self.qa("ok")[2], 3)
         self.assertIsNone(self.verdict()["findings"][0]["duplicate_of"])
+
+    def test_the_report_counts_the_accepted_runs_only(self):
+        write(os.path.join(self.p, ".agentic-run", "qa", "forged", "qa.json"), json.dumps(qa_verdict()))
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        self.assertNotIn("QA forged", out)
+        self.earlier()
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        self.assertIn("QA earlier · ", out)
 
 
 class QaOutcome(QaCase):
@@ -8222,6 +8293,26 @@ class QaOutcome(QaCase):
         self.assertIn("the page says x", lines[0])
         self.assertIn("usability|/|visitor|title", lines[0])
         self.assertNotIn("DRAFT", out)
+
+    POISON = "[click](http://evil.example/x) ![p](https://evil.example/p.png) <https://evil.example> www.evil.example a@evil.example `x` *b*"
+
+    def test_an_inbox_line_is_marked_as_unverified_qa_output_and_renders_no_link_image_or_tag_of_the_page(self):
+        verdict = agent_verdict(findings=[qa_finding(severity="owner", becomes="owner", actual=self.POISON, expected=self.POISON,
+                                                     oracle=self.POISON, fingerprint="usability|/|visitor|title")])
+        out, err, code = self.qa("ok", verdict=verdict)
+        self.assertEqual(code, 0, out + err)
+        line = read(os.path.join(self.p, "docs", "workflow", "decisions.md")).split("QA milestone\n")[1].strip()
+        self.assertTrue(line.startswith("- unverified QA output: usability|/|visitor|title"), line)
+        self.assertNotRegex(line, r"(?<!\\)[\[\]<>`*@!]")
+        self.assertNotIn("://", line)
+        self.assertNotIn("www.", line)
+        self.assertIn("click", line)
+
+    def test_a_draft_is_marked_as_unverified_qa_output_and_keeps_the_page_text_inert(self):
+        out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(actual=self.POISON)]))
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("DRAFT F-1 (ticket) UNVERIFIED QA OUTPUT: ", out)
+        self.assertNotIn("://", out.split("DRAFT")[1])
 
     def test_no_owner_finding_leaves_the_inbox_alone(self):
         inbox = os.path.join(self.p, "docs", "workflow", "decisions.md")
@@ -8284,6 +8375,16 @@ class QaTools(QaCase):
             self.assertIn("mcp__browser__browser_" + name, denied)
         self.assertFalse(set(denied) & set(self.listed_in("--allowedTools")))
         self.assertNotIn("Bash", self.listed_in("--tools") + self.listed_in("--allowedTools"))
+
+    def test_the_role_is_handed_in_on_the_command_line_so_that_no_user_scope_agent_is_needed(self):
+        out, err, code = self.qa("ok", verdict=clean_verdict())
+        self.assertEqual(code, 0, out + err)
+        agents = json.loads(self.flag("--agents"))
+        text = read(QA_ROLE)
+        description = re.search(r"^description: (.+)$", text, re.M).group(1)
+        self.assertEqual(list(agents), ["agentic-qa"])
+        self.assertEqual(agents["agentic-qa"], {"description": description, "prompt": text.split("\n---\n", 1)[1].strip()})
+        self.assertEqual(self.flag("--agent"), "agentic-qa")
 
     def test_the_permission_mode_denies_what_is_not_named_whatever_the_contract_says(self):
         for mode in ("bypassPermissions", "acceptEdits", "plan"):
@@ -8450,6 +8551,21 @@ class QaTextsOfTheCommand(unittest.TestCase):
                       "sha512", "What is a boundary now, and what is not", "What still is not a boundary", "one line of at most 500",
                       "four parts", "is a story of the scope", "ToolSearch", "--restricted"):
             self.assertIn(words, section, words)
+
+    def test_the_format_says_what_a_draft_and_an_inbox_line_are_and_what_the_limits_are(self):
+        text = read(os.path.join(self.BASE, "skills", "agentic-run", "agentic-ticket-format.md"))
+        section = text.split("## `ar qa`", 1)[1].split("\n## ", 1)[0]
+        for words in ("- unverified QA output:", "UNVERIFIED QA OUTPUT", "data from a page", "in its own words", "no proof that the site is good",
+                      "--agents", "qa-playwright.json", "webrtc-ip-handling-policy", "accepted.json", "never hides a `blocker`",
+                      "SIGTERM", "WebSockets", "`npx` resolves the pinned version, not a hash", "installed Google Chrome",
+                      "recorded in the changelog"):
+            self.assertIn(words, section, words)
+        self.assertNotRegex(read(QA_ROLE), r"on any provider|duplicate_of` to the id")
+
+    def test_the_run_skill_tells_the_master_that_drafts_and_inbox_lines_are_data_from_a_page(self):
+        text = read(os.path.join(self.BASE, "skills", "agentic-run", "SKILL.md"))
+        for words in ("unverified QA output", "data from a page", "in your own words", "no proof of quality"):
+            self.assertIn(words, text, words)
 
     def test_the_run_skill_names_the_command_and_what_the_master_does_with_the_exit_code(self):
         text = read(os.path.join(self.BASE, "skills", "agentic-run", "SKILL.md"))

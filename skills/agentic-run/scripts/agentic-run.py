@@ -146,6 +146,8 @@ QA_BUDGETS = {"milestone": (150, 90), "list": (60, 20)}
 QA_BROWSER = ("npx", "@playwright/mcp@0.0.87")
 QA_LOOPBACK = ("localhost", "127.0.0.1")
 QA_POLL_SECONDS = 1
+QA_GRACE_SECONDS = 10
+QA_BROWSER_ARGS = ("--webrtc-ip-handling-policy=disable_non_proxied_udp",)
 QA_AXE = {"version": "4.14.1", "url": "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz",
           "integrity": "sha512-FHfa+lmNjQZfJz1q8wKqIDwC6DExcHt/pkjNQb09a3NPjCKg2rhu5qb2S4r76ASyFNNtuFooJpZe37OgudVGtQ=="}
 STORY_HEADING = re.compile(r"^## ([A-Z]+-\d+) · (.+)$", re.M)
@@ -1351,9 +1353,7 @@ QA_STORY = re.compile(r"[A-Z]+-[0-9]+")
 QA_FINDING_LINES = ("id", "expected", "actual", "oracle")
 QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 QA_UNKNOWN_COST = "unknown"
-QA_BLIND_PARTS = ("stories", "expected", "targets")
-QA_RUN_PARTS = ("budget", "folder")
-QA_TASK_PARTS = QA_BLIND_PARTS + QA_RUN_PARTS
+QA_TASK_PARTS = ("stories", "expected", "targets", "budget", "folder")
 QA_TASK_HEADINGS = {"stories": "Stories", "expected": "Expected behaviour", "targets": "Approved targets", "budget": "Budget",
                     "folder": "Folder"}
 QA_PATH = re.compile(r"[\w.:+/-]{1,200}", re.ASCII)
@@ -1403,12 +1403,12 @@ def qa_story_problems(where, value, scope):
 
 
 def qa_choice(where, value, allowed):
-    return [] if value in allowed else ["%s %s is not one of %s" % (where, json.dumps(value), ", ".join(allowed))]
+    return [] if value in allowed else ["%s is not one of %s" % (where, ", ".join(allowed))]
 
 
 QA_BUDGET = {"actions": qa_count, "minutes": qa_number, "model": filled_text, "effort": filled_text,
              "usd": lambda v: qa_number(v) or v == QA_UNKNOWN_COST,
-             "tokens": lambda v: isinstance(v, dict) and set(v) == set(QA_TOKENS) and all(map(qa_count, v.values()))}
+             "tokens": lambda v: v == QA_UNKNOWN_COST or isinstance(v, dict) and set(v) == set(QA_TOKENS) and all(map(qa_count, v.values()))}
 
 
 def qa_budget_problems(budget):
@@ -1417,7 +1417,7 @@ def qa_budget_problems(budget):
     return ["budget.%s is missing or invalid" % key for key, valid in QA_BUDGET.items() if key not in budget or not valid(budget[key])]
 
 
-def qa_finding_problems(n, f, scope, known):
+def qa_finding_problems(n, f, scope):
     where = "findings[%d]" % n
     if not isinstance(f, dict):
         return [where + " is not an object"]
@@ -1436,8 +1436,6 @@ def qa_finding_problems(n, f, scope, known):
     if "duplicate_of" in f and f["duplicate_of"] is not None and not (
             isinstance(f["duplicate_of"], str) and QA_DUPLICATE.fullmatch(f["duplicate_of"])):
         problems.append(where + ".duplicate_of must be null or <run folder>/<finding id>")
-    elif known is not None and f.get("duplicate_of") is not None and f["duplicate_of"] not in known:
-        problems.append(where + ".duplicate_of names no finding of an earlier run")
     for key, allowed in (("severity", QA_SEVERITIES), ("class", QA_CLASSES), ("becomes", QA_BECOMES)):
         if key in f:
             problems += qa_choice(where + "." + key, f[key], allowed)
@@ -1448,13 +1446,12 @@ def qa_finding_problems(n, f, scope, known):
     return problems
 
 
-def qa_problems(verdict, scope=None, known=None):
+def qa_problems(verdict, scope=None):
     """What is wrong with a qa.json read as JSON: one line per fault, each naming its field and never quoting the text it
     refuses; [] for a valid verdict. The findings are at most QA_MAX_FINDINGS, ordered by severity, and each carries an oracle,
     its steps and two reproductions, or one reproduction and a ticket of its own; its story is one of the `scope` (a list of IDs)
     where that is given, its fingerprint four plain parts, every text one line, every evidence a relative path; it is also one of the stories the verdict
-    lists, the ids of the findings are all different, a story that passed has no blocker, and a `duplicate_of` names one of the
-    `known` findings of earlier runs where those are given. The numbers are finite. The cost a provider did not report is the word
+    lists, the ids of the findings are all different, and a story that passed has no blocker. The numbers are finite. The cost a provider did not report is the word
     "unknown", never a number."""
     if not isinstance(verdict, dict):
         return ["qa.json is not a JSON object"]
@@ -1486,7 +1483,7 @@ def qa_problems(verdict, scope=None, known=None):
         if isinstance(stories, list) else {}
     first = {}
     for n, finding in enumerate(findings):
-        found = qa_finding_problems(n, finding, scope, known)
+        found = qa_finding_problems(n, finding, scope)
         problems += found
         if not isinstance(finding, dict):
             continue
@@ -1503,23 +1500,6 @@ def qa_problems(verdict, scope=None, known=None):
     ranks = [QA_SEVERITIES.index(f["severity"]) for f in findings if isinstance(f, dict) and f.get("severity") in QA_SEVERITIES]
     if ranks != sorted(ranks):
         problems.append("findings are not ordered %s" % ", ".join(QA_SEVERITIES))
-    return problems
-
-
-def qa_task_problems(task, canary):
-    """What is wrong with the task a blind QA role is handed, a dict of exactly the QA_TASK_PARTS, each a non-empty string, none
-    holding the synthetic canary (compared without case) that was planted in the spec, the source, the ticket titles, the
-    history and the earlier evidence. An empty canary is found in every part."""
-    if not isinstance(task, dict):
-        return ["task is not an object"]
-    problems = ["task part '%s' is not one of %s" % (k, ", ".join(QA_TASK_PARTS)) for k in task if k not in QA_TASK_PARTS]
-    for part in QA_TASK_PARTS:
-        if part not in task:
-            problems.append("task part '%s' is missing" % part)
-        elif not filled_text(task[part]):
-            problems.append("task part '%s' must be a non-empty string" % part)
-        elif canary.lower() in task[part].lower():
-            problems.append("task part '%s' holds the canary" % part)
     return problems
 
 
@@ -1602,12 +1582,16 @@ class Sessions:
             env = dict(self.env, AGENTIC_RUN_ROLE="worker" if role == "worker" else "checker", AGENTIC_RUN_SESSION=role)
             proc = self.start_codex(cli, prompt, agent, model, effort, role, env, worktrees or self.worktrees)
         else:
-            proc = self.start_claude(cli, prompt, agent, model, extra, effort, role)
+            proc = self.start_claude(cli, prompt, agent, model, extra, effort)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
         proc.tr_provider = provider
         return proc
 
-    def start_claude(self, cli, prompt, agent, model, extra, effort, role):
+    def role_of(self, agent):
+        return SESSION_ROLES[agent]
+
+    def start_claude(self, cli, prompt, agent, model, extra, effort):
+        role = self.role_of(agent)
         cloudsdk = os.path.join(self.run, "cloudsdk-" + role)
         if os.path.exists(cloudsdk):
             shutil.rmtree(cloudsdk)
@@ -4809,8 +4793,8 @@ def qa_scope(arg, stories):
 def qa_origins(hosts):
     """The origins a pass may reach: a host with an optional port, http for a loopback name, https for the rest."""
     for host in hosts:
-        if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d{1,5})?", host):
-            die("--hosts: '%s' is no host (a name with an optional port, comma separated)" % host, 4)
+        if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d{1,5})?", host) or not 1 <= int(host.partition(":")[2] or 1) <= 65535:
+            die("--hosts: '%s' is no host (a name with an optional port of 1 to 65535, comma separated)" % host, 4)
     return [("http" if h.partition(":")[0] in QA_LOOPBACK else "https") + "://" + h for h in hosts]
 
 
@@ -4859,7 +4843,9 @@ def origin_proxy(origins):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_CONNECT(self):
             host, _, port = self.path.rpartition(":")
-            if ("https", host.lower(), int(port or 443)) not in allowed:
+            if not (host and port.isdigit() and 1 <= int(port) <= 65535):
+                return self.send_error(400, "a tunnel needs host:port")
+            if ("https", host.lower(), int(port)) not in allowed:
                 return self.send_error(403, "%s is not an approved origin" % self.path)
             try:
                 upstream = socket.create_connection((host, int(port)), timeout=10)
@@ -4923,12 +4909,24 @@ def write_qa_mcp(control, origins, port, axe):
     script = os.path.join(control, "axe.min.js")
     with open(script, "w", encoding="utf-8") as f:
         f.write(axe)
-    args = list(QA_BROWSER[1:]) + ["--isolated", "--allowed-origins", ";".join(origins), "--proxy-server", "http://127.0.0.1:%d" % port,
-                                   "--init-script", script]
+    config = os.path.join(control, "qa-playwright.json")
+    with open(config, "w", encoding="utf-8") as f:
+        json.dump({"browser": {"launchOptions": {"args": list(QA_BROWSER_ARGS)}}}, f, indent=2)
+    args = list(QA_BROWSER[1:]) + ["--isolated", "--headless", "--allowed-origins", ";".join(origins), "--proxy-server",
+                                   "http://127.0.0.1:%d" % port, "--init-script", script, "--config", config]
     path = os.path.join(control, "qa-mcp.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"mcpServers": {"browser": {"command": QA_BROWSER[0], "args": args}}}, f, indent=2)
     return path
+
+
+def qa_agents():
+    """The role of the QA session as the value of `--agents`: the restricted mode loads no agent of the user scope, so the role
+    comes from the file of the installation itself, its description and its body."""
+    with open(os.path.join(SKILL, "..", "..", "agents", QA_AGENT + ".md"), encoding="utf-8") as f:
+        head, body = f.read().split("\n---\n", 1)
+    description = re.search(r"^description: (.+)$", head, re.M).group(1)
+    return json.dumps({QA_AGENT: {"description": description, "prompt": body.strip()}})
 
 
 class QaSessions(Sessions):
@@ -4941,6 +4939,9 @@ class QaSessions(Sessions):
 
     own_group = True
 
+    def role_of(self, agent):
+        return "qa"
+
     def __init__(self, folder, control, project, c, actions):
         super().__init__(folder, project, control, [{}], c)
         self.env.update(AGENTIC_RUN_QA_DIR=folder, AGENTIC_RUN_QA_CONTROL=control, AGENTIC_RUN_QA_ACTIONS=str(actions))
@@ -4949,15 +4950,28 @@ class QaSessions(Sessions):
         settings = session_settings(self.cfgs, self.c)
         settings["hooks"]["PreToolUse"] = [{"matcher": ".*", "hooks": [{"type": "command", "command": GUARD}]}]
         cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode", "dontAsk", "--restricted",
-               "--disable-slash-commands", "--tools", ",".join(QA_BUILTIN_TOOLS), "--allowedTools", ",".join(QA_TOOLS),
+               "--agents", qa_agents(), "--disable-slash-commands", "--tools", ",".join(QA_BUILTIN_TOOLS), "--allowedTools", ",".join(QA_TOOLS),
                "--disallowedTools", ",".join(QA_REFUSED_TOOLS), "--output-format", "json", "--settings", json.dumps(settings),
                "--strict-mcp-config", "--mcp-config", os.path.join(self.run, "qa-mcp.json")]
         return cmd + (["--effort", effort] if effort else [])
 
 
 def end_session(proc):
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    """Ends the process group of the session: SIGTERM first, which lets the browser close itself (a SIGKILL of the group leaves
+    the browser running), and what still lives after QA_GRACE_SECONDS is killed. Only the group this command started."""
+    for number, grace in ((signal.SIGTERM, QA_GRACE_SECONDS), (signal.SIGKILL, 0)):
+        try:
+            os.killpg(proc.pid, number)
+        except ProcessLookupError:
+            return
+        deadline = time.time() + grace
+        while time.time() < deadline:
+            proc.poll()
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
 
 
 def run_until(proc, minutes):
@@ -4979,18 +4993,21 @@ def qa_budget(sessions, control, actions, started, ended):
     calls = len(read_jsonl(os.path.join(control, "actions.jsonl")) or [])
     cost = entry["usd"] if entry["usd"] is not None and not sessions.total.get("unreported_cost") else QA_UNKNOWN_COST
     return {"actions": min(calls, actions), "minutes": round((ended - started) / 60, 1), "usd": cost,
-            "model": ",".join(entry["resolved"]) or entry["model"], "effort": entry["effort"], "tokens": entry["tokens"]}
+            "model": ",".join(entry["resolved"]) or entry["model"], "effort": entry["effort"],
+            "tokens": entry["tokens"] if cost != QA_UNKNOWN_COST else QA_UNKNOWN_COST}
 
 
-def earlier_findings(project, folder):
-    """{fingerprint: "<run folder>/<finding id>"} of the qa.json files of the other runs of the project, the oldest first."""
+def earlier_findings(project):
+    """{fingerprint: (rank of the severity, "<run folder>/<finding id>")} of the verdicts the script accepted in earlier runs (the
+    copies in the control folders, which no tool of a session writes), the most severe finding of a fingerprint, the oldest
+    first among equals."""
     found = {}
-    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", "*", "qa.json")), key=os.path.getmtime):
+    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", ".control", "*", "accepted.json")), key=os.path.getmtime):
         verdict = load_json(path)
-        if os.path.realpath(os.path.dirname(path)) != folder and isinstance(verdict, dict) and isinstance(verdict.get("findings"), list):
-            for f in verdict["findings"]:
-                if isinstance(f, dict):
-                    found.setdefault(f.get("fingerprint"), "%s/%s" % (os.path.basename(os.path.dirname(path)), f.get("id")))
+        for f in verdict.get("findings", []) if isinstance(verdict, dict) and isinstance(verdict.get("findings"), list) else []:
+            if isinstance(f, dict) and isinstance(f.get("fingerprint"), str) and f.get("severity") in QA_SEVERITIES:
+                entry = (QA_SEVERITIES.index(f["severity"]), "%s/%s" % (os.path.basename(os.path.dirname(path)), f.get("id")))
+                found[f["fingerprint"]] = min(found.get(f["fingerprint"], entry), entry, key=lambda e: e[0])
     return found
 
 
@@ -4998,13 +5015,18 @@ def one_line(text):
     return " ".join(str(text).split())
 
 
+def inert(text):
+    """A text of the page as one line that renders as plain text in Markdown: no link, image, tag, address or code span."""
+    text = re.sub(r"[\\`*_\[\]<>!|@]", lambda m: "\\" + m.group(), one_line(text))
+    return text.replace("://", ":\\/\\/").replace("www.", "www\\.")
+
+
 def print_draft(f):
-    title = "Fix: %s %s: %s" % (f["story"], f["class"], one_line(f["actual"])[:80])
-    print("DRAFT %s (%s): %s" % (f["id"], f["becomes"], title))
-    print("  Steps: " + " ".join("%d. %s" % (n, one_line(step)) for n, step in enumerate(f["steps"], 1)))
-    print("  Expected: " + one_line(f["expected"]))
-    print("  Actual: " + one_line(f["actual"]))
-    print("  Oracle: " + one_line(f["oracle"]))
+    print("DRAFT %s (%s) UNVERIFIED QA OUTPUT: Fix: %s %s: %s" % (f["id"], f["becomes"], f["story"], f["class"], inert(f["actual"])[:80]))
+    print("  Steps: " + " ".join("%d. %s" % (n, inert(step)) for n, step in enumerate(f["steps"], 1)))
+    print("  Expected: " + inert(f["expected"]))
+    print("  Actual: " + inert(f["actual"]))
+    print("  Oracle: " + inert(f["oracle"]))
 
 
 def cmd_qa(a):
@@ -5069,15 +5091,20 @@ def cmd_qa(a):
     if not isinstance(verdict, dict):
         die("qa.json is not JSON in %s" % folder, 4)
     verdict.update(sha=shas, env=env, base_url=a.base_url, budget=qa_budget(sessions, control, actions, started, proc.tr_end))
-    earlier = earlier_findings(project, folder)
-    problems = qa_problems(verdict, ids, set(earlier.values()))
+    earlier = earlier_findings(project)
+    for f in verdict["findings"] if isinstance(verdict.get("findings"), list) else []:
+        if isinstance(f, dict):
+            f["duplicate_of"] = None
+    problems = qa_problems(verdict, ids)
     if problems:
         die("\n".join("qa.json: " + problem for problem in problems), 4)
     for f in verdict["findings"]:
-        f["duplicate_of"] = earlier.get(f["fingerprint"], f["duplicate_of"])
-    with open(os.path.join(folder, "qa.json"), "w", encoding="utf-8") as f:
-        json.dump(verdict, f, indent=2)
-        f.write("\n")
+        rank, name = earlier.get(f["fingerprint"], (len(QA_SEVERITIES), None))
+        f["duplicate_of"] = name if rank <= QA_SEVERITIES.index(f["severity"]) else None
+    for path in (os.path.join(folder, "qa.json"), os.path.join(control, "accepted.json")):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(verdict, f, indent=2)
+            f.write("\n")
     findings = verdict["findings"]
     for f in findings:
         line = "\t".join([f["severity"], f["class"], f["story"], f["becomes"], f["fingerprint"]])
@@ -5088,8 +5115,8 @@ def cmd_qa(a):
         inbox = os.path.join(project, c["decisions"])
         with open(inbox, "a", encoding="utf-8") as f:
             f.write("\n## %s · QA %s\n" % (datetime.date.today().isoformat(), scope) + "".join(
-                "- %s · %s: %s (expected: %s; oracle: %s)\n" % (o["fingerprint"], o["story"], one_line(o["actual"]),
-                                                              one_line(o["expected"]), one_line(o["oracle"])) for o in owners))
+                "- unverified QA output: %s · %s: %s (expected: %s; oracle: %s)\n" % (
+                    o["fingerprint"], o["story"], inert(o["actual"]), inert(o["expected"]), inert(o["oracle"])) for o in owners))
     for f in new:
         if f["becomes"] in ("test", "ticket"):
             print_draft(f)
@@ -5108,15 +5135,15 @@ def qa_runs(project):
     """One line per QA run of the project: scope (the folder), date, model, minutes, cost, findings by severity, how many
     became a ticket."""
     lines = []
-    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", "*", "qa.json"))):
-        verdict, folder = load_json(path), os.path.dirname(path)
+    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", ".control", "*", "accepted.json"))):
+        verdict, control = load_json(path), os.path.dirname(path)
         if not (isinstance(verdict, dict) and not qa_problems(verdict)):
             continue
-        control = os.path.join(os.path.dirname(folder), ".control", os.path.basename(folder))
+        folder = os.path.basename(control)
         started = ((read_jsonl(os.path.join(control, "sessions.jsonl")) or [{}])[0].get("start") or "–")[:10]
         budget, findings = verdict["budget"], verdict["findings"]
         lines.append("QA %s · %s · %s · %s min · %s · %s · %d became a ticket" % (
-            os.path.basename(folder), started, budget["model"], budget["minutes"],
+            folder, started, budget["model"], budget["minutes"],
             "unknown" if budget["usd"] == QA_UNKNOWN_COST else "$%.2f" % budget["usd"],
             ", ".join("%s %d" % (s, sum(f["severity"] == s for f in findings)) for s in QA_SEVERITIES),
             sum(f["becomes"] == "ticket" for f in findings)))

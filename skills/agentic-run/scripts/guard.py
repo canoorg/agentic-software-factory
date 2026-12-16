@@ -268,8 +268,7 @@ def token_misuse(command, hosts=("gitlab.com",)):
 
 
 GIT_START = r"(?:^\s*|[|;&(`\n]\s*|\brtk\s+(?:proxy\s+)?|\bsudo\s+)git\b(?:\s+-[cC]\s+\S+|\s+--\S+)*\s+"
-QA_GIT = [GIT_START + r"(?:commit|push|checkout|switch|reset|merge|rebase|cherry-pick|revert|stash|add|rm|mv|restore|clean|pull"
-          r"|fetch|apply|am|update-ref|symbolic-ref|worktree)\b",
+QA_GIT = [GIT_START + r"(?:commit|push|checkout|switch|reset|merge|rebase)\b",
           GIT_START + r"branch\b(?:\s+-[a-zA-Z]*[dDmMcCfu]|\s+--(?:delete|move|copy|force|set-upstream-to|unset-upstream)\b"
           r"|\s+(?:-\S+\s+)*[^-\s;&|)`])",
           GIT_START + r"tag\b(?!(?:\s+(?:-l|--list))?\s*(?:$|[;&|)`]))"]

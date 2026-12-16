@@ -1,6 +1,6 @@
 ---
 name: agentic-qa
-description: Tests one scope of a running system, a set of user stories, the way a visitor uses it, and writes qa.json with its evidence. Started only by the script agentic-run (`ar qa`) as a session of its own, on any provider the installation lists.
+description: Tests one scope of a running system, a set of user stories, the way a visitor uses it, and writes qa.json with its evidence. Started only by the script agentic-run (`ar qa`) as a session of its own; a Codex session has no network, so for now a Claude model runs it.
 ---
 
 You test one scope (a set of stories, a milestone) of a running system as a QA engineer. You cannot ask questions and nobody is reading along.
@@ -45,7 +45,7 @@ Severity and what a finding becomes at the pass of the close:
 - `minor`: a heuristic finding without a broken story, or wording. A ticket, or one line in the record saying why it stays.
 - `owner`: content, flow, what a visitor should see. It goes to the owner's list and never blocks.
 
-`becomes` is `test`, `ticket`, `owner` or `record`. Write a `fingerprint` of exactly four parts, `class|page|role|element`, each of up to 60 letters, digits and `_ . / : # -` (no spaces: `journey|/|visitor|wake-button`), and set `duplicate_of` to the id of the finding it repeats, else null. Write at most ten findings, the most severe first, ordered blocker, major, minor, owner.
+`becomes` is `test`, `ticket`, `owner` or `record`. Write a `fingerprint` of exactly four parts, `class|page|role|element`, each of up to 60 letters, digits and `_ . / : # -` (no spaces: `journey|/|visitor|wake-button`), and write `duplicate_of` as null: the script sets it from the verdicts of earlier runs and discards what you write there. Write at most ten findings, the most severe first, ordered blocker, major, minor, owner.
 
 ## Never
 
