@@ -20,9 +20,9 @@
   down   <project>                                   stop every resource of the contract (end of the work, after a crash)
   report <project> [--milestone M1-M4] [--evidence [ID ...]]
                                                      per ticket: status, model, rounds, minutes, cost, e2e; then the sums and
-                                                     the blocks Throughput, Forecast and Measures (the ten measures of the
-                                                     premortem); with --evidence one row per criterion and repo bound to the
-                                                     commits both verdicts judged, exit 3 unless every ticket is proven
+                                                     the blocks Throughput, Forecast, Analysis and Measures (the ten measures
+                                                     of the premortem); with --evidence one row per criterion and repo bound
+                                                     to the commits both verdicts judged, exit 3 unless every ticket is proven
   watchdog <project> [--session ID --task TEXT [--milestone M5] | --off]
                                                      set or clear the master's standing task; without flags one line:
                                                      WAKE <session> <reason> or IDLE <reason>
@@ -2377,7 +2377,8 @@ def cmd_start(a):
         outcome, cause, named = start_outcome(e.code if isinstance(e, SystemExit) else 1, e, ctx)
         append_record(os.path.join(os.path.abspath(a.project), ".agentic-run", "starts.jsonl"), {
             "time": stamp(), "ticket": a.ticket if TICKET_ID.fullmatch(a.ticket) else None, "outcome": outcome,
-            "cause": cause, "named": [n for n in named if SAFE_NAME.fullmatch(n)]})
+            "cause": cause, "named": [n for n in named if SAFE_NAME.fullmatch(n)],
+            "version": factory_version(os.path.abspath(a.project))})
         raise
 
 
@@ -4561,6 +4562,13 @@ def digest(*paths):
     return h.hexdigest()[:12]
 
 
+def factory_version(project):
+    """The version of the Factory that runs, as `ar admit` prints it, and whether this script is the installed one: the copy in
+    ~/.claude, which the setup pulls only after the tests of its commit ran green."""
+    return {"cli": digest(os.path.abspath(__file__)), "rules": digest(os.path.join(project, CONTRACT), DEFAULTS),
+            "installed": os.path.realpath(__file__).startswith(os.path.realpath(os.path.join(HOME, ".claude")) + os.sep)}
+
+
 def read_now(url):
     """A read of the preflight: one without a connection ends at once (cause no-answer) instead of being asked again
     for GITLAB_RETRY_MINUTES; the bounded repetition of a timeout or a 5xx stays."""
@@ -4798,7 +4806,7 @@ def cmd_admit(a):
     project = os.path.abspath(a.project)
     c = load_contract(project)
     ts = load_tickets(project, c)
-    print("Versions: cli %s, rules %s" % (digest(os.path.abspath(__file__)), digest(os.path.join(project, CONTRACT), DEFAULTS)))
+    print("Versions: cli %(cli)s, rules %(rules)s" % factory_version(project))
     ctx = admission_context(project, c, ts)
     for name, (text, _) in ctx.branches.items():
         print("Project %s: %s" % (name, text))
@@ -5121,24 +5129,37 @@ def waits(events_by_ticket):
     return spent
 
 
-def usage_lines(sessions):
-    """Per model, effort and role: sessions, minutes, tokens and cost. A session without a reported cost (Codex reports none)
-    or without tokens adds nothing to them and is named."""
-    groups = {}
-    for e in sessions:
-        g = groups.setdefault((str(e.get("model")), str(e.get("effort")), str(e.get("role"))), [0, 0.0, [0] * 4, 0, 0.0, 0])
-        g[0] += 1
-        g[1] += (datetime.datetime.fromisoformat(e["end"]) - datetime.datetime.fromisoformat(e["start"])).total_seconds()
-        g[2] = [n + ((e.get("tokens") or {}).get(key) or 0) for n, key in zip(g[2], TOKEN_KEYS)]
-        g[3] += not isinstance(e.get("tokens"), dict)
-        g[4] += e.get("usd") or 0
-        g[5] += e.get("usd") is None
-    for key, (n, seconds, counts, untold, usd, unpriced) in sorted(groups.items()):
-        told = "tokens not recorded" if untold == n else "tokens input %d, cache new %d, cache read %d, output %d" % tuple(
-            counts) + (", %d without tokens" % untold if untold else "")
-        cost = "cost not reported" if unpriced == n else "$%.2f" % usd + (
-            ", %d without a reported cost" % unpriced if unpriced else "")
-        yield " usage %s: %d sessions, %d min, %s, %s" % ("/".join(key), n, round(seconds / 60), told, cost)
+TOKEN_NAMES = ("input", "cache new", "cache read", "output")
+
+
+def span_seconds(e):
+    return (datetime.datetime.fromisoformat(e["end"]) - datetime.datetime.fromisoformat(e["start"])).total_seconds()
+
+
+def token_counts(sessions):
+    """Per kind of TOKEN_KEYS: the sum the sessions reported and how many of them reported no number for it. Each kind is its
+    own count, so a cached token is counted once, as cache new or cache read, and never again as input."""
+    values = [[(e.get("tokens") or {}).get(key) for e in sessions] for key in TOKEN_KEYS]
+    return [(sum(v for v in kind if v is not None), sum(v is None for v in kind)) for kind in values]
+
+
+def usage_lines(keyed):
+    """Per key, a tuple of names, of the (key, session) pairs: sessions, minutes, tokens and cost. Tokens or a cost that no
+    session of the key reported are `not reported`, never 0; sessions without a number for each kind of token or without a
+    cost are counted and named (a provider that reports no cost)."""
+    groups = collections.defaultdict(list)
+    for key, e in keyed:
+        groups[key].append(e)
+    for key, rows in sorted(groups.items()):
+        n, costs = len(rows), [e["usd"] for e in rows if e.get("usd") is not None]
+        cost = "cost not reported" if not costs else "$%.2f" % sum(costs) + (
+            ", %d without a reported cost" % (n - len(costs)) if len(costs) < n else "")
+        untold = sum(any((e.get("tokens") or {}).get(k) is None for k in TOKEN_KEYS) for e in rows)
+        told = "tokens not reported" if untold == n else "tokens %s" % ", ".join(
+            "%s %d" % (name, total) for name, (total, _) in zip(TOKEN_NAMES, token_counts(rows))) + (
+            ", %d without tokens" % untold if untold else "")
+        yield " usage %s: %d sessions, %d min, %s, %s" % (
+            "/".join(key), n, round(sum(span_seconds(e) for e in rows) / 60), told, cost)
 
 
 def throughput(project, scope):
@@ -5166,7 +5187,8 @@ def throughput(project, scope):
                                              if era else NO_EFFORT),
              " run time by wait: " + (", ".join("%s %d min" % (k, round(spent[k] / 60)) for k in WAITS)
                                       if recorded(events) is not None else NO_EVENTS)]
-    lines += list(usage_lines(measured)) or [" usage by model, effort and role: " + NO_EFFORT]
+    lines += list(usage_lines(((str(e.get("model")), str(e.get("effort")), str(e.get("role"))), e) for e in measured)) or [
+        " usage by model, effort and role: " + NO_EFFORT]
     lines += [" pool: %s; pipelines: %s" % (pool_use(hours), NO_PIPELINES if pipelines is None else pipeline_minutes(pipelines)),
               " wake use: " + unrecorded("no record of the installation holds a wake"),
               " master: %s; its own sessions: %s" % ("commands " + NO_COMMANDS if commands is None else
@@ -5249,6 +5271,161 @@ def forecast(c, scope, state, figures):
             " Codex: tokens only, no price is derived from them",
             " reference: " + ("USD %.2f, %s; counted once, added to no total, never a price of Codex" % (ref["usd"], ref["source"])
                               if ref else "not declared (no forecast_reference in the contract)")]
+
+
+SAMPLES = 3
+INCOMPLETE = "incomplete sample (a session without its times or tokens)"
+
+
+def counted_runs(scope, state, starts):
+    """(counted, skipped): [(id, cli digest)] of the completed tickets of the scope, in the order they completed, whose last run
+    the installed Factory started with its version recorded and which passed; (id, why) of every other completed ticket."""
+    last = {r.get("ticket"): r for r in starts if r.get("outcome") == "started"}
+    counted, skipped = [], []
+    for _, tid in sorted((state[t["id"]][2], t["id"]) for t in scope if status_of(state, t["id"]) == DONE):
+        run = last.get(tid)
+        version = (run or {}).get("version")
+        why = ("no run of the Factory recorded" if run is None else
+               "its last run recorded no version of the Factory" if not isinstance(version, dict) else
+               "its last run was not started by the installed Factory" if version.get("installed") is not True else
+               "its last run ended %s" % run.get("cause") if run.get("cause") != "passed" else "")
+        if why:
+            skipped.append((tid, why))
+        else:
+            counted.append((tid, str(version.get("cli"))))
+    return counted, skipped
+
+
+def sample_of(rows):
+    """Minutes, tokens per kind and cost of the sessions of one ticket, and whether they form a complete sample: every
+    session with its start, end and a number for each kind of token. The cost is None unless every session reported one."""
+    ran = [e for e in rows if "pause_minutes" not in e]
+    timed = [e for e in ran if e.get("start") and e.get("end")]
+    counts = token_counts(ran)
+    costs = [e.get("usd") for e in ran]
+    return {"minutes": sum(span_seconds(e) for e in timed) / 60, "tokens": [total for total, _ in counts],
+            "cost": None if None in costs else sum(costs), "complete": bool(ran) and len(timed) == len(ran) and not any(
+                missing for _, missing in counts), "ids": {e.get("session") for e in ran} - {None}}
+
+
+def minutes_label(sessions):
+    """The cumulative minutes of the sessions with both times, naming those without; `minutes not recorded` when none has
+    them, never 0."""
+    timed = [e for e in sessions if e.get("start") and e.get("end")]
+    if not timed:
+        return "minutes " + NOT_RECORDED
+    untimed = len(sessions) - len(timed)
+    return "%d min" % round(sum(span_seconds(e) for e in timed) / 60) + (
+        " (%d sessions without times)" % untimed if untimed else "")
+
+
+def overrun_of(c, size, median, holdout):
+    """Whether the median of the samples foresaw the holdout going over overrun_factor times the budget of its size."""
+    budget, factor = c.get("budget_usd", {}).get(size), c.get("overrun_factor")
+    if median is None or holdout is None:
+        return "overruns not judged: cost not reported"
+    if budget is None or factor is None:
+        return "overruns not judged: no budget for %s" % size
+    over = over_budget(c, size, holdout)
+    return "holdout $%.2f %s %s times the budget $%.2f, the median %s: %s" % (
+        holdout, "over" if over else "within", factor, budget, "over" if over_budget(c, size, median) else "not",
+        "a missed overrun" if over and not over_budget(c, size, median) else "no missed overrun")
+
+
+def estimate(c, cell, tickets, samples_of):
+    """One line for a cell (version, route, size): the medians of at least SAMPLES complete comparable tickets, judged against
+    a holdout that is the last of the cell and no sample, so no holdout serves twice; else why the cell supports none."""
+    label = "/".join(cell)
+    if len(tickets) < SAMPLES + 1:
+        return (" estimate %s: not supported, %d complete comparable tickets of the %d samples and the distinct holdout it "
+                "needs" % (label, len(tickets), SAMPLES))
+    samples, holdout = [samples_of[t] for t in tickets[:-1]], samples_of[tickets[-1]]
+    costs = [x["cost"] for x in samples]
+    median = None if None in costs else statistics.median(costs)
+    largest = max(x["minutes"] for x in samples)
+    above = holdout["minutes"] > largest
+    return (" estimate %s: samples %s, holdout %s; median %d min, tokens %s, %s; holdout %d min, %s the largest sample of %d "
+            "min: %s; %s" % (
+                label, ", ".join(tickets[:-1]), tickets[-1], round(statistics.median(x["minutes"] for x in samples)),
+                ", ".join("%s %d" % (name, round(statistics.median(x["tokens"][i] for x in samples)))
+                          for i, name in enumerate(TOKEN_NAMES)),
+                "cost not reported" if median is None else "$%.2f" % median, round(holdout["minutes"]),
+                "above" if above else "within", round(largest),
+                "an early stop at a limit there" if above else "no early stop at a limit there",
+                overrun_of(c, cell[2], median, holdout["cost"])))
+
+
+def interruptions(starts, counted_ids):
+    """Per cli digest: the refused starts, and the runs of tickets not counted that were blocked or did not pass."""
+    found = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
+    for r in starts:
+        version, outcome = r.get("version"), r.get("outcome")
+        if isinstance(version, dict) and (outcome == "refused" or r.get("ticket") not in counted_ids and (
+                outcome == "blocked" or outcome == "started" and r.get("cause") != "passed")):
+            found[str(version.get("cli"))][outcome][str(r.get("cause"))] += 1
+    return [" refusals and interruptions %s: %s" % (cli, ", ".join(
+        "%s %d (%s)" % (o, sum(found[cli][o].values()), counted(found[cli][o])) for o in ("refused", "started", "blocked")
+        if found[cli][o])) for cli in sorted(found)]
+
+
+def analysis(c, project, scope, state):
+    """The block Analysis (MAN-94), read only: triggered once by the fifth counted completed ticket (counted_runs), then the
+    counted tickets by version and size, the refusals and interruptions apart from them, usage by version, provider, size,
+    role, model and effort, and per cell an estimate where its samples support one. The completed tickets that do not count
+    are named by their reason. The provider of a session is `claude` where its line names none, as the script writes it."""
+    starts = sorted(receipts(os.path.join(project, ".agentic-run", "starts.jsonl")) or [], key=lambda r: str(r.get("time")))
+    counted_list, skipped = counted_runs(scope, state, starts)
+    version_of = dict(counted_list)
+    if len(counted_list) < FORECAST_AFTER:
+        head = " not triggered: %d of %d distinct counted completed tickets" % (len(counted_list), FORECAST_AFTER)
+    else:
+        fifth = counted_list[FORECAST_AFTER - 1][0]
+        head = " trigger: the fifth counted completed ticket %s on %s, once" % (fifth, state[fifth][2])
+    reasons = collections.defaultdict(list)
+    for tid, why in skipped:
+        reasons[why].append(tid)
+    lines = ["Analysis", head] + [" not counted, %s: %s" % (why, ", ".join(tids)) for why, tids in reasons.items()]
+    if len(counted_list) < FORECAST_AFTER:
+        return lines
+    sizes = {t["id"]: str(t.get("effort")) for t in scope}
+    rows = {tid: found or [] for tid, found in run_records(
+        project, [t for t in scope if t["id"] in version_of], "sessions.jsonl").items()}
+    attempts = collections.defaultdict(collections.Counter)
+    for r in starts:
+        if r.get("ticket") in version_of and r.get("outcome") in ("started", "blocked"):
+            attempts[r["ticket"]][str(r.get("cause"))] += 1
+    groups = collections.defaultdict(list)
+    for tid, _ in counted_list:
+        groups[(version_of[tid], sizes[tid])].append(tid)
+    for (version, size), tids in sorted(groups.items()):
+        ran = [e for t in tids for e in rows[t] if "pause_minutes" not in e]
+        pauses = [e["pause_minutes"] for t in tids for e in rows[t] if "pause_minutes" in e]
+        tried = sum((attempts[t] for t in tids), collections.Counter())
+        lines.append(" completed %s/%s: %d tickets, %d attempts (%s), %d worker rounds, %s, %d pauses (%d min)" % (
+            version, size, len(tids), sum(tried.values()), counted(tried), sum(e.get("role") == "worker" for e in ran),
+            minutes_label(ran), len(pauses), sum(pauses)))
+    lines += interruptions(starts, set(version_of))
+    lines += list(usage_lines(((version_of[tid], e.get("provider") or "claude", sizes[tid], str(e.get("role")),
+                                str(e.get("model")), str(e.get("effort"))), e)
+                               for tid, found in rows.items() for e in found
+                               if "pause_minutes" not in e and e.get("start") and e.get("end")))
+    samples_of, owner_of, twin_of, cells = {}, {}, {}, collections.defaultdict(list)
+    for tid, version in counted_list:
+        samples_of[tid] = sample_of(rows[tid])
+        twin_of[tid] = next((owner_of[i] for i in sorted(samples_of[tid]["ids"]) if i in owner_of), None)
+        owner_of.update({i: tid for i in samples_of[tid]["ids"] if i not in owner_of})
+        route = "+".join(sorted({e.get("provider") or "claude" for e in rows[tid] if "pause_minutes" not in e}))
+        cells[(version, route or "not reported", sizes[tid])].append(tid)
+    for cell, tids in sorted(cells.items()):
+        complete = []
+        for tid in tids:
+            why = "duplicate of %s" % twin_of[tid] if twin_of[tid] else "" if samples_of[tid]["complete"] else INCOMPLETE
+            if why:
+                lines.append(" estimate %s: %s rejected, %s" % ("/".join(cell), tid, why))
+            else:
+                complete.append(tid)
+        lines.append(estimate(c, cell, complete, samples_of))
+    return lines
 
 
 def ticket_figures(project, t, state):
@@ -5503,8 +5680,8 @@ def print_evidence(project, c, scope, state, named):
 
 
 def cmd_report(a):
-    """Per ticket and in total, then the blocks Throughput, Forecast and Measures; with --evidence only the rows of the
-    evidence. Its data comes from the files of the run folders and the tickets; the records of the measures are in the format
+    """Per ticket and in total, then the blocks Throughput, Forecast, Analysis and Measures; with --evidence only the rows of
+    the evidence. Its data comes from the files of the run folders and the tickets; the records of the measures are in the format
     file, section "Records for the measures of the premortem"."""
     project = os.path.abspath(a.project)
     c = load_contract(project)
@@ -5538,7 +5715,8 @@ def cmd_report(a):
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
-    print("\n".join(throughput(project, scope) + forecast(c, scope, state, figures) + qa_runs(project) + measures(project, scope)))
+    print("\n".join(throughput(project, scope) + forecast(c, scope, state, figures) + analysis(c, project, scope, state)
+                    + qa_runs(project) + measures(project, scope)))
     log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
     if os.path.isfile(log):
         with open(log, encoding="utf-8") as f:

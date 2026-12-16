@@ -2666,7 +2666,30 @@ class Start(Case):
         self.assertEqual([(l["ticket"], l["outcome"], l["cause"], l["named"]) for l in lines], [
             ("A-2", "refused", "open-dependency", ["A-1"]), ("A-1", "refused", "lock", ["repo-app"]),
             ("A-4", "refused", "lint", ["A-4"]), ("A-1", "started", "passed", [])])
-        self.assertTrue(all(sorted(l) == ["cause", "id", "named", "outcome", "ticket", "time"] for l in lines))
+        self.assertTrue(all(sorted(l) == ["cause", "id", "named", "outcome", "ticket", "time", "version"] for l in lines))
+
+    def test_every_start_line_names_the_version_of_the_factory_that_ran_it_and_whether_it_is_the_installed_one(self):
+        self.assertEqual(self.start("ok")[2], 0)
+        self.assertEqual(self.records("starts.jsonl")[-1]["version"], {
+            "cli": ar.digest(os.path.join(HERE, "agentic-run.py")),
+            "rules": ar.digest(os.path.join(self.p, ".claude", "agentic-run.json"), self.defaults), "installed": False})
+
+    def test_a_start_runs_alike_beside_counted_completions_whose_samples_and_token_table_are_missing(self):
+        write(os.path.join(self.p, ".agentic-run", "starts.jsonl"), "".join(json.dumps(
+            {"id": "z-%d" % n, "time": at("0%d:00" % n), "ticket": "Z-%d" % n, "outcome": "started", "cause": "passed",
+             "named": [], "version": COUNTED}) + "\n" for n in range(1, 6)))
+        for n in range(1, 6):
+            self.ticket("Z-%d" % n, result_line(date=TODAY))
+            write(os.path.join(self.p, ".agentic-run", "Z-%d" % n, "sessions.jsonl"),
+                  json.dumps({"role": "worker", "round": 1, "effort": "high", "start": at("01:00")}) + "\n")
+        commit_all(self.p, "five completed tickets")
+        report = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
+        self.assertIn(" estimate c0ffee000001/claude/S: Z-1 rejected, incomplete sample", report)
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines()[0], "TICKET A-1: DONE (done)")
+        self.assertEqual([(l["ticket"], l["outcome"], l["cause"]) for l in self.records("starts.jsonl")[5:]],
+                         [("A-1", "started", "passed")])
 
     def test_a_start_that_ends_blocked_is_a_blocked_line(self):
         self.assertEqual(self.start("blocked")[2], 2)
@@ -6246,7 +6269,9 @@ class Report(Case):
             "Fix tickets: 2",
             "  A-2        done               Fix: A-1 proof red",
             "  A-4        open               Fix: later"] + THROUGHPUT_NOT_RECORDED + [
-            " scope: 4 tickets, S 4", "Forecast", " not triggered: 2 of 5 distinct completed tickets"]
+            " scope: 4 tickets, S 4", "Forecast", " not triggered: 2 of 5 distinct completed tickets",
+            "Analysis", " not triggered: 0 of 5 distinct counted completed tickets",
+            " not counted, no run of the Factory recorded: A-1, A-2"]
         self.assertEqual(run(ar.cmd_report, a), ("\n".join(expect + MEASURES_NOT_RECORDED) + "\n", "", None))
         write(os.path.join(self.p, "docs", "workflow", "changelog.md"),
               "# Changelog\n\n- **not** an entry\n\n## A-1 · d · worker\n- **security** one\n- **gap** two\n\n"
@@ -6615,7 +6640,7 @@ class Throughput(Case):
         self.jsonl("A-4", "sessions.jsonl", rows=[{"role": "worker", "round": 1, "model": "haiku", "effort": "low",
                                                    "start": at("10:00"), "end": at("10:10"), "usd": 0.2}])
         lines = self.block("Throughput")
-        self.assertIn(" usage haiku/low/worker: 1 sessions, 10 min, tokens not recorded, $0.20", lines)
+        self.assertIn(" usage haiku/low/worker: 1 sessions, 10 min, tokens not reported, $0.20", lines)
         self.assertIn(" pool: 1.5 runner hours used, 41.5 left at the first start, 99 at the last, 1 rise not counted as use; "
                       "pipelines: 2 read, 10 min, 1 without a recorded duration", lines)
 
@@ -6650,7 +6675,7 @@ class Forecast(Case):
     def block(self):
         out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0].splitlines()
         start = out.index("Forecast")
-        return out[start:out.index("Measures")]
+        return out[start:out.index("Analysis")]
 
     def test_four_completed_tickets_trigger_no_forecast(self):
         self.assertEqual(self.block(), ["Forecast", " not triggered: 4 of 5 distinct completed tickets"])
@@ -6698,6 +6723,189 @@ class Forecast(Case):
         self.ticket(**completed("F-5", 3, 130, "$7.00", "M"))
         self.assertEqual(self.block()[-1], " reference: not declared (no forecast_reference in the contract)")
         self.assertEqual(run(self.contract, forecast_reference={"usd": "776.28"})[2], 4)
+
+
+def session(tid, role, minutes, model="sonnet", effort="high", usd=0.5, counts=(10, 0, 100, 20), **more):
+    """A session line of `tid` that ran `minutes` from 10:00; `counts=None` leaves its tokens out."""
+    entry = dict({"role": role, "round": 1, "model": model, "effort": effort, "start": at("10:00"),
+                  "end": (datetime.datetime.fromisoformat(at("10:00")) + datetime.timedelta(minutes=minutes)).isoformat(),
+                  "usd": usd, "session": "%s-%s-%s" % (tid, role, model)}, **more)
+    if counts is not None:
+        entry["tokens"] = tokens(*counts)
+    return entry
+
+
+COUNTED = {"cli": "c0ffee000001", "rules": "5eed00000001", "installed": True}
+CANDIDATE = dict(COUNTED, installed=False)
+NEWER = dict(COUNTED, cli="c0ffee000002")
+
+
+class Analysis(Case):
+    """The block Analysis of `ar report` (MAN-94): triggered once by the fifth distinct completed ticket whose last run the
+    installed Factory started with its version recorded, replayed from synthetic receipts."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract()
+        self.starts = []
+
+    def day(self, days_ago):
+        return (datetime.date.today() - datetime.timedelta(days=days_ago)).isoformat()
+
+    def done(self, tid, days_ago, version=COUNTED, effort="S", milestone="M8", sessions=None, causes=("passed",)):
+        self.ticket(tid, tail=completed(tid, days_ago, 40, "$99.00", effort)["tail"], effort=effort, milestone=milestone)
+        for n, cause in enumerate(causes):
+            self.start_line(tid, days_ago, n, "started", cause, version)
+        self.sessions(tid, sessions or [session(tid, "worker", 40)])
+
+    def sessions(self, tid, rows):
+        write(os.path.join(self.p, ".agentic-run", tid, "sessions.jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
+
+    def start_line(self, tid, days_ago, n, outcome, cause, version=COUNTED):
+        line = {"id": "%s-%d-%s" % (tid, days_ago, n), "time": "%sT1%d:00:00" % (self.day(days_ago), n), "ticket": tid,
+                "outcome": outcome, "cause": cause, "named": []}
+        self.starts.append(dict(line, version=version) if version else line)
+        write(os.path.join(self.p, ".agentic-run", "starts.jsonl"), "".join(json.dumps(r) + "\n" for r in self.starts))
+
+    def report(self):
+        return run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0].splitlines()
+
+    def block(self):
+        out = self.report()
+        start = out.index("Analysis")
+        return out[start:start + next(i for i, line in enumerate(out[start + 1:] + ["end"], 1) if not line.startswith(" "))]
+
+    def test_four_counted_completions_and_what_cannot_count_trigger_no_analysis_and_leave_the_forecast_as_it_is(self):
+        for n in range(1, 5):
+            self.done("C-%d" % n, 9 - n)
+        self.start_line("C-1", 8, 5, "started", "passed")
+        self.done("D-1", 3, version=None)
+        self.done("D-2", 3, version=CANDIDATE)
+        self.ticket(**completed("D-3", 3, 40, "$1.00", "S"))
+        self.done("D-4", 2, causes=("not-passed",))
+        self.ticket("P-1")
+        self.start_line("P-1", 1, 0, "started", "aborted")
+        self.ticket("R-1")
+        self.start_line("R-1", 1, 1, "refused", "lock")
+        for path in glob.glob(os.path.join(self.p, ".agentic-run", "**", "*.jsonl"), recursive=True):
+            write(path, read(path) * 2)
+        self.assertEqual(self.block(), [
+            "Analysis",
+            " not triggered: 4 of 5 distinct counted completed tickets",
+            " not counted, its last run recorded no version of the Factory: D-1",
+            " not counted, its last run was not started by the installed Factory: D-2",
+            " not counted, no run of the Factory recorded: D-3",
+            " not counted, its last run ended not-passed: D-4"])
+        out = self.report()
+        self.assertTrue(out[out.index("Forecast") + 1].startswith(" trigger: the fifth distinct completed ticket on %s," %
+                                                                  self.day(3)))
+
+    def test_the_fifth_counted_completion_triggers_it_once_and_a_later_one_moves_no_trigger(self):
+        for n in range(1, 6):
+            self.done("C-%d" % n, 9 - n)
+        trigger = " trigger: the fifth counted completed ticket C-5 on %s, once" % self.day(4)
+        self.assertEqual(self.block()[1], trigger)
+        self.done("C-6", 1)
+        self.assertEqual(self.block()[1], trigger)
+
+    def test_a_qualifying_ci_68_counts_with_four_m8_tickets_an_ineligible_one_does_not_and_five_m8_tickets_suffice(self):
+        self.done("CI-68", 9, milestone="M7")
+        for n in range(1, 5):
+            self.done("M-%d" % n, 8 - n)
+        self.assertEqual(self.block()[1], " trigger: the fifth counted completed ticket M-4 on %s, once" % self.day(4))
+        self.starts = [line for line in self.starts if line["ticket"] != "CI-68"]
+        self.start_line("CI-68", 9, 0, "started", "passed", version=None)
+        self.assertEqual(self.block()[1:3], [" not triggered: 4 of 5 distinct counted completed tickets",
+                                             " not counted, its last run recorded no version of the Factory: CI-68"])
+        self.done("M-5", 3)
+        self.assertEqual(self.block()[1], " trigger: the fifth counted completed ticket M-5 on %s, once" % self.day(3))
+
+    def test_completed_tickets_apart_from_refusals_and_interruptions_by_version_provider_size_role_model_and_effort(self):
+        self.done("C-1", 9, causes=("aborted", "passed"), sessions=[
+            session("C-1", "worker", 40, counts=(10, 1, 100, 20)), {"role": "worker", "round": 1, "start": at("11:00"),
+                                                                    "pause_minutes": 30}])
+        self.done("C-2", 8, sessions=[session("C-2", "worker", 20, usd=0.3, counts=(10, 0, 100, 10))])
+        self.done("C-3", 7, effort="M", sessions=[
+            session("C-3", "worker", 60, model="gpt-x", usd=None, counts=(30, 0, 300, 40), provider="codex"),
+            session("C-3", "review", 10, usd=0.2, counts=None)])
+        self.done("C-4", 6, version=NEWER, sessions=[session("C-4", "worker", 30, usd=0.4, counts=(5, 0, 50, 5))])
+        self.done("C-5", 5, version=NEWER, sessions=[
+            session("C-5", "worker", 10, effort="medium", usd=0.1, counts=(5, 0, 50, 5))])
+        for tid, outcome, cause, version in (("P-1", "started", "aborted", COUNTED), ("R-1", "refused", "lock", COUNTED),
+                                             ("B-1", "blocked", "worker-blocked", COUNTED), ("R-2", "refused", "input", NEWER)):
+            self.ticket(tid)
+            self.start_line(tid, 2, 0, outcome, cause, version)
+        self.assertEqual(self.block(), [
+            "Analysis",
+            " trigger: the fifth counted completed ticket C-5 on %s, once" % self.day(5),
+            " completed c0ffee000001/M: 1 tickets, 1 attempts (passed 1), 1 worker rounds, 70 min, 0 pauses (0 min)",
+            " completed c0ffee000001/S: 2 tickets, 3 attempts (aborted 1, passed 2), 2 worker rounds, 60 min, 1 pauses (30 min)",
+            " completed c0ffee000002/S: 2 tickets, 2 attempts (passed 2), 2 worker rounds, 40 min, 0 pauses (0 min)",
+            " refusals and interruptions c0ffee000001: refused 1 (lock 1), started 1 (aborted 1), blocked 1 (worker-blocked 1)",
+            " refusals and interruptions c0ffee000002: refused 1 (input 1)",
+            " usage c0ffee000001/claude/M/review/sonnet/high: 1 sessions, 10 min, tokens not reported, $0.20",
+            " usage c0ffee000001/claude/S/worker/sonnet/high: 2 sessions, 60 min, tokens input 20, cache new 1, cache read 200, "
+            "output 30, $0.80",
+            " usage c0ffee000001/codex/M/worker/gpt-x/high: 1 sessions, 60 min, tokens input 30, cache new 0, cache read 300, "
+            "output 40, cost not reported",
+            " usage c0ffee000002/claude/S/worker/sonnet/high: 1 sessions, 30 min, tokens input 5, cache new 0, cache read 50, "
+            "output 5, $0.40",
+            " usage c0ffee000002/claude/S/worker/sonnet/medium: 1 sessions, 10 min, tokens input 5, cache new 0, cache read 50, "
+            "output 5, $0.10",
+            " estimate c0ffee000001/claude/S: not supported, 2 complete comparable tickets of the 3 samples and the distinct "
+            "holdout it needs",
+            " estimate c0ffee000001/claude+codex/M: C-3 rejected, incomplete sample (a session without its times or tokens)",
+            " estimate c0ffee000001/claude+codex/M: not supported, 0 complete comparable tickets of the 3 samples and the "
+            "distinct holdout it needs",
+            " estimate c0ffee000002/claude/S: not supported, 2 complete comparable tickets of the 3 samples and the distinct "
+            "holdout it needs"])
+
+    def test_minutes_no_session_recorded_are_not_recorded_and_a_session_without_its_times_is_named_never_zero(self):
+        for n in range(1, 5):
+            self.done("C-%d" % n, 9 - n, effort="M", sessions=[session("C-%d" % n, "worker", 10 * n)])
+        self.sessions("C-2", [{"role": "worker", "round": 1, "effort": "high", "start": at("10:00")}])
+        self.done("C-5", 4, sessions=[{"role": "worker", "round": 1, "effort": "high", "start": at("10:00")}])
+        self.assertEqual([line for line in self.block() if line.startswith(" completed")], [
+            " completed c0ffee000001/M: 4 tickets, 4 attempts (passed 4), 4 worker rounds, 80 min (1 sessions without times), "
+            "0 pauses (0 min)",
+            " completed c0ffee000001/S: 1 tickets, 1 attempts (passed 1), 1 worker rounds, minutes not recorded, 0 pauses (0 min)"])
+
+    def estimated(self, **contract):
+        self.contract(**contract)
+        for n, (minutes, usd, unit) in enumerate(((40, 0.5, 10), (50, 0.6, 20), (60, 0.7, 30), (70, 3.0, 40)), 1):
+            self.done("C-%d" % n, 9 - n, sessions=[session("C-%d" % n, "worker", minutes, usd=usd,
+                                                           counts=(unit, 0, unit * 10, unit + 10))])
+        self.done("C-5", 4, effort="M")
+        return [line for line in self.block() if line.startswith(" estimate")]
+
+    def test_an_estimate_takes_three_comparable_samples_and_a_distinct_holdout_with_its_early_stop_and_missed_overrun(self):
+        self.assertEqual(self.estimated(budget_usd={"S": 1.0}, overrun_factor=2), [
+            " estimate c0ffee000001/claude/M: not supported, 1 complete comparable tickets of the 3 samples and the distinct "
+            "holdout it needs",
+            " estimate c0ffee000001/claude/S: samples C-1, C-2, C-3, holdout C-4; median 50 min, tokens input 20, cache new 0, "
+            "cache read 200, output 30, $0.60; holdout 70 min, above the largest sample of 60 min: an early stop at a limit "
+            "there; holdout $3.00 over 2 times the budget $1.00, the median not: a missed overrun"])
+
+    def test_an_estimate_judges_no_overrun_without_a_budget_or_a_reported_cost(self):
+        self.assertTrue(self.estimated()[1].endswith("; overruns not judged: no budget for S"))
+        self.estimated(budget_usd={"S": 1.0}, overrun_factor=2)
+        self.sessions("C-2", [session("C-2", "worker", 50, usd=None, counts=(20, 0, 200, 30))])
+        self.assertEqual([line for line in self.block() if line.startswith(" estimate")][1],
+                         " estimate c0ffee000001/claude/S: samples C-1, C-2, C-3, holdout C-4; median 50 min, tokens input 20, "
+                         "cache new 0, cache read 200, output 30, cost not reported; holdout 70 min, above the largest sample of "
+                         "60 min: an early stop at a limit there; overruns not judged: cost not reported")
+
+    def test_duplicates_incomplete_samples_and_historical_usd_seeds_are_rejected(self):
+        before = self.estimated(forecast_reference={"usd": 776.28, "source": "M6"})
+        self.assertEqual(self.estimated(), before)
+        self.done("D-1", 1, sessions=[session("C-1", "worker", 40, counts=(10, 0, 100, 20))])
+        self.done("D-2", 1, sessions=[session("D-2", "worker", 40, counts=(10, 0, None, 20))])
+        self.assertEqual([line for line in self.block() if line.startswith(" estimate")], [before[0], (
+            " estimate c0ffee000001/claude/S: D-1 rejected, duplicate of C-1"), (
+            " estimate c0ffee000001/claude/S: D-2 rejected, incomplete sample (a session without its times or tokens)"),
+            before[1]])
+        self.assertIn("median 50 min", before[1])
+        self.assertIn("$0.60", before[1])
 
 
 REVIEWED, LIB_REVIEWED, LANDED_LIB = "a" * 40, "1" * 40, "2222222"
@@ -9557,6 +9765,25 @@ class Admission(Case):
         self.assertIn("ERROR: Ticket P-2 waits at the pipeline gate of app; run `gate` for it first", started[1])
         self.assertEqual(json.loads(read(os.path.join(self.p, ".agentic-run", "starts.jsonl")).splitlines()[-1])["cause"],
                          "pipeline-gate")
+
+    def test_the_analysis_of_the_report_changes_no_admission_with_or_without_samples_and_token_table(self):
+        without = self.admit("A-1")
+        self.ticket("A-1", pool_hours="99", inputs="[docs/fixtures/a.txt]", probes="[ops promote 645]")
+        held = self.admit("A-1")
+        self.ticket("A-1", pool_hours="2", inputs="[docs/fixtures/a.txt]", probes="[ops promote 645]")
+        for n in range(1, 7):
+            self.ticket("Z-%d" % n, result_line(date=TODAY))
+            write(os.path.join(self.p, ".agentic-run", "Z-%d" % n, "sessions.jsonl"), json.dumps(
+                {"role": "worker", "round": 1, "effort": "high", "start": at("01:00"), "end": at("02:00"), "usd": None}) + "\n")
+        write(os.path.join(self.p, ".agentic-run", "starts.jsonl"), "".join(json.dumps(
+            {"id": "z-%d" % n, "time": at("0%d:00" % n), "ticket": "Z-%d" % n, "outcome": "started", "cause": "passed",
+             "named": [], "version": COUNTED}) + "\n" for n in range(1, 7)))
+        report = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))[0]
+        self.assertIn(" trigger: the fifth counted completed ticket Z-5 on %s, once" % TODAY, report)
+        self.assertEqual(self.admit("A-1"), without)
+        self.ticket("A-1", pool_hours="99", inputs="[docs/fixtures/a.txt]", probes="[ops promote 645]")
+        self.assertEqual(self.admit("A-1"), held)
+        self.assertIn("A-1 held: ", held[0])
 
     def snapshot(self):
         found = {}
