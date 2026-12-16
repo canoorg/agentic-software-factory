@@ -2628,7 +2628,7 @@ class Start(Case):
             ("worker", 2, "session:worker"), ("checkers", 2, "session:review"),
             ("waiting-for-lock", 2, "lock:merge-app"), ("merging", 2, "merge"),
             ("waiting-for-pipeline", 2, "master"), ("gating", 2, "pipeline"), ("done", 2, "none")])
-        self.assertTrue(all(sorted(e) == ["round", "state", "time", "waiting_for"] for e in lines))
+        self.assertTrue(all(sorted(e) == ["id", "round", "state", "time", "waiting_for"] for e in lines))
         self.assertEqual(sorted(e["time"] for e in lines), [e["time"] for e in lines])
 
     def test_a_worker_round_names_its_cause_and_every_session_its_effort_and_resolved_model(self):
