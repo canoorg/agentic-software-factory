@@ -5942,6 +5942,42 @@ class MergeRequest(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.roles_started().count("agentic-worker"), workers)
 
+    def test_a_stop_during_the_push_after_a_rebase_waits_until_the_record_names_the_pushed_commit(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        ar.end_at_a_stop()
+        self.land_on_main({"other.txt": "o\n"})
+        push = ar.push_with_lease
+
+        def push_and_stop(*args):
+            push(*args)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        with mock.patch.object(ar, "push_with_lease", side_effect=push_and_stop):
+            out, err, code = self.start()
+        self.assertEqual(code, 128 + signal.SIGTERM, out + err)
+        gc.collect()
+        merge = self.run_status()["merges"]["app"]
+        self.assertIn("rebased_from", merge)
+        self.assertEqual(self.reviewed(), merge["reviewed"])
+        sessions = self.sessions()
+        out, err, code = self.start(again=True)
+        self.assertEqual((code, self.sessions()), (0, sessions), out + err)
+
+    def test_a_program_started_while_stops_are_held_can_be_stopped(self):
+        blocked = "import signal; print(len(signal.pthread_sigmask(signal.SIG_BLOCK, [])))"
+        with ar.stops_held():
+            out = subprocess.run([sys.executable, "-c", blocked], capture_output=True, text=True, timeout=30).stdout
+        self.assertEqual(out.strip(), "0")
+
+    def test_a_refused_second_write_of_auto_merge_leaves_the_record_of_the_first(self):
+        self.killed_while_waiting()
+        run = os.path.join(self.p, ".agentic-run", "A-1")
+        before = self.run_status()["merges"]["app"]
+        with mock.patch.object(ar, "gitlab_write", side_effect=ar.GitLabRefused("refused", "405")), \
+                self.assertRaises(ar.GitLabRefused):
+            ar.set_auto_merge(run, "app", "url", before["reviewed"])
+        self.assertEqual(self.run_status()["merges"]["app"], before)
+
     def test_a_stop_in_the_local_merge_after_a_merge_request_merged_lets_the_next_start_go_on(self):
         repos = self.more_repos("lib")
         repos["lib"].pop("merge")
