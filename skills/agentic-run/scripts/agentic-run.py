@@ -1351,7 +1351,12 @@ QA_STORY = re.compile(r"[A-Z]+-[0-9]+")
 QA_FINDING_LINES = ("id", "expected", "actual", "oracle")
 QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 QA_UNKNOWN_COST = "unknown"
-QA_TASK_PARTS = ("stories", "expected", "targets")
+QA_BLIND_PARTS = ("stories", "expected", "targets")
+QA_RUN_PARTS = ("budget", "folder")
+QA_TASK_PARTS = QA_BLIND_PARTS + QA_RUN_PARTS
+QA_TASK_HEADINGS = {"stories": "Stories", "expected": "Expected behaviour", "targets": "Approved targets", "budget": "Budget",
+                    "folder": "Folder"}
+QA_PATH = re.compile(r"[\w.:+/-]{1,200}", re.ASCII)
 
 
 def qa_count(value):
@@ -1359,7 +1364,19 @@ def qa_count(value):
 
 
 def qa_number(value):
-    return type(value) in (int, float) and value >= 0
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def qa_path_problems(where, value):
+    """A path of the run folder as the agent names it: relative, no `.` or `..` or empty part, plain characters."""
+    ok = isinstance(value, str) and QA_PATH.fullmatch(value) and not any(part in ("", ".", "..") for part in value.split("/"))
+    return [] if ok else [where + " must be a relative path inside the run folder"]
+
+
+def qa_evidence_problems(where, value):
+    if not (isinstance(value, list) and value):
+        return [where + " must be a list with at least one entry"]
+    return [p for n, path in enumerate(value) for p in qa_path_problems("%s[%d]" % (where, n), path)]
 
 
 def qa_line_problems(where, value):
@@ -1400,7 +1417,7 @@ def qa_budget_problems(budget):
     return ["budget.%s is missing or invalid" % key for key, valid in QA_BUDGET.items() if key not in budget or not valid(budget[key])]
 
 
-def qa_finding_problems(n, f, scope):
+def qa_finding_problems(n, f, scope, known):
     where = "findings[%d]" % n
     if not isinstance(f, dict):
         return [where + " is not an object"]
@@ -1408,9 +1425,10 @@ def qa_finding_problems(n, f, scope):
     for key in QA_FINDING_LINES:
         if key in f:
             problems += qa_line_problems(where + "." + key, f[key])
-    for key in ("steps", "evidence"):
-        if key in f:
-            problems += qa_lines_problems(where + "." + key, f[key])
+    if "steps" in f:
+        problems += qa_lines_problems(where + ".steps", f["steps"])
+    if "evidence" in f:
+        problems += qa_evidence_problems(where + ".evidence", f["evidence"])
     if "story" in f:
         problems += qa_story_problems(where + ".story", f["story"], scope)
     if "fingerprint" in f and not (isinstance(f["fingerprint"], str) and QA_FINGERPRINT.fullmatch(f["fingerprint"])):
@@ -1418,6 +1436,8 @@ def qa_finding_problems(n, f, scope):
     if "duplicate_of" in f and f["duplicate_of"] is not None and not (
             isinstance(f["duplicate_of"], str) and QA_DUPLICATE.fullmatch(f["duplicate_of"])):
         problems.append(where + ".duplicate_of must be null or <run folder>/<finding id>")
+    elif known is not None and f.get("duplicate_of") is not None and f["duplicate_of"] not in known:
+        problems.append(where + ".duplicate_of names no finding of an earlier run")
     for key, allowed in (("severity", QA_SEVERITIES), ("class", QA_CLASSES), ("becomes", QA_BECOMES)):
         if key in f:
             problems += qa_choice(where + "." + key, f[key], allowed)
@@ -1428,11 +1448,13 @@ def qa_finding_problems(n, f, scope):
     return problems
 
 
-def qa_problems(verdict, scope=None):
+def qa_problems(verdict, scope=None, known=None):
     """What is wrong with a qa.json read as JSON: one line per fault, each naming its field and never quoting the text it
     refuses; [] for a valid verdict. The findings are at most QA_MAX_FINDINGS, ordered by severity, and each carries an oracle,
     its steps and two reproductions, or one reproduction and a ticket of its own; its story is one of the `scope` (a list of IDs)
-    where that is given, its fingerprint four plain parts, every text one line. The cost a provider did not report is the word
+    where that is given, its fingerprint four plain parts, every text one line, every evidence a relative path; it is also one of the stories the verdict
+    lists, the ids of the findings are all different, a story that passed has no blocker, and a `duplicate_of` names one of the
+    `known` findings of earlier runs where those are given. The numbers are finite. The cost a provider did not report is the word
     "unknown", never a number."""
     if not isinstance(verdict, dict):
         return ["qa.json is not a JSON object"]
@@ -1453,13 +1475,31 @@ def qa_problems(verdict, scope=None):
     for n, story in enumerate(stories if isinstance(stories, list) else []):
         problems += qa_story_problems("stories[%d].id" % n, story.get("id") if isinstance(story, dict) else None, scope)
         problems += qa_choice("stories[%d].result" % n, story.get("result") if isinstance(story, dict) else None, QA_RESULTS)
+    if "stories" in verdict and isinstance(stories, list) and not stories:
+        problems.append("stories must list at least one story")
     findings = verdict.get("findings", [])
     if not isinstance(findings, list):
         return problems + ["findings is not a list"]
     if len(findings) > QA_MAX_FINDINGS:
         problems.append("findings holds %d entries, at most %d" % (len(findings), QA_MAX_FINDINGS))
+    result_of = {st["id"]: (n, st.get("result")) for n, st in enumerate(stories) if isinstance(st, dict) and isinstance(st.get("id"), str)} \
+        if isinstance(stories, list) else {}
+    first = {}
     for n, finding in enumerate(findings):
-        problems += qa_finding_problems(n, finding, scope)
+        found = qa_finding_problems(n, finding, scope, known)
+        problems += found
+        if not isinstance(finding, dict):
+            continue
+        if isinstance(finding.get("id"), str):
+            if finding["id"] in first:
+                problems.append("findings[%d].id repeats findings[%d].id" % (n, first[finding["id"]]))
+            first.setdefault(finding["id"], n)
+        story = finding.get("story")
+        if not any(".story" in p for p in found) and isinstance(story, str) and result_of and len(result_of) == len(stories):
+            if story not in result_of:
+                problems.append("findings[%d].story %r is not among the stories of the verdict" % (n, story))
+            elif finding.get("severity") == "blocker" and result_of[story][1] == "pass":
+                problems.append("stories[%d] is pass, and findings[%d] is a blocker of %s" % (result_of[story][0], n, story))
     ranks = [QA_SEVERITIES.index(f["severity"]) for f in findings if isinstance(f, dict) and f.get("severity") in QA_SEVERITIES]
     if ranks != sorted(ranks):
         problems.append("findings are not ordered %s" % ", ".join(QA_SEVERITIES))
@@ -1467,10 +1507,20 @@ def qa_problems(verdict, scope=None):
 
 
 def qa_task_problems(task, canary):
-    """What is wrong with the task a blind QA role is handed, a dict of parts: only QA_TASK_PARTS, and none of them holds the
-    synthetic canary that was planted in the spec, the source, the ticket titles, the history and the earlier evidence."""
-    return (["task part '%s' is not one of %s" % (k, ", ".join(QA_TASK_PARTS)) for k in task if k not in QA_TASK_PARTS]
-            + ["task part '%s' holds the canary" % k for k, text in task.items() if k in QA_TASK_PARTS and canary in text])
+    """What is wrong with the task a blind QA role is handed, a dict of exactly the QA_TASK_PARTS, each a non-empty string, none
+    holding the synthetic canary (compared without case) that was planted in the spec, the source, the ticket titles, the
+    history and the earlier evidence. An empty canary is found in every part."""
+    if not isinstance(task, dict):
+        return ["task is not an object"]
+    problems = ["task part '%s' is not one of %s" % (k, ", ".join(QA_TASK_PARTS)) for k in task if k not in QA_TASK_PARTS]
+    for part in QA_TASK_PARTS:
+        if part not in task:
+            problems.append("task part '%s' is missing" % part)
+        elif not filled_text(task[part]):
+            problems.append("task part '%s' must be a non-empty string" % part)
+        elif canary.lower() in task[part].lower():
+            problems.append("task part '%s' holds the canary" % part)
+    return problems
 
 
 def gate(repos, rev, acc, project, c, wanted):
@@ -4761,16 +4811,20 @@ def qa_origins(hosts):
 
 
 def qa_brief(stories, ids, base_url, origins):
-    """The blind brief in its three parts: story text, expected behaviour, approved targets. Nothing else reaches the reader."""
+    """The blind parts of the task: story text, expected behaviour, approved targets. Nothing else of the project reaches the reader."""
     return {"stories": "\n\n".join("%s · %s\n%s" % (i, stories[i]["title"], stories[i]["as"]) for i in ids),
             "expected": "\n\n".join("%s\n%s" % (i, stories[i]["journey"]) for i in ids),
             "targets": "Base URL: %s\nOrigins: %s" % (base_url, ", ".join(origins))}
 
 
-def qa_prompt(parts, actions, minutes, folder):
-    return ("Test this scope of the running system.\n\nStories:\n%(stories)s\n\nExpected behaviour:\n%(expected)s\n\n"
-            "Approved targets:\n%(targets)s\n\n" % parts
-            + "Budget: %d actions and %g minutes.\nWrite qa.json and its evidence into %s, nothing else.\n" % (actions, minutes, folder))
+def qa_task(stories, ids, base_url, origins, actions, minutes, folder):
+    """The whole task, the five parts QA_TASK_PARTS: the blind ones and the two parameters of the run."""
+    return dict(qa_brief(stories, ids, base_url, origins), budget="%d actions and %g minutes" % (actions, minutes), folder=folder)
+
+
+def qa_prompt(task):
+    return "Test this scope of the running system.\n\n" + "\n\n".join(
+        "%s:\n%s" % (QA_TASK_HEADINGS[part], task[part]) for part in QA_TASK_PARTS) + "\n"
 
 
 def tunnel(client, upstream):
@@ -4988,7 +5042,8 @@ def cmd_qa(a):
     os.makedirs(folder)
     os.makedirs(control)
     folder, control = os.path.realpath(folder), os.path.realpath(control)
-    prompt = qa_prompt(qa_brief(stories, ids, a.base_url, origins), actions, minutes, folder)
+    task = qa_task(stories, ids, a.base_url, origins, actions, minutes, folder)
+    prompt = qa_prompt(task)
     sessions = QaSessions(folder, control, project, c, actions)
     started = time.time()
     with origin_proxy(origins) as port:
@@ -5010,10 +5065,10 @@ def cmd_qa(a):
     if not isinstance(verdict, dict):
         die("qa.json is not JSON in %s" % folder, 4)
     verdict.update(sha=shas, env=env, base_url=a.base_url, budget=qa_budget(sessions, control, actions, started, proc.tr_end))
-    problems = qa_problems(verdict, ids)
+    earlier = earlier_findings(project, folder)
+    problems = qa_problems(verdict, ids, set(earlier.values()))
     if problems:
         die("\n".join("qa.json: " + problem for problem in problems), 4)
-    earlier = earlier_findings(project, folder)
     for f in verdict["findings"]:
         f["duplicate_of"] = earlier.get(f["fingerprint"], f["duplicate_of"])
     with open(os.path.join(folder, "qa.json"), "w", encoding="utf-8") as f:
