@@ -23,6 +23,11 @@
                                                      the blocks Throughput, Forecast, Analysis and Measures (the ten measures
                                                      of the premortem); with --evidence one row per criterion and repo bound
                                                      to the commits both verdicts judged, exit 3 unless every ticket is proven
+  view   <project> [<project> ...] [--every SECONDS]
+                                                     read only: per project the running tickets (role, round, minutes),
+                                                     the waiting ones (for whom, why), the last verdict, the cost and what
+                                                     was not reported, the owner's open questions; writes nothing, not even
+                                                     the command record; --every redraws it until Ctrl-C
   watchdog <project> [--session ID --task TEXT [--milestone M5] | --off]
                                                      set or clear the master's standing task; without flags one line:
                                                      WAKE <session> <reason> or IDLE <reason>
@@ -5668,12 +5673,22 @@ def cmd_report(a):
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
     print("\n".join(throughput(project, scope) + forecast(c, scope, state, figures) + analysis(c, project, scope, state)
                     + qa_runs(project) + measures(project, scope)))
-    log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
-    if os.path.isfile(log):
-        with open(log, encoding="utf-8") as f:
-            entries = re.findall(r"^- \*\*([a-z, ]+)\*\*", f.read().partition("\n## ")[2], re.M)
+    log, entries = changelog_entries(project, c)
+    if entries is not None:
         print("Changelog: %d entries, %d functional waiting for the owner, in %s" % (
-            len(entries), entries.count("functional, waits for the owner"), os.path.relpath(log, project)))
+            len(entries), entries.count(FUNCTIONAL_WAITS), os.path.relpath(log, project)))
+
+
+FUNCTIONAL_WAITS = "functional, waits for the owner"
+
+
+def changelog_entries(project, c):
+    """The path of changelog.md beside the owner inbox and the kind of each of its entries, None without the file."""
+    log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
+    if not os.path.isfile(log):
+        return log, None
+    with open(log, encoding="utf-8") as f:
+        return log, re.findall(r"^- \*\*([a-z, ]+)\*\*", f.read().partition("\n## ")[2], re.M)
 
 
 def cmd_record(a):
@@ -5960,7 +5975,8 @@ def earlier_findings(project):
 
 
 def one_line(text):
-    return " ".join(str(text).split())
+    """A text on one line without control and format characters, so no escape sequence or bidi override reaches a terminal."""
+    return " ".join("".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in str(text)).split())
 
 
 def inert(text):
@@ -6097,6 +6113,147 @@ def qa_runs(project):
     return lines
 
 
+VIEW_WAITING = ("checked", WAITING_MERGE, WAITING, "waiting-for-owner", "blocked", "failed")
+VIEW_WAITS_FOR = {"checked": "master", WAITING_MERGE: "merge", WAITING: "pipeline", "waiting-for-owner": "owner"}
+VIEW_WHO = {"owner": "you", "merge": "merge request"}
+VIEW_LABEL = 9
+VIEW_CLEAR = "\x1b[H\x1b[2J"
+
+
+def last_event(project, tid):
+    events = receipts(os.path.join(project, ".agentic-run", tid, "events.jsonl")) or []
+    return events[-1] if events else {}
+
+
+def waited_for(waiting_for):
+    """What a run waits for, in the words of the view, from `waiting_for` of its last event."""
+    kind, _, name = str(waiting_for).partition(":")
+    if kind == "session":
+        return ", ".join(part.partition(":")[2] for part in str(waiting_for).split(","))
+    return "lock " + name if kind == "lock" else VIEW_WHO.get(kind, kind)
+
+
+def running_lines(project, ts, state, now):
+    for tid in [t for t in ts if status_of(state, t) == "in-progress"]:
+        e = last_event(project, tid)
+        doing = waited_for(e.get("waiting_for"))
+        since = datetime.datetime.fromisoformat(e["time"]) if isinstance(e.get("time"), str) else None
+        yield "%s %s · round %s · %s min · %s · %s" % (
+            tid, doing if str(e.get("waiting_for")).startswith("session") else "waits for " + doing, e.get("round") or "–",
+            "–" if since is None else int((now - since).total_seconds() // 60), state[tid][3], ts[tid].get("title", ""))
+
+
+def waiting_lines(project, ts, state):
+    """Tickets that wait for someone, the owner's first, each with whom it waits for and the note of its status."""
+    rows = []
+    for tid in ts:
+        status = status_of(state, tid)
+        if status in VIEW_WAITING or status == "open" and tid in state and state[tid][6].startswith("Session aborted"):
+            who = waited_for(last_event(project, tid).get("waiting_for") or VIEW_WAITS_FOR.get(status, "master"))
+            rows.append((who != "you", "%s %s · %s: %s" % (tid, status, who, state[tid][6])))
+    return [line for _, line in sorted(rows, key=lambda row: row[0])]
+
+
+def verdict_line(project):
+    """The newest verdict file of any run folder: its ticket and round, the criteria passed and the findings by severity."""
+    paths = [p for name in VERDICTS for p in glob.glob(os.path.join(project, ".agentic-run", "*", name))]
+    if not paths:
+        return "none recorded"
+    run = os.path.dirname(max(paths, key=os.path.getmtime))
+    acc, rev = (parsed(read_verdict(os.path.join(run, name))) or {} for name in VERDICTS)
+    parts = ["%s round %s" % (os.path.basename(run), rev.get("round", acc.get("round", "–")))]
+    criteria = [k for k in acc.get("criteria", []) if isinstance(k, dict)] if isinstance(acc.get("criteria"), list) else []
+    if acc:
+        parts.append("acceptance %d of %d passed" % (sum(k.get("passed") is True for k in criteria), len(criteria)))
+    findings = [f for f in rev.get("findings", []) if isinstance(f, dict)] if isinstance(rev.get("findings"), list) else []
+    if rev:
+        parts.append("review " + (counted(collections.Counter(str(f.get("severity")) for f in findings)) or "clean"))
+    return " · ".join(parts + [datetime.datetime.fromtimestamp(
+        max(os.path.getmtime(p) for p in paths if os.path.dirname(p) == run)).strftime("%Y-%m-%d %H:%M")])
+
+
+def cost_text(project, ts, state):
+    figures = {tid: ticket_figures(project, t, state) for tid, t in ts.items()}
+    unreported = [tid for tid, f in figures.items() if f["unreported"]]
+    return "%s · not reported: %s" % (cost_label(sum(f["cost"] for f in figures.values()), bool(unreported)),
+                                      ", ".join(unreported) or "none")
+
+
+def owner_lines(project, c):
+    """The headings of the owner inbox, each an open question, and the functional changelog entries that wait for the owner."""
+    path = os.path.join(project, c["decisions"])
+    questions = []
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            questions = [line[3:] for line in f.read().splitlines() if line.startswith("## ")]
+    functional = (changelog_entries(project, c)[1] or []).count(FUNCTIONAL_WAITS)
+    head = "%d open question%s · %d functional decision%s" % (
+        len(questions), "" if len(questions) == 1 else "s", functional, " waits" if functional == 1 else "s wait")
+    return [("Owner", head)] + [("", q) for q in questions]
+
+
+def project_view(project, now):
+    """(label, text) rows of one project, read from its records only."""
+    c = load_contract(project)
+    ts = {t["id"]: t for t in sorted(load_tickets(project, c).values(), key=sort_key)}
+    state = read_state(project, c)
+    counts = collections.Counter(status_of(state, tid) for tid in ts)
+    running, waiting = list(running_lines(project, ts, state, now)), waiting_lines(project, ts, state)
+    return ([(None, "%s · %s" % (os.path.basename(project), now.strftime("%H:%M:%S"))),
+             ("Tickets", " · ".join("%s %d" % kv for kv in counts.most_common()))] + owner_lines(project, c)
+            + [("Running", str(len(running)) if running else "none")] + [("", line) for line in running]
+            + [("Waiting", str(len(waiting)) if waiting else "none")] + [("", line) for line in waiting]
+            + [("Verdict", verdict_line(project)), ("Cost", cost_text(project, ts, state))])
+
+
+def view_rows(projects, now):
+    """The rows of every project; a project that cannot be read is one row with the reason. Also whether all were read."""
+    rows, read = [], True
+    for n, project in enumerate(projects):
+        try:
+            rows += [(None, "")] * bool(n) + project_view(project, now)
+        except Refused as refused:
+            rows += [(None, "")] * bool(n) + [(None, "%s · not readable: %s" % (os.path.basename(project), refused))]
+            read = False
+    return rows, read
+
+
+def shown_row(label, text, width, bold):
+    """One row as one line of at most `width` characters: a label None is a line of its own, "" an item under the label
+    before it. The label is bold on a terminal."""
+    line = {None: "", "": "  "}.get(label, (label or "").ljust(VIEW_LABEL)) + one_line(text)
+    line = line if len(line) <= width else line[:width - 1] + "…"
+    return "\x1b[1m%s\x1b[0m%s" % (line[:len(label)], line[len(label):]) if bold and label else line
+
+
+def print_view(projects, terminal):
+    rows, read = view_rows(projects, datetime.datetime.now())
+    width = max(shutil.get_terminal_size().columns, VIEW_LABEL + 2)
+    print("\n".join(shown_row(label, text, width, terminal) for label, text in rows), flush=True)
+    return read
+
+
+def cmd_view(a):
+    """Read only: per project what runs, what waits and for whom, the last verdict, the cost and the owner's open questions.
+    With --every it redraws the screen every that many seconds until Ctrl-C."""
+    projects = [os.path.abspath(p) for p in a.projects]
+    terminal = sys.stdout.isatty()
+    if a.every is None:
+        if not print_view(projects, terminal):
+            sys.exit(4)
+        return
+    try:
+        while True:
+            print(VIEW_CLEAR, end="")
+            print_view(projects, terminal)
+            time.sleep(a.every)
+    except KeyboardInterrupt:
+        return
+
+
+UNRECORDED = ("admit", "view")
+
+
 def end_at_a_stop():
     """SIGTERM ends the script like an error does, so a merge step takes its auto-merge back; a second one is ignored
     while it does."""
@@ -6205,6 +6362,10 @@ def main():
     q.add_argument("--actions", type=int, help="ceiling of browser actions (150 for milestone, 60 for a list)")
     q.add_argument("--minutes", type=float, help="ceiling of minutes (90 for milestone, 20 for a list)")
     q.set_defaults(fn=cmd_qa)
+    v = sub.add_parser("view")
+    v.add_argument("projects", nargs="+", metavar="project")
+    v.add_argument("--every", type=float, metavar="SECONDS", help="redraw the screen every that many seconds until Ctrl-C")
+    v.set_defaults(fn=cmd_view)
     a = p.parse_args()
     end_at_a_stop()
     code = 1
@@ -6215,8 +6376,8 @@ def main():
         code = 0 if e.code is None else e.code if isinstance(e.code, int) else 1
         raise
     finally:
-        project = os.path.abspath(a.project)
-        if a.cmd != "admit" and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
+        project = None if a.cmd in UNRECORDED else os.path.abspath(a.project)
+        if project and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
             ticket = getattr(a, "ticket", None)
             append_record(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"), {
                 "time": stamp(), "subcommand": a.cmd, "exit": code,

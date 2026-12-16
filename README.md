@@ -76,6 +76,17 @@ The same document is the way to another machine: clone, check, token, schedules,
 
 Order in a project: `agentic-requirements-analyzer` → `agentic-spec-master` (with `agentic-spec-reviewer`) → `agentic-create` → `agentic-master` with `agentic-run` → `agentic-milestone-review` → `agentic-milestone-close`. `agentic-master-shell` runs once per project, before its first ticket.
 
+## Watching the running Factory
+
+`ar view <project> [<project> ...] --every 10` (`ar` is `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py`) redraws one screen per project until Ctrl-C: the tickets by state, your open questions (owner inbox, functional changelog entries), what runs (role, round, minutes in that step, model), what waits and for whom (you, the master, a merge request, a pipeline, a lock) with its note, the last verdict, and the cost with the tickets whose cost was not reported. It only reads the records under `.agentic-run/` and the ticket files: it starts nothing, takes no lock, calls neither GitLab nor a provider and writes nothing, not even the command record. Without `--every` it prints the screen once. It is plain terminal output, so it is the same on macOS and Linux, in any terminal, with or without Orca.
+
+In [Orca](https://orca.dev) (MIT, read for 1.4.312), a desktop surface above the Factory and no part of it:
+
+1. **Agent permissions, your choice.** Orca pre-fills `--dangerously-skip-permissions` for new Claude Code launches; **Settings → Agents → Agent Permissions** changes it. Without prompts the master can do whatever your account can, held by its rules alone; the guard of the Factory stands in the worker and checker sessions, which run without prompts in any case. **Manual** asks before each step, **Auto** lies between.
+2. **Start the master.** Add the project's folder in Orca, open a terminal in it, choose **Claude Code** in the agent picker and give it `/agentic-master`.
+3. **Open the view.** Split the terminal (`Cmd-D` on macOS, `Ctrl-Shift-D` on Linux) and run `ar view . --every 10` in the new pane. The pane may be narrow: every line is cut to its width.
+4. **What Orca shows and what not.** Orca's state dot, usage display and agent list cover the master, the one agent it launched. The worker and checker sessions are `claude -p` processes that `ar start` runs: Orca does not show them live; their progress is in the view. Their transcripts land in Claude Code's history, which Orca's Agent Session History scans (not tried with this setup).
+
 ## Sources and licences of what others made
 
 Read on the pages named below on 2026-12-10. The texts of the checklists are this repo's own; they only name the skills and plugins of others.

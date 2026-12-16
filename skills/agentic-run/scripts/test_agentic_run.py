@@ -6434,6 +6434,112 @@ class MasterCommands(Case):
         self.assertFalse(os.path.exists(nothing))
 
 
+def minutes_ago(minutes):
+    return (datetime.datetime.now() - datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+class View(Case):
+    """`ar view`: the states told apart, hostile text shown as text, nothing written."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract()
+        columns = mock.patch.dict(os.environ, {"COLUMNS": "100"})
+        columns.start()
+        self.addCleanup(columns.stop)
+
+    def event(self, tid, minutes, state, round_no, waiting_for):
+        path = os.path.join(self.p, ".agentic-run", tid, "events.jsonl")
+        with open(path if os.path.isdir(os.path.dirname(path)) else write(path, ""), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": minutes_ago(minutes), "state": state, "round": round_no,
+                                "waiting_for": waiting_for, "id": uuid.uuid4().hex}) + "\n")
+
+    def view(self, *projects):
+        out, err, code = run(ar.cmd_view, argparse.Namespace(projects=list(projects or [self.p]), every=None))
+        return out, code
+
+    def line_of(self, out, tid):
+        return next(l for l in out.splitlines() if l.split()[:1] == [tid])
+
+    def test_a_running_ticket_shows_its_role_round_and_minutes_in_that_step(self):
+        self.ticket("A-1")
+        self.status("A-1", status="in-progress", model="sonnet")
+        self.event("A-1", 30, "worker", 1, "session:worker")
+        self.event("A-1", 14, "worker", 2, "session:worker")
+        self.ticket("A-2")
+        self.status("A-2", status="in-progress", model="opus")
+        self.event("A-2", 3, "checkers", 1, "session:acceptance,session:review")
+        out, code = self.view()
+        self.assertIsNone(code)
+        self.assertIn("worker · round 2 · 14 min · sonnet · Title A-1", self.line_of(out, "A-1"))
+        self.assertIn("acceptance, review · round 1 · 3 min · opus · Title A-2", self.line_of(out, "A-2"))
+
+    def test_a_waiting_ticket_names_whom_it_waits_for_and_why(self):
+        for tid in ("B-1", "B-2", "B-3", "B-4", "B-5", "B-6"):
+            self.ticket(tid)
+        self.status("B-1", status="waiting-for-merge", note="merge request !7 is open")
+        self.event("B-1", 5, "waiting-for-merge", 1, "merge")
+        self.status("B-2", status="waiting-for-pipeline", note="pipeline 42 running")
+        self.status("B-3", status="waiting-for-owner", note="needs the DNS entry")
+        self.status("B-4", status="in-progress")
+        self.event("B-4", 2, "waiting-for-lock", 1, "lock:merge-app")
+        self.status("B-5", status="blocked", note="blocker.md: no token")
+        self.status("B-6", status="open", note="Session aborted: usage limit")
+        out, _ = self.view()
+        self.assertIn("waiting-for-merge · merge request: merge request !7 is open",
+                      self.line_of(out, "B-1"))
+        self.assertIn("waiting-for-pipeline · pipeline: pipeline 42 running", self.line_of(out, "B-2"))
+        self.assertIn("waiting-for-owner · you: needs the DNS entry", self.line_of(out, "B-3"))
+        self.assertIn("waits for lock merge-app · round 1 · 2 min", self.line_of(out, "B-4"))
+        self.assertIn("blocked · master: blocker.md: no token", self.line_of(out, "B-5"))
+        self.assertIn("open · master: Session aborted: usage limit", self.line_of(out, "B-6"))
+        waiting = [l.split()[0] for l in out.splitlines() if l.startswith("  B-") and "round" not in l]
+        self.assertEqual(waiting[0], "B-3")
+
+    def test_hostile_text_is_shown_as_text_without_control_characters_and_no_line_is_wider_than_the_pane(self):
+        hostile = "<script>alert(1)</script> \x1b[2J\x1b]0;owned\x07 \u202egnp.exe " + "x" * 400
+        self.ticket("H-1", title=hostile)
+        self.status("H-1", status="in-progress")
+        self.event("H-1", 1, "worker", 1, "session:worker")
+        self.ticket("H-2")
+        self.status("H-2", status="waiting-for-owner", note=hostile)
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"), "# Owner inbox\n\n## 2026-12-01 · H-1 · " + hostile + "\n")
+        write(os.path.join(self.p, ".agentic-run", "H-1", "review.json"),
+              json.dumps({"round": "\x1b[31m1", "findings": [{"severity": hostile}, "not an object"]}))
+        with mock.patch.dict(os.environ, {"COLUMNS": "60"}):
+            out, _ = self.view()
+        self.assertFalse(re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]", out), repr(out))
+        self.assertIn("<script>alert(1)</script>", out)
+        self.assertTrue(all(len(l) <= 60 for l in out.splitlines()), max(out.splitlines(), key=len))
+        self.assertTrue(self.line_of(out, "H-2").endswith("…"))
+
+    def test_the_view_writes_nothing_into_the_project_not_even_the_command_record(self):
+        init_repo(self.p)
+        self.ticket("K-1")
+        self.status("K-1", status="in-progress")
+        self.event("K-1", 1, "worker", 1, "session:worker")
+        commit_all(self.p)
+
+        def tree():
+            return {os.path.join(d, f): (os.stat(os.path.join(d, f)).st_mtime_ns, read(os.path.join(d, f)) if ".git" not in d else "")
+                    for d, dirs, files in os.walk(self.p) for f in files} | {d: "dir" for d, _, _ in os.walk(self.p)}
+
+        before = tree()
+
+        class GivenArguments(argparse.ArgumentParser):
+            def parse_args(self, args=None, namespace=None):
+                return super().parse_args(["view", self.p_], namespace)
+
+        GivenArguments.p_ = self.p
+        env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_ID"}
+        with mock.patch.dict(os.environ, env, clear=True), for_script_only("argparse", ArgumentParser=GivenArguments):
+            out, _, code = run(ar.main)
+        self.assertIsNone(code)
+        self.assertIn("K-1", out)
+        self.assertEqual(tree(), before)
+
+
+
 class FoundField(Case):
     def fix(self, tid, created, **head):
         fields = dict(id=tid, title="Fix: A-1 broke", milestone="M1", effort="S", deps="[A-1]", repo="app", other_repos="[]",
