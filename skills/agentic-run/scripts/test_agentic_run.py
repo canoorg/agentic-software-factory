@@ -7085,8 +7085,17 @@ ADMISSION_FIXTURE = ("FakeGitLab of MAN-88, 2026-12-16: branches, pipelines and 
 PROMOTION = "Promote svc to ca2e31d2c821d08b6a723dcdec7becb280e47518"
 
 
+PLAIN_TRACE = ("\x1b[0KRunning with gitlab-runner 18.6.1\n\x1b[0Ksection_start:1:step_script\r\x1b[0K\x1b[0K\x1b[36;1mExecuting "
+               "\"step_script\" stage of the job script\x1b[0;m\n\x1b[32;1m$ make check\x1b[0;m\nError: boom\nsection_end:2:step_script"
+               "\r\x1b[0Ksection_start:2:after_script\r\x1b[0K\x1b[0K\x1b[36;1mRunning after_script\x1b[0;m\n\x1b[32;1m$ make cleanup"
+               "\x1b[0;m\nremoved tmp\nsection_end:3:after_script\r\x1b[0K\x1b[31;1mERROR: Job failed: exit code 2\x1b[0;m\n")
+WEBHOOK_ERROR = ('Error from server (InternalError): Internal error occurred: failed calling webhook "webhook.cert-manager.io": '
+                 'failed to call webhook: Post')
+
+
 class FailedJob(unittest.TestCase):
-    """failed_job.py on the redacted traces of samples/job-traces.json."""
+    """failed_job.py on the redacted pair of real traces of samples/job-traces.json, and on a log without time stamps in
+    the shape the reviewer of MAN-88 read on 2026-12-16."""
 
     def setUp(self):
         self.failed_job = load("failed_job", "failed_job.py")
@@ -7095,24 +7104,34 @@ class FailedJob(unittest.TestCase):
     def diagnose(self, name, passing=None):
         return self.failed_job.diagnosis(self.traces[name], self.traces[passing] if passing else None)
 
-    def test_the_sample_names_its_dated_source_and_is_redacted(self):
-        self.assertRegex(self.traces["source"], r"2026-12-16")
-        self.assertIn("REDACTED", self.traces["failed"])
+    def test_the_sample_names_its_dated_source_and_holds_no_name_host_or_runner(self):
+        self.assertRegex(self.traces["source"], r"2026-11-16")
+        text = json.dumps(self.traces, ensure_ascii=False)
+        for word in ("canberk", "canoorg", "gitlab.com", "Macmini", "/Users/", "10.42."):
+            self.assertNotIn(word, text)
 
-    def test_the_earliest_failing_step_its_error_and_the_line_that_changed_against_the_passing_run(self):
+    def test_the_earliest_failing_step_its_last_error_of_standard_error_and_the_first_line_that_changed(self):
         lines, named = self.diagnose("failed", "passing")
         self.assertTrue(named)
-        self.assertEqual(lines, ["Job failed: exit code 2",
-                                 "Earliest failing step: $ make check (section step_script)",
-                                 'Evidence: Error: invalid Kustomization: json: unknown field "replacements"',
-                                 "Changed: kustomize v5.5.0 (step $ make tools-check, not in the passing log)"])
+        self.assertEqual(lines[:3], ["Job failed: exit status 2",
+                                     "Earliest failing step: $ make verify CLUSTER=myself-verify PORT=9443 (section step_script)",
+                                     "Evidence: make: *** [verify] Error 1"])
+        self.assertTrue(lines[3].startswith("Changed: " + WEBHOOK_ERROR), lines[3])
+
+    def test_an_option_named_timeout_reports_no_failure(self):
+        self.assertIsNone(self.failed_job.FAILURE.search("kubectl wait --for=condition=Established crd --all --timeout=60s"))
+        self.assertTrue(self.failed_job.FAILURE.search("error: timed out waiting for the condition"))
+
+    def test_numbers_ids_addresses_and_pod_suffixes_are_no_change_but_a_version_is(self):
+        same = self.failed_job.normalised
+        self.assertEqual(same("verify: free 1s at 192.0.2.7 pod myself-gateway-76c59f8dd7-4z5fm in 6bec22fe"),
+                         same("verify: free 0s at 192.0.2.9 pod myself-gateway-5d8b6c9f7b-x2k4p in 0a8c21a4"))
+        self.assertNotEqual(same("kustomize v5.4.3"), same("kustomize v5.5.0"))
 
     def test_without_a_passing_log_the_step_is_named_and_no_change_is_invented(self):
         lines, named = self.diagnose("failed")
         self.assertTrue(named)
-        self.assertEqual(lines[1:], ["Earliest failing step: $ make check (section step_script)",
-                                     'Evidence: Error: invalid Kustomization: json: unknown field "replacements"',
-                                     "Changed: not shown, no passing log of the same job"])
+        self.assertEqual(lines[3], "Changed: not shown, no passing log of the same job")
 
     def test_a_failed_run_that_differs_in_no_script_line_names_no_change(self):
         lines, _ = self.diagnose("failed", "failed")
@@ -7125,6 +7144,16 @@ class FailedJob(unittest.TestCase):
         self.assertEqual(self.diagnose("incomplete", "passing"),
                          (["The log does not end in a job result (incomplete trace): it shows no cause"], False))
 
+    def test_a_log_without_time_stamps_with_several_markers_in_a_line_read_from_its_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "plain.log")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(PLAIN_TRACE)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "failed_job.py"), path], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[1:3]),
+                         (0, ["Earliest failing step: $ make check (section step_script)", "Evidence: Error: boom"]), r.stdout)
+
     def test_the_skill_runs_this_script_and_git_tracks_it(self):
         skill = os.path.join(HERE, "..", "..", "agentic-failed-job", "SKILL.md")
         self.assertIn("~/.claude/skills/agentic-run/scripts/failed_job.py", read(skill))
@@ -7134,10 +7163,14 @@ class FailedJob(unittest.TestCase):
     def test_the_command_reads_the_logs_and_exits_3_when_it_names_no_cause(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        paths = {name: write(os.path.join(tmp.name, name + ".log"), self.traces[name]) for name in ("failed", "passing", "incomplete")}
+        paths = {}
+        for name in ("failed", "passing", "incomplete"):
+            paths[name] = os.path.join(tmp.name, name + ".log")
+            with open(paths[name], "w", encoding="utf-8", newline="") as f:
+                f.write(self.traces[name])
         script = os.path.join(HERE, "failed_job.py")
         named = subprocess.run([sys.executable, script, paths["failed"], paths["passing"]], capture_output=True, text=True)
-        self.assertEqual((named.returncode, named.stdout.splitlines()[1]), (0, "Earliest failing step: $ make check (section step_script)"))
+        self.assertEqual((named.returncode, named.stdout.splitlines()[2]), (0, "Evidence: make: *** [verify] Error 1"))
         cut = subprocess.run([sys.executable, script, paths["incomplete"]], capture_output=True, text=True)
         self.assertEqual(cut.returncode, 3, cut.stdout + cut.stderr)
 
@@ -7146,12 +7179,20 @@ class OwnerCredential(unittest.TestCase):
     def test_a_direct_store_call_or_a_named_token_variable_reads_an_owner_credential(self):
         for command in (LEGACY_CREDENTIAL_CHECK, "secret-tool lookup service GITLAB_TOKEN", "security find-internet-password -s x -w",
                         "curl -H \"PRIVATE-TOKEN: $GITLAB_TOKEN\" https://gitlab.example/api/v4/projects",
-                        "glab api projects --header \"Authorization: Bearer ${GITLAB_TOKEN}\""):
+                        "glab api projects --header \"Authorization: Bearer ${GITLAB_TOKEN}\"",
+                        "security -q find-generic-password -s GITLAB_TOKEN -w", "security -i <<< 'find-generic-password -s X -w'",
+                        "secret-tool search --all service GITLAB_TOKEN", "printenv GITLAB_TOKEN",
+                        "python3 -c 'import os; print(os.environ[\"GITLAB_TOKEN\"])'", "glab auth status -t",
+                        "git credential fill <<< 'host=gitlab.example'", "cat ~/.netrc", "curl -H \"Authorization: Bearer $TOKEN\" x",
+                        "security  find-generic-password -s X -w", "/usr/bin/security find-generic-password -s X -w",
+                        "make check && keyring get gitlab owner"):
             self.assertTrue(ar.reads_owner_credential(command), command)
 
     def test_a_file_name_or_a_plain_build_is_no_credential_read(self):
         for command in ("make check", "python3 skills/agentic-run/scripts/test_rotate_token.py", "grep -n security docs/x.md",
-                        "./mvnw -q verify", "make secret-scan"):
+                        "./mvnw -q verify", "make secret-scan", "make security && export X=1",
+                        "npm run test -- private_token_redaction", "grep -rn 'PRIVATE-TOKEN' src", "make check-security export",
+                        "grep -rn GITLAB_TOKEN docs"):
             self.assertFalse(ar.reads_owner_credential(command), command)
 
 
@@ -7161,7 +7202,9 @@ class Admission(Case):
 
     def setUp(self):
         super().setUp()
-        write(self.defaults, json.dumps({"gitlab_hosts": ["gitlab.example"]}))
+        claude = {"provider": "claude", "cost": 1, "for": "x"}
+        write(self.defaults, json.dumps({"gitlab_hosts": ["gitlab.example"], "providers": {"claude": {"cli": "claude"}},
+                                         "models": {"sonnet": claude, "haiku": claude, "opus": claude}}))
         self.bin = os.path.join(self.root, "bin")
         self.marks = os.path.join(self.root, "marks")
         os.makedirs(self.marks)
@@ -7194,6 +7237,13 @@ class Admission(Case):
         repos["svc"]["check"] = "touch '%s/repo-check'; secret-tool lookup service GITLAB_TOKEN" % self.marks
         repos["docs"] = {"path": ".", "checklist": "core", "pipeline": False}
         self.repos = repos
+        write(os.path.join(self.p, ".gitignore"), ".agentic-run/\n" + "".join("%s/\n" % name for name in bares))
+        init_repo(self.p)
+        commit_all(self.p)
+        for name in bares:
+            init_repo(os.path.join(self.p, name))
+            write(os.path.join(self.p, name, "x.txt"), "x\n")
+            commit_all(os.path.join(self.p, name))
         self.contract(repos=repos, runner_hours="echo 10.5 hours left", usd_left="echo USD 40", budget_usd={"S": 2.5, "M": 50})
         write(os.path.join(self.p, "docs", "fixtures", "a.txt"), "input\n")
         self.ticket("A-1", pool_hours="2", inputs="[docs/fixtures/a.txt]", probes="[ops promote 645]")
@@ -7245,12 +7295,35 @@ class Admission(Case):
         out, _, _ = self.admit("A-1")
         self.assertIn("Project ops: missing pipeline at %s" % self.heads["ops"][:12], out)
 
-    def test_a_default_branch_without_any_pipeline_is_missing(self):
+    def test_a_default_branch_without_any_pipeline_is_shown_and_holds_nothing_as_in_the_merge_step(self):
         self.gitlab.projects["app"].default_pipelines = [None]
-        out, _, code = self.admit("A-1")
-        self.assertIn("Project app: missing pipeline at %s (no pipeline of main)" % self.heads["app"][:12], out)
-        self.assertIn("A-1 held: repo app: missing pipeline", out)
-        self.assertEqual(code, 4)
+        out, err, code = self.admit("A-1")
+        self.assertIn("Project app: no pipeline of main at %s" % self.heads["app"][:12], out)
+        self.assertIn("A-1 admitted", out)
+        self.assertEqual(code, 0, out + err)
+
+    def test_only_a_failed_pipeline_is_red_and_one_the_merge_step_would_wait_for_holds(self):
+        self.ticket("B-1")
+        held = {}
+        for status in ("canceled", "skipped", "manual", "failed"):
+            self.gitlab.projects["app"].default_pipelines = [status]
+            out, _, _ = self.admit("B-1")
+            held[status] = [line for line in out.splitlines() if line.startswith("B-1 held: repo app")]
+        self.assertEqual((held["canceled"], held["skipped"]), ([], []))
+        self.assertRegex(held["manual"][0], r"B-1 held: repo app: waits at .*pipeline 3158462689 manual .*: the merge step waits")
+        self.assertRegex(held["failed"][0], r"B-1 held: repo app: red at ")
+
+    def test_without_a_connection_the_first_read_marks_every_project_unavailable_without_waiting(self):
+        sleep = mock.Mock()
+        with mock.patch.dict(os.environ, dict(self.env(), FAKE_GITLAB_URL="http://127.0.0.1:9")), \
+                for_script_only("time", sleep=sleep), mock.patch.object(ar, "reads_log", None):
+            out, err, code = run(ar.cmd_admit, argparse.Namespace(project=self.p, tickets=["A-1"]))
+        calls = read(os.path.join(self.root, "curl-calls.jsonl")).splitlines()
+        self.assertEqual((sleep.call_count, len(calls), code), (0, 1, 4), out + err)
+        for name in ("app", "lib", "ops", "svc"):
+            self.assertRegex(self.project_line(out, name), r"^Project %s: API unavailable \(no connection" % name)
+        self.assertIn("A-1 held: repo app: API unavailable (no connection", out)
+        self.assertIn("A-1 held: probe ops promote: API unavailable (no connection", out)
 
     def test_a_ticket_is_held_by_the_state_of_its_own_repos_only(self):
         for tid, repo in (("B-1", "lib"), ("B-2", "new"), ("B-3", "web"), ("B-4", "run"), ("B-5", "ops"), ("B-6", "docs")):
@@ -7279,6 +7352,7 @@ class Admission(Case):
         self.assertNotIn("not declared", out)
         self.assertIn("Pool hours: 10.5 left", out)
         self.assertIn("Money: 40 left", out)
+        self.assertNotIn("Admission:", out)
 
     def test_one_planted_failure_each_holds_only_its_ticket(self):
         self.ticket("A-2", pool_hours="9")
@@ -7303,7 +7377,6 @@ class Admission(Case):
             "A-7 held: probe ops verify took 1099 s in job 18909745998, more than its budget of 900 s"])
         self.assertIn("A-1 admitted", out)
         self.assertEqual(code, 4)
-        self.assertIn("Admission: admitted A-1; held A-2, A-3, A-4, A-5, A-6, A-7", out)
 
     def test_a_ticket_that_waits_for_the_owner_or_belongs_to_him_lacks_authority(self):
         self.ticket("A-2")
@@ -7311,13 +7384,34 @@ class Admission(Case):
         self.ticket("A-3", mode="owner")
         out, _, _ = self.admit("A-2", "A-3")
         self.assertIn("A-2 held: authority: waits for the owner (status waiting-for-owner)", out)
-        self.assertIn("A-3 held: authority: mode owner, the ticket belongs to the owner", out)
+        self.assertIn("A-3 held: Ticket A-3 has mode 'owner' and belongs to the owner", out)
+
+    def test_an_inbox_entry_that_names_several_tickets_holds_each(self):
+        self.ticket("A-2")
+        self.ticket("A-3")
+        self.ticket("A-10")
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"),
+              "# Owner inbox\n\n## 2026-12-16 · A-2, A-3 · Live wake\n- Question: May they wake the cluster?\n")
+        out, _, _ = self.admit("A-2", "A-3", "A-10")
+        self.assertIn("A-2 held: authority: open question in docs/workflow/decisions.md", out)
+        self.assertIn("A-3 held: authority: open question in docs/workflow/decisions.md", out)
+        self.assertIn("A-10 admitted", out)
+
+    def test_a_newer_failed_run_of_a_probe_counts(self):
+        self.gitlab.projects["ops"].jobs.insert(0, dict(recorded_job("promote", 30), id=18909746000, status="failed"))
+        out, _, _ = self.admit("A-1")
+        self.assertIn("A-1 held: probe ops promote failed in its newest run on main, job 18909746000", out)
+
+    def test_the_project_itself_is_an_input_inside_the_project(self):
+        self.ticket("A-2", inputs="[.]")
+        out, _, _ = self.admit("A-2")
+        self.assertIn("A-2 admitted", out)
 
     def test_an_input_outside_the_project_and_a_probe_without_measure_are_held_never_met(self):
         self.ticket("A-2", inputs="[../outside.txt]", probes="[ops smoke 60, nowhere x 1, ops]")
         out, _, _ = self.admit("A-2")
         self.assertIn("A-2 held: input ../outside.txt is outside the project", out)
-        self.assertIn("A-2 held: probe ops smoke: no successful run on main among the last 100 jobs", out)
+        self.assertIn("A-2 held: probe ops smoke: no successful or failed run on main among the last 100 jobs", out)
         self.assertIn("A-2 held: probe 'nowhere x 1': repo nowhere is not in the contract", out)
         self.assertIn("A-2 held: probe 'ops' is not '<repo> <job> <seconds>'", out)
 
@@ -7358,17 +7452,48 @@ class Admission(Case):
         self.ticket("D-1", deps="[A-2]")
         self.ticket("A-2")
         self.ticket("D-2", effort="XL")
-        self.ticket("D-3", check="git push origin main")
+        self.ticket("D-3", proof="git push origin main")
         self.ticket("D-4", tail="\n## Result\n\n- 2026-12-15 · done · sonnet · 1 round(s) · commits `abc1234`\n")
         self.ticket("D-6", pool_hours="many")
         self.contract(repos=self.repos, forbidden=[r"^git push"])
         out, _, _ = self.admit("D-1", "D-2", "D-3", "D-4", "D-5", "D-6")
-        self.assertIn("D-6 held: lint: pool_hours 'many' is no number of hours", out)
-        self.assertIn("D-1 held: open dependency A-2", out)
-        self.assertIn("D-2 held: lint: effort 'XL' is not one of S, M, L", out)
-        self.assertIn("D-3 held: check matches the forbidden pattern ^git push", out)
-        self.assertIn("D-4 held: done already", out)
-        self.assertIn("D-5 held: ticket not found", out)
+        self.assertIn("D-6 held: Ticket D-6 does not pass the lint: pool_hours 'many' is no number of hours", out)
+        self.assertIn("D-1 held: Open dependencies: A-2", out)
+        self.assertIn("D-2 held: Ticket D-2 does not pass the lint: effort 'XL' is not one of S, M, L", out)
+        self.assertIn("D-3 held: The script does not run 'git push origin main': it matches the forbidden pattern ^git push", out)
+        self.assertIn("D-4 held: status done: start begins no new run", out)
+        self.assertIn("D-5 held: Ticket D-5 not found", out)
+
+    def test_admit_holds_what_start_refuses_and_start_dies_on_the_first_of_the_same_reasons(self):
+        self.ticket("P-1")
+        self.ticket("P-2")
+        self.status("P-2", status="waiting-for-pipeline")
+        self.repos["lib"].update(checklist="backend")
+        self.repos["svc"].update(checklist="infra", check="make check")
+        self.ticket("Q-1", repo="lib")
+        self.ticket("R-1", repo="svc", other_repos="[app]")
+        self.ticket("S-1", repo="docs", resources="[k3d]")
+        self.ticket("T-1", repo="docs")
+        self.status("T-1", status="in-progress")
+        self.ticket("T-2", repo="docs")
+        self.status("T-2", status="waiting-for-merge")
+        self.contract(repos=self.repos, runner_hours="gcloud billing x; echo 3", forbidden=[r"\bgcloud\b"],
+                      resource_commands={"k3d": {"start": "gcloud compute x"}})
+        out, err, code = self.admit("P-1", "Q-1", "R-1", "S-1", "T-1", "T-2")
+        for line in ("P-1 held: Ticket P-2 waits at the pipeline gate of app; run `gate` for it first",
+                     "Q-1 held: Ticket Q-1 has no 'check' in its header; mandatory for checklist backend",
+                     "R-1 held: Ticket R-1 mixes the lanes platform, software: platform and software are separate, one ticket each",
+                     "S-1 held: The script does not run 'gcloud compute x': it matches the forbidden pattern \\bgcloud\\b",
+                     "T-1 held: status in-progress: start begins no new run",
+                     "T-2 held: status waiting-for-merge: start begins no new run"):
+            self.assertIn(line, out)
+        self.assertIn("P-1 held: The script does not run 'gcloud billing x; echo 3': it matches the forbidden pattern \\bgcloud\\b", out)
+        with mock.patch.dict(os.environ, self.env()), mock.patch.object(ar, "reads_log", None):
+            started = run(ar.cmd_start, argparse.Namespace(project=self.p, ticket="P-1", model=None, no_merge=False, force=False))
+        self.assertEqual(started[2], 4)
+        self.assertIn("ERROR: Ticket P-2 waits at the pipeline gate of app; run `gate` for it first", started[1])
+        self.assertEqual(json.loads(read(os.path.join(self.p, ".agentic-run", "starts.jsonl")).splitlines()[-1])["cause"],
+                         "pipeline-gate")
 
     def snapshot(self):
         found = {}
