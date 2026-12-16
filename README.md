@@ -10,7 +10,7 @@ Required:
 
 - **Claude Code** (tested with 2.1.325), **Codex CLI 0.177.4** (pinned, the guard is proven with this version only), or both. Each uses the login the owner made with its own CLI; no API key is needed.
 - **Git** and **Python 3.11 or newer** (standard library only, no `pip`; the tests read TOML with `tomllib`). Tested with Git 2.51.0 and Python 3.15.2. **curl 7.84 or newer** for the calls to GitLab.
-- **macOS or Linux.** What differs is in the table under "Providers". The watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app; without it the owner restarts a paused run.
+- **macOS or Linux.** What differs is in the table under "Providers". The watchdog that wakes the master after a usage limit is a scheduled task of the Claude desktop app, used on macOS; without it, and on Linux, the owner restarts a paused run (what a Linux watchdog would take: `skills/agentic-install/SKILL.md`, step 8).
 
 The author's choices, needed only by projects that use them:
 
@@ -46,7 +46,7 @@ Offline proofs, without a model call: `test_mixed_run.py` runs whole tickets wit
 
 ## Install
 
-You need only Claude Code, Git and Python 3.11 or newer to start:
+You need only the CLI of a listed provider (today Claude Code), Git with a user name and e-mail, and Python 3.11 or newer to start, on macOS or Linux:
 
 ```
 git clone <url of this repo> ~/agentic-software-factory
@@ -54,6 +54,8 @@ cd ~/agentic-software-factory && claude
 ```
 
 Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skill checks the tools, places the repo at `~/.claude` (also when Claude Code already made that folder; it asks before it replaces a file that differs), names what is machine-local and ends with three proofs, which it quotes: both test suites end with `OK`, and the lint of an example project prints `Lint: 0 problem(s)` and `exit 0`. None of them needs Docker, GitLab or a token. Afterwards the first clone is no longer needed.
+
+The same document is the way to another machine: clone, check, token, schedules, proof, a first ticket of an example project, upgrade by fast-forward and rollback. Its shell blocks run on macOS and Linux, and `test_skill_inventory.py` walks all of them offline in an empty home on both systems, with a stand-in for the CLI and the token store.
 
 ## Skills and agents
 
