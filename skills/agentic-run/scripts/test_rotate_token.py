@@ -25,10 +25,15 @@ RECORD = r"""
 import json, os, sys
 with open(os.environ["FAKE_CALLS"], "a") as f:
     f.write(json.dumps(sys.argv) + "\n")
+with open(os.environ["FAKE_CALLS"] + ".env", "a") as f:
+    f.write(json.dumps(dict(os.environ)) + "\n")
 """
 FAKE_SECURITY = RECORD + r"""
 store = os.environ["FAKE_KEYCHAIN"]
 if sys.argv[1:] == ["find-generic-password", "-s", "GITLAB_TOKEN", "-w"]:
+    if os.environ.get("FAKE_KEYCHAIN_FAILS"):
+        print(open(store).read())
+        sys.exit(51)
     if not os.path.exists(store):
         print("security: The specified item could not be found in the keychain.", file=sys.stderr)
         sys.exit(44)
@@ -175,6 +180,36 @@ class Rotation(unittest.TestCase):
         self.assert_reported(r, "GitLab token rotation failed")
         self.assertEqual(self.calls_of("curl"), [])
 
+    def test_a_failing_or_absent_helper_fails_closed_without_a_plaintext_fallback(self):
+        write_plain = {os.path.join(self.home, ".netrc"): "machine gitlab.com login oauth2 password %s\n" % OLD,
+                       os.path.join(self.home, ".config", "gitlab-token"): OLD + "\n"}
+        for path, text in write_plain.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        for helper in ("fails", "absent"):
+            with self.subTest(helper=helper):
+                for path in (self.calls, self.failure):
+                    if os.path.exists(path):
+                        os.remove(path)
+                if helper == "absent":
+                    os.remove(os.path.join(self.fake, "bin", self.store_program))
+                r = self.rotate(FAKE_KEYCHAIN_FAILS="1", GITLAB_TOKEN=OLD, PATH=os.path.join(self.fake, "bin"))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assert_reported(r, "GitLab token rotation failed", "cannot be read")
+                self.assertEqual((self.calls_of("curl"), self.keychain_value()), ([], OLD))
+
+    def test_no_token_reaches_the_environment_of_a_program_it_starts(self):
+        for gitlab, refuses in (("ok", ""), ("ok", "1"), ("401", "")):
+            with open(self.keychain, "w") as f:
+                f.write(OLD)
+            self.rotate(FAKE_GITLAB=gitlab, FAKE_KEYCHAIN_REFUSES=refuses)
+            with open(self.calls + ".env") as f:
+                environments = json.dumps([{k: v for k, v in json.loads(line).items() if not k.startswith("FAKE_")} for line in f])
+            self.assertIn("PATH", environments)
+            for token in (OLD, NEW):
+                self.assertNotIn(token, environments, (gitlab, refuses))
+
     def test_an_answer_without_a_token_reports_a_lost_token(self):
         r = self.rotate(FAKE_NEW_TOKEN="")
         self.assertEqual(self.keychain_value(), OLD)
@@ -184,6 +219,9 @@ class Rotation(unittest.TestCase):
 FAKE_SECRET_TOOL = RECORD + r"""
 store = os.environ["FAKE_KEYCHAIN"]
 if sys.argv[1:] == ["lookup", "service", "GITLAB_TOKEN"]:
+    if os.environ.get("FAKE_KEYCHAIN_FAILS"):
+        sys.stdout.write(open(store).read())
+        sys.exit(1)
     if not os.path.exists(store):
         sys.exit(1)
     sys.stdout.write(open(store).read())

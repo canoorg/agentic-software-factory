@@ -7,6 +7,7 @@ The setup repo is a throwaway clone of a throwaway bare repo under a temporary H
 arguments and environment and runs the real one, all on PATH. No test touches the real ~/.claude, the network or launchd.
 """
 import copy
+import hashlib
 import html
 import http.server
 import json
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +44,9 @@ if answer == "timeout":
 if answer == "403":
     print("curl: (22) The requested URL returned error: 403", file=sys.stderr)
     sys.exit(22)
+if os.environ.get("FAKE_EXPECT_HEADER") and sys.stdin.read() != open(os.environ["FAKE_EXPECT_HEADER"]).read():
+    print("curl: (22) The requested URL returned error: 401", file=sys.stderr)
+    sys.exit(22)
 if sys.argv[-1] != open(os.environ["FAKE_EXPECT_URL"]).read():
     print("curl: (22) The requested URL returned error: 404", file=sys.stderr)
     sys.exit(22)
@@ -55,9 +60,20 @@ if os.environ.get("FAKE_NOTIFY_BROKEN"):
 FAKE_PS = RECORD + r"""
 sys.stdout.write(open(os.environ["FAKE_PROCESSES"]).read())
 """
-GIT_SHIM = RECORD + r"""
-os.execv(%r, [%r] + sys.argv[1:])
-""" % (REAL_GIT, REAL_GIT)
+GIT_SHIM = r"""
+import hashlib, json, os, subprocess, sys
+real, args, given = %r, sys.argv[1:], {}
+if any(a in ("fetch", "ls-remote") for a in args):
+    pairs = [x for i, a in enumerate(args[:-1]) if a == "-c" for x in ("-c", args[i + 1])]
+    for host in ("gitlab.com", "elsewhere.example"):
+        fill = subprocess.run([real] + pairs + ["credential", "fill"], input="protocol=https\nhost=%%s\n\n" %% host,
+                              capture_output=True, text=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        password = dict(line.split("=", 1) for line in fill.stdout.splitlines() if "=" in line).get("password", "")
+        given[host] = hashlib.sha256(password.encode()).hexdigest() if password else ""
+with open(os.environ["FAKE_CALLS"], "a") as f:
+    f.write(json.dumps({"tool": "git", "argv": args, "env": dict(os.environ), "credential": given}) + "\n")
+os.execv(real, [real] + args)
+""" % REAL_GIT
 IDLE_PROCESSES = "/sbin/launchd\n/usr/bin/python3 /Users/x/.claude/skills/agentic-run/scripts/agentic-run.py next proj\n-zsh\n"
 START_RUNNING = IDLE_PROCESSES + "/usr/bin/python3 /Users/x/.claude/skills/agentic-run/scripts/agentic-run.py start proj MAN-19\n"
 
@@ -83,7 +99,9 @@ def write(path, text):
         f.write(text)
 
 
-class PullSetup(unittest.TestCase):
+class Machine(unittest.TestCase):
+    origin, notifier = ORIGIN_URL, "osascript"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -105,8 +123,8 @@ class PullSetup(unittest.TestCase):
             git(self.work, "config", key, value)
         self.first = self.push_commit("skills/a.txt", "one\n")
         git(self.root, "clone", "-q", self.bare, self.setup)
-        git(self.setup, "config", "remote.origin.url", ORIGIN_URL)
-        git(self.setup, "config", "url.%s.insteadOf" % self.bare, ORIGIN_URL)
+        git(self.setup, "config", "remote.origin.url", self.origin)
+        git(self.setup, "config", "url.%s.insteadOf" % self.bare, self.origin)
         git(self.setup, "config", "user.name", "Owner")
         git(self.setup, "config", "user.email", "owner@example.org")
         self.processes = IDLE_PROCESSES
@@ -155,7 +173,7 @@ class PullSetup(unittest.TestCase):
         return [c for c in calls if tool is None or c["tool"] == tool]
 
     def notifications(self):
-        return self.recorded("osascript")
+        return self.recorded(self.notifier)
 
     def state(self):
         return (git(self.setup, "rev-parse", "HEAD"), git(self.setup, "rev-parse", "HEAD^{tree}"),
@@ -164,6 +182,31 @@ class PullSetup(unittest.TestCase):
     def assert_untouched(self, before):
         self.assertEqual(self.state(), before)
 
+    def log_path(self):
+        return os.path.join(self.setup, "state", "pull-setup.log")
+
+    def serve_and_record_headers(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                seen.append(dict(handler.headers))
+                handler.send_response(401)
+                handler.send_header("WWW-Authenticate", 'Basic realm="x"')
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+
+            def log_message(handler, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d/" % server.server_address[1], seen
+
+
+class PullSetup(Machine):
     def test_all_hold_and_it_pulls_the_head_a_green_run_covers_and_logs_one_line_without_a_notification(self):
         new = self.push_commit("skills/b.txt", "two\n")
         r = self.pull(self.runs_of(new))
@@ -199,9 +242,6 @@ class PullSetup(unittest.TestCase):
                 self.assertRegex(lines[0], r"^\S+ (refused|deferred) %s " % new)
                 self.assertIn("deferred" if kind == "in_progress" else "refused", lines[0])
                 self.assertEqual(len(self.notifications()), 1 if notified else 0)
-
-    def log_path(self):
-        return os.path.join(self.setup, "state", "pull-setup.log")
 
     def test_a_run_of_another_workflow_or_another_commit_is_no_proof(self):
         new = self.push_commit("skills/b.txt", "two\n")
@@ -327,26 +367,6 @@ class PullSetup(unittest.TestCase):
         self.assertFalse(os.path.exists(marker), "ssh was started with the key of the user")
         self.assert_untouched(before)
 
-    def serve_and_record_headers(self):
-        seen = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(handler):
-                seen.append(dict(handler.headers))
-                handler.send_response(401)
-                handler.send_header("WWW-Authenticate", 'Basic realm="x"')
-                handler.send_header("Content-Length", "0")
-                handler.end_headers()
-
-            def log_message(handler, *args):
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return "http://127.0.0.1:%d/" % server.server_address[1], seen
-
     def test_a_header_an_askpass_a_netrc_or_a_credential_helper_never_reaches_the_remote(self):
         new = self.push_commit("skills/b.txt", "two\n")
         before = self.state()
@@ -468,6 +488,155 @@ class PullSetup(unittest.TestCase):
         self.assertIn("core.hooksPath=/dev/null", merges[0])
 
 
+GITLAB_ORIGIN = "https://gitlab.com/group/sub/setup.git"
+GITLAB_PIPELINES = "https://gitlab.com/api/v4/projects/group%2Fsub%2Fsetup/pipelines?sha={}&order_by=id&sort=desc&per_page=1"
+TOKEN = "glpat-pull-1a2b3c"
+PIPELINE = json.loads(read(os.path.join(HERE, "samples", "gitlab.json")))["pipelines"][0]
+FAKE_STORE = RECORD + r"""
+entry = os.environ["FAKE_KEYCHAIN"]
+mode = os.environ.get("FAKE_KEYCHAIN_MODE", "")
+asked = {"security": ["find-generic-password", "-s", "GITLAB_TOKEN", "-w"], "secret-tool": ["lookup", "service", "GITLAB_TOKEN"]}
+if sys.argv[1:] != asked[os.path.basename(sys.argv[0])]:
+    sys.exit(2)
+if mode == "fails":
+    sys.stdout.write(open(entry).read())
+    print("the store is locked, access denied", file=sys.stderr)
+    sys.exit(1)
+if mode == "missing":
+    sys.exit(44)
+sys.stdout.write(open(entry).read() + "\n")
+"""
+
+
+class GitLabPipeline(Machine):
+    """The same machine with origin on GitLab, the token in the Keychain (`security`) and notifications by `osascript`."""
+
+    origin, store, notifier = GITLAB_ORIGIN, "security", "osascript"
+
+    def setUp(self):
+        super().setUp()
+        for name in ("osascript", "security", "secret-tool", "notify-send"):
+            path = os.path.join(self.fake, "bin", name)
+            if os.path.exists(path):
+                os.remove(path)
+        for name, body in ((self.store, FAKE_STORE), (self.notifier, FAKE_OSASCRIPT)):
+            path = os.path.join(self.fake, "bin", name)
+            write(path, "#!" + sys.executable + "\n" + body)
+            os.chmod(path, 0o755)
+        self.keychain = os.path.join(self.fake, "keychain")
+        write(self.keychain, TOKEN)
+        write(os.path.join(self.home, ".netrc"), "machine gitlab.com login oauth2 password glpat-netrc-plain\n")
+
+    def pipeline(self, sha, status="success"):
+        return json.dumps([dict(PIPELINE, sha=sha, status=status, web_url="https://gitlab.com/group/sub/setup/-/pipelines/1")])
+
+    def pull(self, answer, processes=None, sha=None, extra_env=None):
+        sha = sha or git(self.bare, "rev-parse", "main")
+        for name, text in (("answer", answer), ("url", GITLAB_PIPELINES.format(sha)), ("ps", processes or self.processes),
+                           ("header", "PRIVATE-TOKEN: %s\n" % TOKEN)):
+            write(os.path.join(self.fake, name), text)
+        env = {"HOME": self.home, "PATH": os.path.join(self.fake, "bin"), "USER": "owner", "FAKE_CALLS": self.calls,
+               "FAKE_GITHUB": os.path.join(self.fake, "answer"), "FAKE_EXPECT_URL": os.path.join(self.fake, "url"),
+               "FAKE_EXPECT_HEADER": os.path.join(self.fake, "header"), "FAKE_PROCESSES": os.path.join(self.fake, "ps"),
+               "FAKE_KEYCHAIN": self.keychain, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+               "GITLAB_TOKEN": "glpat-env-plain", "TMPDIR": os.path.join(self.root, "tmp")}
+        os.makedirs(env["TMPDIR"], exist_ok=True)
+        env.update(extra_env or {})
+        return subprocess.run([sys.executable, SCRIPT], capture_output=True, text=True, env=env, timeout=120)
+
+    def remote_calls(self):
+        return [c for c in self.recorded("git") if any(a in ("fetch", "ls-remote") for a in c["argv"])]
+
+    def assert_token_nowhere(self, r):
+        texts = [r.stdout, r.stderr] + [json.dumps(c) for c in self.recorded()]
+        for folder, _, names in os.walk(self.home):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    texts.append(f.read().decode("utf-8", "replace"))
+        self.assertEqual([t[:80] for t in texts if TOKEN in t], [])
+
+    def test_a_green_pipeline_of_the_commit_is_pulled_and_git_holds_the_token_for_gitlab_alone(self):
+        new = self.push_commit("skills/b.txt", "two\n")
+        r = self.pull(self.pipeline(new))
+        self.assertEqual((r.returncode, git(self.setup, "rev-parse", "HEAD")), (0, new), r.stderr)
+        self.assertRegex(self.log_lines()[-1], r"^\S+ pulled %s " % new)
+        self.assertEqual(self.notifications(), [])
+        [api] = self.recorded("curl")
+        self.assertEqual(api["argv"][-1], GITLAB_PIPELINES.format(new))
+        self.assertIn("@-", api["argv"])
+        remote = self.remote_calls()
+        self.assertEqual(len(remote), 2, remote)
+        digest = hashlib.sha256(TOKEN.encode()).hexdigest()
+        self.assertEqual([c["credential"] for c in remote], [{"gitlab.com": digest, "elsewhere.example": ""}] * 2)
+        self.assert_token_nowhere(r)
+
+    def test_no_pipeline_a_running_a_failed_and_a_canceled_one_leave_commit_and_tree(self):
+        new = self.push_commit("skills/b.txt", "two\n")
+        before = self.state()
+        cases = (("no pipeline", "[]", 1, "refused", 1), ("running", self.pipeline(new, "running"), 0, "deferred", 0),
+                 ("pending", self.pipeline(new, "pending"), 0, "deferred", 0),
+                 ("failed", self.pipeline(new, "failed"), 1, "refused", 1),
+                 ("canceled", self.pipeline(new, "canceled"), 1, "refused", 1),
+                 ("of another commit", self.pipeline(self.first), 1, "refused", 1),
+                 ("not readable", "<html>sign in</html>", 1, "refused", 1), ("refused by GitLab", "403", 1, "failed", 1))
+        for name, answer, code, outcome, notified in cases:
+            with self.subTest(name=name):
+                write(self.calls, "")
+                r = self.pull(answer)
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assert_untouched(before)
+                self.assertRegex(self.log_lines()[-1], r"^\S+ %s %s " % (outcome, new))
+                self.assertEqual(len(self.notifications()), notified)
+                self.assert_token_nowhere(r)
+
+    def test_a_missing_a_failing_or_an_absent_helper_fails_closed_without_a_plaintext_fallback(self):
+        new = self.push_commit("skills/b.txt", "two\n")
+        before = self.state()
+        for name in ("missing", "fails", "absent"):
+            with self.subTest(helper=name):
+                write(self.calls, "")
+                if name == "absent":
+                    os.remove(os.path.join(self.fake, "bin", self.store))
+                r = self.pull(self.pipeline(new), extra_env={"FAKE_KEYCHAIN_MODE": name})
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assert_untouched(before)
+                self.assertRegex(self.log_lines()[-1], r"^\S+ failed %s .*GitLab token" % before[0])
+                self.assertEqual((self.remote_calls(), self.recorded("curl")), ([], []))
+                self.assertEqual(len(self.notifications()), 1)
+                self.assert_token_nowhere(r)
+
+    def test_the_credential_ends_with_the_run_and_leaves_no_process(self):
+        new = self.push_commit("skills/b.txt", "two\n")
+        self.assertEqual(self.pull(self.pipeline(new)).returncode, 0)
+        helpers = {a for c in self.remote_calls() for a in c["argv"] if a.startswith("credential.helper=cache")}
+        self.assertEqual(len(helpers), 1, helpers)
+        socket = re.search(r"--socket (\S+)", helpers.pop()).group(1)
+        self.assertFalse(os.path.exists(os.path.dirname(socket)))
+        deadline = time.monotonic() + 10
+        while left := [line for line in subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True,
+                                                         check=True).stdout.splitlines() if os.path.dirname(socket) in line]:
+            self.assertLess(time.monotonic(), deadline, left)
+            time.sleep(0.1)
+
+    def test_a_rewrite_of_the_gitlab_address_to_another_host_gets_no_token(self):
+        new = self.push_commit("skills/b.txt", "two\n")
+        before = self.state()
+        url, seen = self.serve_and_record_headers()
+        git(self.setup, "config", "--unset", "url.%s.insteadOf" % self.bare)
+        git(self.setup, "config", "url.%s.insteadOf" % url, GITLAB_ORIGIN)
+        r = self.pull(self.pipeline(new))
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(seen, "the other host was never reached, the test proves nothing")
+        self.assertEqual([h for h in seen if "Authorization" in h], [])
+        self.assert_untouched(before)
+
+
+class GitLabPipelineOnLinux(GitLabPipeline):
+    """The same where the Secret Service holds the token and `notify-send` shows the notice."""
+
+    store, notifier = "secret-tool", "notify-send"
+
+
 class Plist(unittest.TestCase):
     def setUp(self):
         with open(PLIST, encoding="utf-8") as f:
@@ -487,6 +656,20 @@ class Plist(unittest.TestCase):
         self.assertIn('exec /usr/bin/python3 "$HOME/.claude/skills/agentic-run/scripts/pull_setup.py"', command)
         self.assertNotIn("EnvironmentVariables", self.text)
         self.assertEqual(re.findall(r"glpat-|ghp_|github_pat_|token|secret|password|Bearer", self.text, flags=re.I), [])
+
+
+README = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "README.md")
+
+
+class Readme(unittest.TestCase):
+    def test_it_names_gitlab_the_source_of_truth_github_the_mirror_and_how_a_machine_subscribes_to_either(self):
+        text = read(README)
+        self.assertIn("GitLab is the source of truth of this repo: `https://gitlab.com/canoorg/agentic-software-factory`", text)
+        self.assertIn("GitHub holds its public mirror: `https://github.com/canoorg/agentic-software-factory`", text)
+        self.assertNotIn("GitHub is the source of truth", text)
+        for origin in ("git -C ~/.claude remote set-url origin https://gitlab.com/canoorg/agentic-software-factory.git",
+                       "git -C ~/.claude remote set-url origin https://github.com/canoorg/agentic-software-factory.git"):
+            self.assertIn(origin, text)
 
 
 class Recorded(unittest.TestCase):

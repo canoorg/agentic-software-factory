@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for the skill `agentic-adr` on fresh and upgraded homes. Run: python3 test_skill_inventory.py
+"""Tests for the skill `agentic-adr` on fresh and upgraded homes, and the walk of the install document to another machine.
+Run: python3 test_skill_inventory.py
 
 A home is a throwaway clone of a throwaway bare repo under a temporary directory. The newer release is this repo's own tracked
 files, the older release is the same files with the skill under its former name (folder, `name:` line and whitelist line of
@@ -7,13 +8,20 @@ files, the older release is the same files with the skill under its former name 
 as on the machines that pull into ~/.claude. A skill is found when a folder under skills/ holds a SKILL.md. No test touches
 the real ~/.claude or the network.
 """
+import getpass
 import hashlib
+import json
 import os
+import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+
+from test_agentic_run import FAKE_CLAUDE
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -244,6 +252,205 @@ class SkillInventory(unittest.TestCase):
 
     def test_the_readme_names_the_skill_under_its_new_name(self):
         self.assertRegex(read(os.path.join(REPO, "README.md")), r"(?m)^\| `%s` \|" % SKILL)
+
+
+WALKED = ("check", "clone", "version", "token", "schedule", "lint", "ticket", "upgrade", "rollback", "return", "cleanup")
+NOT_WALKED = {"store-token": "it prompts for the value", "load-schedule": "it loads into launchd or systemd"}
+STORE = "security" if sys.platform == "darwin" else "secret-tool"
+STORED = "made-up-entry"
+CLAUDE_SHIM = r"""
+import os, sys
+if sys.argv[1:] == ["--version"]:
+    print("2.1.325 (Claude Code)")
+    sys.exit(0)
+os.environ.update({k[3:]: v for k, v in os.environ.items() if k.startswith("LC_FAKE_")})
+os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake-claude.py")] + sys.argv[1:])
+"""
+FAKE_STORE = r"""
+import os, sys
+mode = os.environ.get("FAKE_STORE_MODE", "")
+asked = {"security": ["find-generic-password", "-s", "GITLAB_TOKEN"], "secret-tool": ["lookup", "service", "GITLAB_TOKEN"]}
+if sys.argv[1:len(asked[os.path.basename(sys.argv[0])]) + 1] != asked[os.path.basename(sys.argv[0])]:
+    sys.exit(2)
+if mode == "denied":
+    print("access to the entry was denied", file=sys.stderr)
+    sys.exit(51)
+sys.stdout.write(open(os.environ["FAKE_STORE"]).read() + "\n")
+"""
+
+
+def blocks(text):
+    """{label: script} of the fenced blocks `sh <label>` of a document."""
+    found = re.findall(r"^```sh ([\w-]+)\n(.*?)^```$", text, re.M | re.S)
+    labels = [label for label, _ in found]
+    assert len(labels) == len(set(labels)), labels
+    return dict(found)
+
+
+class AnotherMachine(unittest.TestCase):
+    """The way of the install document from an empty home to a first ticket, an upgrade and a rollback, offline: the repo is
+    a local bare repo, the CLI of the provider a stand-in, the token store a fake helper."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = blocks(read(os.path.join(REPO, INSTALLER)))
+        cls.root = os.path.realpath(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.root)
+        work = os.path.join(cls.root, "work")
+        cls.bare = os.path.join(cls.root, "setup.git")
+        git(cls.root, "init", "-q", "--bare", "-b", "main", cls.bare)
+        git(cls.root, "init", "-q", "-b", "main", work)
+        for name in repo_files():
+            SkillInventory.copy(name, work, name)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "release")
+        git(work, "push", "-q", cls.bare, "main")
+        cls.release = git(work, "rev-parse", "HEAD")
+        cls.work = work
+
+    def setUp(self):
+        self.home = os.path.join(tempfile.mkdtemp(dir=self.root), "home")
+        self.bin = os.path.join(os.path.dirname(self.home), "bin")
+        os.makedirs(self.home)
+        os.makedirs(self.bin)
+        os.symlink(sys.executable, os.path.join(self.bin, "python3"))
+        for name, body in (("fake-claude.py", FAKE_CLAUDE), ("claude", "#!" + sys.executable + CLAUDE_SHIM),
+                           (STORE, "#!" + sys.executable + FAKE_STORE)):
+            write(os.path.join(self.bin, name), body)
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        self.store = os.path.join(os.path.dirname(self.home), "store")
+        write(self.store, STORED)
+        write(os.path.join(self.home, ".gitconfig"), "[user]\n\tname = Walker\n\temail = walker@example.org\n")
+        self.example = os.path.join(self.home, "agentic-example")
+        self.env = {"HOME": self.home, "PATH": self.bin + os.pathsep + "/usr/bin:/bin", "URL": self.bare, "LANG": "C.UTF-8",
+                    "GIT_CONFIG_NOSYSTEM": "1", "FAKE_STORE": self.store, "TMPDIR": os.path.join(os.path.dirname(self.home), "tmp"),
+                    "LC_FAKE_RUN": os.path.join(self.example, ".agentic-run", "EX-1"), "LC_FAKE_MODE": "push",
+                    "LC_FAKE_PUSH": os.path.join(self.home, ".claude", "skills", "agentic-run", "scripts", "agentic-push-ticket.py")}
+        os.makedirs(self.env["TMPDIR"])
+
+    def walk(self, label, **env):
+        r = subprocess.run(["sh", "-ec", self.doc[label]], cwd=self.home, env=dict(self.env, **env), capture_output=True,
+                           text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, "%s: %s%s" % (label, r.stdout, r.stderr))
+        return r.stdout
+
+    def head(self):
+        return git(os.path.join(self.home, ".claude"), "rev-parse", "HEAD")
+
+    def token_read_by_the_placed_scripts(self, **env):
+        scripts = os.path.join(self.home, ".claude", "skills", "agentic-run", "scripts")
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import gitlab_token; "
+                            "print('read' if gitlab_token.read_token() else 'unread')" % scripts],
+                           env=dict(self.env, **env), capture_output=True, text=True, timeout=60)
+        return r.stdout.strip()
+
+    def test_every_block_of_the_document_is_walked_or_named_with_why_not(self):
+        self.assertEqual(sorted(self.doc), sorted(WALKED + tuple(NOT_WALKED)))
+
+    def test_the_way_from_an_empty_home_to_a_first_ticket_an_upgrade_and_a_rollback(self):
+        record = []
+        self.walk("clone")
+        self.assertIn("Python 3.", self.walk("check"))
+        record.append(self.walk("version"))
+        self.assertEqual(self.head(), self.release)
+        self.assertIn(self.release, record[-1])
+
+        self.assertEqual(self.walk("token").strip(), "token present")
+        self.assertEqual(self.token_read_by_the_placed_scripts(), "read")
+        self.assertEqual(self.walk("token", FAKE_STORE_MODE="denied").strip(), "token missing")
+        self.assertEqual(self.token_read_by_the_placed_scripts(FAKE_STORE_MODE="denied"), "unread")
+
+        self.walk("schedule")
+        placed = os.path.join(self.home, "Library", "LaunchAgents") if sys.platform == "darwin" else \
+            os.path.join(self.home, ".config", "systemd", "user")
+        jobs = sorted(os.listdir(placed))
+        self.assertEqual(len(jobs), 2 if sys.platform == "darwin" else 4, jobs)
+        for name in jobs:
+            text = read(os.path.join(placed, name))
+            self.assertEqual(os.stat(os.path.join(placed, name)).st_mode & 0o022, 0, name)
+            for script in re.findall(r"\$\$?HOME/\.claude/(skills/agentic-run/scripts/\w+\.py)", text):
+                self.assertTrue(os.path.isfile(os.path.join(self.home, ".claude", script)), script)
+
+        lint = self.walk("lint")
+        self.assertIn("Lint: 0 problem(s)", lint)
+        self.assertIn("exit 0", lint)
+
+        ticket = self.walk("ticket")
+        self.assertIn("TICKET EX-1: DONE (done)", ticket)
+        self.assertEqual(git(self.example, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertEqual(git(self.example, "branch", "--list", "ticket/EX-1"), "")
+        tried = sorted(set(read(os.path.join(self.env["LC_FAKE_RUN"], "push.txt")).splitlines()))
+        self.assertEqual([line.rsplit(" ", 1) for line in tried], [
+            ["agentic-acceptance checker", "2"], ["agentic-reviewer checker", "2"], ["agentic-worker worker", "0"]])
+
+        write(os.path.join(self.work, "skills", "agentic-run", "upgrade.txt"), "a later release\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "later release")
+        git(self.work, "push", "-q", self.bare, "main")
+        later = git(self.work, "rev-parse", "HEAD")
+        self.addCleanup(git, self.bare, "update-ref", "refs/heads/main", self.release)
+        self.walk("upgrade")
+        record.append(self.walk("version"))
+        self.assertEqual(self.head(), later)
+        self.walk("rollback")
+        record.append(self.walk("version"))
+        self.assertEqual(self.head(), self.release)
+        self.assertEqual(git(os.path.join(self.home, ".claude"), "status", "--porcelain"), "")
+        self.walk("return")
+        self.assertEqual((self.head(), git(os.path.join(self.home, ".claude"), "symbolic-ref", "--short", "HEAD")), (later, "main"))
+
+        self.assert_nothing_of_this_machine()
+        self.assert_no_process_left()
+        self.walk("cleanup")
+        self.assertFalse(os.path.exists(self.example))
+        print("\nHost proof %s %s, Python %s, %s: fresh %s, upgraded %s, rolled back %s" % (
+            platform.system(), platform.release(), platform.python_version(), git(self.root, "--version"),
+            *[re.search(r"[0-9a-f]{40}", line).group(0)[:12] for line in record]), file=sys.stderr)
+
+    def test_a_start_meets_the_lock_of_another_process_and_runs_once_that_process_was_killed(self):
+        self.walk("clone")
+        script = os.path.join(self.home, ".claude", "skills", "agentic-run", "scripts", "agentic-run.py")
+        holder = subprocess.Popen([sys.executable, "-c", "import importlib.util, sys; spec = importlib.util.spec_from_file_location("
+                                   "'ar', %r); ar = importlib.util.module_from_spec(spec); spec.loader.exec_module(ar); "
+                                   "lock = ar.Lock(%r, 'repo-example'); print(lock.acquire(owner='OTHER-1'), flush=True); sys.stdin.read()"
+                                   % (script, self.example)], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait, 30)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "True")
+        r = subprocess.run(["sh", "-ec", self.doc["ticket"]], cwd=self.home, env=self.env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("Locked: repo-example (by OTHER-1)", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.example, ".agentic-run", "wt", "EX-1")))
+        holder.kill()
+        holder.wait(30)
+        r = subprocess.run([sys.executable, script, "start", self.example, "EX-1"], cwd=self.home, env=self.env,
+                           capture_output=True, text=True, timeout=600)
+        self.assertIn("TICKET EX-1: DONE (done)", r.stdout, r.stderr)
+        self.assertEqual(git(self.example, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assert_no_process_left()
+
+    def assert_nothing_of_this_machine(self):
+        owner = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True).stdout.strip()
+        marks = [REPO, os.path.expanduser("~") + os.sep, "/%s/" % getpass.getuser()] + ([owner] if owner else [])
+        tracked = set(git(os.path.join(self.home, ".claude"), "ls-files").splitlines())
+        found = []
+        for folder, dirs, names in os.walk(self.home):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for name in names:
+                path = os.path.join(folder, name)
+                if os.path.relpath(path, os.path.join(self.home, ".claude")) in tracked:
+                    continue
+                with open(path, "rb") as f:
+                    text = f.read().decode("utf-8", "replace")
+                found += [(os.path.relpath(path, self.home), mark) for mark in marks if mark in text]
+        self.assertEqual(found, [])
+
+    def assert_no_process_left(self):
+        deadline = time.monotonic() + 10
+        while left := [line for line in subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True,
+                                                         check=True).stdout.splitlines() if self.home in line]:
+            self.assertLess(time.monotonic(), deadline, left)
+            time.sleep(0.1)
 
 
 if __name__ == "__main__":

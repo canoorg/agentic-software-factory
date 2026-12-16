@@ -10,6 +10,8 @@ Sets the repo up as `~/.claude` and proves it. Every step looks first and change
 
 On a new machine this file is not yet in `~/.claude`: the owner clones the repo anywhere and tells you to read `<clone>/skills/agentic-install/SKILL.md`. Call that folder `<clone>` below.
 
+This is the one document that carries an installation to another machine, macOS or Linux: tools, place, token, schedules, proof, first ticket, upgrade and rollback. Its blocks marked `sh <name>` run in a POSIX shell on either system; run each with `sh -e`, so that the first error stops it, and with `URL` set to the `https://` address of the repo (`git -C <clone> remote get-url origin`). `test_skill_inventory.py` walks every block in an empty home, offline, with a stand-in for the CLI and the token store, on macOS and on Linux; a block it cannot walk is named there with the reason.
+
 ## 0. What only the human can do: ask first
 
 Before you change anything, put these to the user as one numbered list, each with what it is for and what happens without it, and wait for the answers. You do none of them yourself.
@@ -18,10 +20,11 @@ Before you change anything, put these to the user as one numbered list, each wit
 2. **Decide on every file that exists and differs** (step 2): keep his, take the repo's, or merge; and whether an own `CLAUDE.md` gets the line `@PRINCIPLES.md`.
 3. **Say which other tools he uses** (Antigravity), so that only their links are made (step 3).
 4. **Log in to Claude Code**; you never see a login or a code.
-5. **Create the GitLab token** in his own account and type it into the Keychain himself, in his own terminal (step 4); only when his projects use GitLab.
+5. **Create the GitLab token** in his own account and type it into the Keychain or the Secret Service himself, in his own terminal (step 4); only when his projects use GitLab or the machine subscribes to the setup on GitLab.
 6. **Install the plugins and skills the areas name** (step 4), or say which areas he does not use.
-7. **Say whether the token rotation is loaded** (step 4), and whether the line `@RTK.md` stays.
+7. **Say whether the token rotation and the pull of the setup are loaded** (step 4), and whether the line `@RTK.md` stays.
 8. **Say what the setup may do on his machine by itself:** nothing is installed, deleted or overwritten without his yes; which questions he wants asked each time and which once.
+9. **Say whether the first ticket runs** (step 6): it starts real sessions of the CLI, which use his subscription or cost money.
 
 Record his answers in the final report. An answer he did not give is a step you skip and name.
 
@@ -31,12 +34,23 @@ Check each with the command given; report what is missing with its install comma
 
 | Tool | Check | Why |
 |---|---|---|
-| macOS or Linux | `uname -s` is `Darwin` or `Linux` | macOS: Keychain (`security`), `launchd`, notifications. Linux: `secret-tool` (package `libsecret-tools`) for the GitLab token; the scheduled jobs are not set up there yet |
+| macOS or Linux | `uname -s` is `Darwin` or `Linux` | macOS: Keychain (`security`), `launchd`, `osascript` for notices. Linux: Secret Service (`secret-tool`, package `libsecret-tools`) for the GitLab token, systemd user timers for the schedules, `notify-send` for notices where installed |
 | Git | `git --version` | the repo, worktrees of the runs |
 | Python 3.11 or newer | `python3 --version` | the scripts use the standard library only, no `pip`; the tests read TOML with `tomllib` |
-| Claude Code | `claude --version` | the master and every ticket session |
+| The CLI of a listed provider | `claude --version` (today Claude Code) | the master and every ticket session |
+| git identity | `git config --global user.email` | the commits of a ticket and of its merge |
 
 The repo pins no version of these. The tests were last green on Python 3.15.2, Git 2.51.0 and Claude Code 2.1.325; report the versions you find next to these.
+
+The same checks in one block; it stops at the first that is missing:
+
+```sh check
+uname -s
+git --version
+python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version; print("Python", sys.version.split()[0])'
+git config --global user.email
+claude --version
+```
 
 Not needed for the installation and its proof: Docker, a GitLab account, `rtk` (`RTK.md`) or Antigravity (step 3). A project needs the commands under `tools` and the `services` of `~/.claude/agentic-run.defaults.json` and of its contract; `ar check <project>` reports each one. The defaults list only what every project needs (`git`, `jq`); a project names its own stack in its contract.
 
@@ -45,7 +59,12 @@ Not needed for the installation and its proof: Docker, a GitLab account, `rtk` (
 The scripts and the skills name `~/.claude/...`; the repo must be checked out there. Its `.gitignore` is a whitelist, so what Claude Code keeps in that folder stays untracked. Find the case:
 
 - **`~/.claude` is this repo already** (`git -C ~/.claude remote -v` shows the remote of `<clone>`): nothing to place. Report `git -C ~/.claude status --short` and go on. After an update that renamed a skill, the folder of its former name stays when ignored files (such as `.DS_Store`) are left in it; it holds no `SKILL.md`, so nothing finds it, but a clean home has none. For the rename of the skill adr to agentic-adr: `ls -A ~/.claude/skills/adr`; when it exists and holds no `SKILL.md`, show the listing and, with the owner's yes, remove `~/.claude/skills/adr`.
-- **`~/.claude` does not exist:** `git clone <url> ~/.claude`, where `<url>` is `git -C <clone> remote get-url origin`.
+- **`~/.claude` does not exist:**
+
+```sh clone
+git clone -q "$URL" ~/.claude
+```
+
 - **`~/.claude` exists without `.git`** (Claude Code made it): `git clone --no-checkout <url> <tmp>`, `mv <tmp>/.git ~/.claude/.git`, `git -C ~/.claude reset -q`. The working files are untouched. Restore `.gitignore` first (`git -C ~/.claude checkout -- .gitignore`, after asking if it exists), so the whitelist hides Claude Code's own files. Then `git -C ~/.claude status --short` lists every other tracked file that is not as in the repo: ` D` (missing) or ` M` (differs). Restore the missing ones with `git -C ~/.claude checkout -- <file>`. For each ` M` show `git -C ~/.claude diff -- <file>` and ask: the repo's version (`checkout`) or the local one (keep, the file stays modified). For `CLAUDE.md` offer a third choice: keep the owner's own file and add the line `@PRINCIPLES.md` to it; without that line the global rules are not loaded.
 - **`~/.claude` is another Git repo:** stop and ask.
 
@@ -66,10 +85,52 @@ Not in the repo, never copied from another machine. Name each to the owner with 
 - **Claude Code's own state:** `projects/` (transcripts and memory), `sessions/`, `history.jsonl`, `file-history/`, `plugins/`, `cache/`, `state/` (logs of the scripts), `scheduled-tasks/` (the watchdog), `.claude.json`. Claude Code and the scripts create them; nothing to do.
 - **`settings.json`:** Claude Code's settings (plugins, hooks, status line). Not in the repo; Claude Code writes it on first use. The workflow reads only its `enabledPlugins` and works without the file.
 - **Plugins and skills the areas name:** `checklists` in `~/.claude/agentic-run.defaults.json` lists plugins (`<name>@<marketplace>`) and skills per area. Plugins are installed with Claude Code's `/plugin` command. The skills outside the `agentic-*` set (for example `impeccable`) are not in the repo; the README section "Sources and licences of what others made" names where each comes from, and the owner installs them from there, or removes them from `checklists`. A missing one only means a ticket session runs without it. Report which are missing: `ls ~/.claude/skills` and `claude plugin list`.
-- **GitLab token of the sessions:** a Keychain entry whose name stands in `~/.claude/skills/agentic-run/scripts/gitlab_token.py`. Check that it exists without reading it: `security find-generic-password -s <name> >/dev/null 2>&1 && echo present`. If missing, the owner creates the token in GitLab and stores it himself in his own terminal: `security add-generic-password -a "$USER" -s <name> -w`, with no value after `-w` so that it prompts. The pipeline gate needs it. A project whose repos have `"pipeline": false` and no `push_url` runs without it, and so does the proof below.
+- **GitLab token of the sessions:** an entry whose name stands in `~/.claude/skills/agentic-run/scripts/gitlab_token.py`: the Keychain on macOS, the Secret Service on Linux. Check that it exists without reading it:
+
+```sh token
+case "$(uname -s)" in
+Darwin) security find-generic-password -s GITLAB_TOKEN >/dev/null 2>&1 ;;
+*) secret-tool lookup service GITLAB_TOKEN >/dev/null 2>&1 ;;
+esac && echo "token present" || echo "token missing"
+```
+
+  If missing, the owner creates the token in GitLab and stores it himself in his own terminal; each command prompts for the value, which never stands on a command line:
+
+```sh store-token
+case "$(uname -s)" in
+Darwin) security add-generic-password -a "$USER" -s GITLAB_TOKEN -w ;;
+*) secret-tool store --label=GITLAB_TOKEN service GITLAB_TOKEN ;;
+esac
+```
+
+  The pipeline gate needs it, and so does the pull of the setup from GitLab. A store that is missing, locked or refuses is a failure and never falls back to a variable or a file. A project whose repos have `"pipeline": false` and no `push_url` runs without it, and so does the proof below.
 - **`rtk` (optional):** `CLAUDE.md` imports `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so, and offer to delete the line `@RTK.md` from `~/.claude/CLAUDE.md` (the file then stays modified).
-- **Setup pull job (optional, a subscription):** a contributor subscribes to the rollout by loading `~/.claude/skills/agentic-run/launchd/agentic-software-factory.pull-setup.plist` and leaves by unloading it; the commands are in the README, section "Rollout to subscribers". A subscriber receives the whole tracked setup, which then runs with his rights; the rollout is fire and forget, a failure shows a notification and a line in `~/.claude/state/pull-setup.log`. Load it only on the owner's word, and only when `origin` of `~/.claude` points at the public GitHub repo.
-- **Token rotation (optional):** the schedule in `~/.claude/skills/agentic-run/launchd/`; load it only on the owner's word, with the commands of the README, section "GitLab token".
+- **Setup pull job (optional, a subscription):** a contributor subscribes to the rollout by loading the pull job and leaves by unloading it; the README, section "Rollout to subscribers", has the commands for both systems. A subscriber receives the whole tracked setup, which then runs with his rights; the rollout is fire and forget, a failure shows a notification and a line in `~/.claude/state/pull-setup.log`. Load it only on the owner's word, and only when `origin` of `~/.claude` is the `https://` address of the GitLab project (then the GitLab token must be stored) or of the public GitHub mirror; the README table names both.
+- **Token rotation (optional):** weekly, with the commands of the README, section "GitLab token"; load it only on the owner's word.
+
+  Both schedules are files of the repo: launchd jobs on macOS, systemd user timers on Linux, the same commands at the same times. Place them (a launchd job that others may write is refused, hence `chmod`):
+
+```sh schedule
+case "$(uname -s)" in
+Darwin) mkdir -p ~/Library/LaunchAgents
+  cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.*.plist ~/Library/LaunchAgents/
+  chmod 644 ~/Library/LaunchAgents/agentic-software-factory.*.plist ;;
+*) mkdir -p ~/.config/systemd/user
+  cp ~/.claude/skills/agentic-run/systemd/agentic-software-factory.* ~/.config/systemd/user/
+  chmod 644 ~/.config/systemd/user/agentic-software-factory.* ;;
+esac
+```
+
+  and load those the owner wants, `JOB` being `pull-setup` or `rotate-gitlab-token`:
+
+```sh load-schedule
+case "$(uname -s)" in
+Darwin) launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/agentic-software-factory.$JOB.plist ;;
+*) systemctl --user daemon-reload && systemctl --user enable --now agentic-software-factory.$JOB.timer ;;
+esac
+```
+
+  A placed file that is not loaded runs nothing; delete it when the owner wants neither.
 
 ## 5. Proof
 
@@ -79,7 +140,7 @@ Run and quote the summary line of each; any other result is a failed installatio
 2. `python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py`, `python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py` and `python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py` each end with `OK`.
 3. Lint of an example project ends with `Lint: 0 problem(s)` and exit 0:
 
-```
+```sh lint
 T=$(mktemp -d) && mkdir -p "$T/.claude" "$T/docs/epics/example" "$T/docs/workflow" \
 && printf '%s\n' '{"tickets": "docs/epics", "decisions": "docs/workflow/decisions.md", "repos": {"example": {"path": ".", "checklist": "core"}}}' > "$T/.claude/agentic-run.json" \
 && printf '# Owner inbox\n' > "$T/docs/workflow/decisions.md" \
@@ -87,4 +148,61 @@ T=$(mktemp -d) && mkdir -p "$T/.claude" "$T/docs/epics/example" "$T/docs/workflo
 && python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py lint "$T" EX-1; echo "exit $?"; rm -rf "$T"
 ```
 
-Then report in at most ten lines: the case of step 2, the files the owner decided, the links, what is missing from step 4, and the three results.
+## 6. First ticket
+
+Only on the owner's word (item 9 of step 0): it starts a worker, an acceptance checker and a reviewer with the CLI of the provider. An example project in `~/agentic-example` with one ticket whose acceptance is `true`, no pipeline, no cluster, and a throwaway remote that only the worker may push its ticket branch to:
+
+```sh ticket
+P=~/agentic-example
+mkdir -p "$P/.claude" "$P/docs/epics/example" "$P/docs/workflow"
+git init -q --bare ~/agentic-example-remote.git
+printf '{"tickets": "docs/epics", "decisions": "docs/workflow/decisions.md", "repos": {"example": {"path": ".", "checklist": "core", "pipeline": false, "cluster": false, "push_url": "%s"}}}\n' "$HOME/agentic-example-remote.git" > "$P/.claude/agentic-run.json"
+printf '# Owner inbox\n' > "$P/docs/workflow/decisions.md"
+printf '.agentic-run/\n' > "$P/.gitignore"
+printf '%s\n' '---' 'id: EX-1' 'title: Example' 'milestone: M1' 'effort: S' 'deps: []' 'repo: example' 'other_repos: []' 'mode: auto' '---' '# EX-1 — Example' '' '**Why:** Proves the installation.' '' '**Acceptance:**' '- `true` exits 0.' > "$P/docs/epics/example/EX-1.md"
+git -C "$P" init -q -b main && git -C "$P" add -A && git -C "$P" commit -q -m "Example project"
+python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py start "$P" EX-1
+```
+
+It ends with `TICKET EX-1: DONE (done)`: the ticket merged into `main`, its worktree and branch removed, no process of it left. Quote that line and the cost line below it. Then delete the example:
+
+```sh cleanup
+rm -rf ~/agentic-example ~/agentic-example-remote.git
+```
+
+## 7. Version, upgrade and rollback
+
+The version of an installation is the commit of `~/.claude`; quote it with the host in the report:
+
+```sh version
+printf 'setup %s on %s %s, %s, %s\n' "$(git -C ~/.claude rev-parse HEAD)" "$(uname -s)" "$(uname -r)" "$(python3 --version)" "$(git --version)"
+```
+
+An upgrade is a fast-forward, nothing else; the commit before it is kept for a rollback. A machine with the pull job loaded upgrades by itself and needs no hand:
+
+```sh upgrade
+mkdir -p ~/.claude/state
+git -C ~/.claude rev-parse HEAD > ~/.claude/state/setup-before-upgrade
+git -C ~/.claude pull -q --ff-only
+```
+
+A rollback checks out the commit before the upgrade without a branch. Unload the pull job first (step 4): it refuses to pull while `~/.claude` stands on no branch, and would show a notification at each tick.
+
+```sh rollback
+git -C ~/.claude checkout -q --detach "$(cat ~/.claude/state/setup-before-upgrade)"
+```
+
+Back to the newest commit of the branch, and then load the pull job again:
+
+```sh return
+git -C ~/.claude checkout -q -
+```
+
+## 8. Limits on Linux
+
+- **The watchdog** that wakes the master after a usage limit is a scheduled task of the Claude desktop app (skill `agentic-watchdog`), which this setup uses on macOS only. On Linux the owner restarts a paused run himself. What a Linux watchdog would take, not built: the decision is already a script, `ar watchdog <project>` prints `IDLE <reason>` or `WAKE <session id> <reason>` and calls no model, so a systemd user timer could run it every few minutes at no cost; on `WAKE` it would resume the master with `claude -p --resume <session id> "Watchdog: <reason>"`. Missing for that: the standing task would have to name the CLI session id of a master that runs in a terminal (today it names the `local_…` id of the desktop app), the resumed session runs without a person watching it and needs the master's permission mode set on the command line, and its answer goes to no window, so the master would have to write what it did to its own files.
+- **Notices** need `notify-send` and a desktop session; without them the log lines and failure files of `~/.claude/state/` are the only notice.
+- **A user timer** runs while the user is logged in, as a launchd agent does; `loginctl enable-linger` would let it run without a login, which this setup does not ask for.
+- **WSL2** follows the Linux layout and is not proven on a real host.
+
+Then report in at most twelve lines: the case of step 2, the files the owner decided, the links, what is missing from step 4, the three results of step 5, the line of the first ticket, and the version line.
