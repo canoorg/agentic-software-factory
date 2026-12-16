@@ -149,11 +149,12 @@ Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs th
 
 Only Claude Code runs sessions today. A second CLI that runs headless plugs in where the script refuses every provider but `claude` (`model_problem`) and where it builds the command line of a session (`Sessions.start_claude`), with its provider and models in `agentic-run.defaults.json`. What it must bring:
 
-- **Start:** one call without a person: the task as text, the role file of `agents/`, the model and the effort level; its working folder is the ticket worktree, its environment only what `session_environment` lets through plus the `AGENTIC_RUN_*` variables.
+- **Start:** one call without a person: the task as text, the role file of `agents/` with the list of tools its front matter names (`tools:`), the model and the effort level; its working folder is the ticket worktree, its environment only what `session_environment` lets through plus the `AGENTIC_RUN_*` variables. A session ID it is given (`--session-id`) and a way to go on with it (`--resume`, used with `resume: true` in the contract), or the contract keeps `resume` off.
+- **QA:** `ar qa` starts its own command line (`QaSessions.claude_command`): no shell, an explicit tool list with everything else denied, no agents of the user, the browser as its only MCP server; a second harness runs QA only once it can be held to the same.
 - **Rights:** a hook before every shell command that runs `guard.py` and refuses on its exit 2, and no prompt for a permission. Like Claude Code it holds no boundary beneath that; a sandbox of its own is a gain, not a condition.
 - **Result:** the worker commits in the worktree and writes `result.json`, a checker writes `acceptance.json` or `review.json` with the commit it judged, all in the run folder; the script reads each verdict once, when the session ends.
 - **Usage:** one JSON object at the end with `is_error`, `num_turns`, `session_id`, `usage` (the four token counts), `total_cost_usd` or nothing, and `modelUsage` per model with `costUSD` and `outputTokens`; what it does not report is recorded as "not reported" and compares nothing.
-- **Limits:** the effort levels it takes, and a usage limit as an error text that names its reset (`limit ... resets 3pm`), so the script waits for it.
+- **Limits:** the effort levels it takes, a list per provider beside `CLAUDE_EFFORTS` (today one list, Claude Code's), and a usage limit as an error text that names its reset (`limit ... resets 3pm`), so the script waits for it.
 
 ## Rollout to subscribers
 
