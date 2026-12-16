@@ -611,17 +611,22 @@ class Watchdog(Case):
 
 class Record(Case):
     def test_status_file(self):
+        """The cost is that of the sessions of the run folder, each counted once."""
         c = self.contract()
-        ar.record(self.p, c, "A-1", "blocked", "opus", 2, "abc", "a | b\n  c", usd=1.234, minutes=5)
+        sessions = os.path.join(self.p, ".agentic-run", "A-1", "sessions.jsonl")
+        write(sessions, json.dumps({"role": "worker", "round": 1, "end": "1", "usd": 1.234}) + "\n")
+        ar.record(self.p, c, "A-1", "blocked", "opus", 2, "abc", "a | b\n  c", minutes=5)
         path = os.path.join(self.p, ".agentic-run", "A-1", "status.json")
         self.assertEqual(json.loads(read(path)), {
             "status": "blocked", "date": TODAY, "model": "opus", "rounds": "2", "commit": "abc", "note": "a / b c",
-            "runs": 1, "usd": 1.23, "minutes": 5, "e2e": []})
-        ar.record(self.p, c, "A-1", "open", usd=1, minutes=2)
+            "runs": 1, "usd": 1.23, "counted_sessions": 1, "minutes": 5, "e2e": []})
+        with open(sessions, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"role": "worker", "round": 2, "end": "2", "usd": 1}) + "\n")
+        ar.record(self.p, c, "A-1", "open", minutes=2)
         st = json.loads(read(path))
         self.assertEqual((st["runs"], st["usd"], st["minutes"], st["note"], st["model"]), (2, 2.23, 7, "–", "opus"))
         ar.record(self.p, c, "A-1", "open")
-        self.assertEqual(json.loads(read(path))["runs"], 2)
+        self.assertEqual((json.loads(read(path))["runs"], json.loads(read(path))["usd"]), (2, 2.23))
 
     def test_a_status_without_model_rounds_or_commits_keeps_them(self):
         c = self.contract()
@@ -7958,6 +7963,9 @@ class QaStart(QaCase):
         err = self.refused(model="x1")
         self.assertIn("'x1'", err)
         self.assertIn("no session launch for provider 'other'", err)
+
+    def test_an_effort_claude_code_does_not_take_exits_4_before_any_session(self):
+        self.assertIn("Claude Code takes no effort level 'ultra'; it takes low, medium, high, xhigh, max", self.refused(effort="ultra"))
 
     def test_the_contract_must_say_batch(self):
         self.contract(qa="off")
