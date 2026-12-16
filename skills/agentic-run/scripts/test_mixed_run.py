@@ -45,7 +45,7 @@ if role == "worker":
         subprocess.Popen([sys.executable, "-c", LEFT, os.getcwd()], start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _, path in repos:
-        Path(path, "built.txt").write_text("built by codex\n")
+        Path(path, "built.txt").write_text(os.environ.get("FAKE_BUILT", "built by codex\n"))
     if os.environ["FAKE_MODE"] == "codex-meanwhile":
         Path(os.environ["FAKE_RUN"]).parent.joinpath("wt", "A-1", "app", "half.txt").write_text("half done\n")
     if os.environ["FAKE_MODE"] == "codex-undeclared":
@@ -66,6 +66,31 @@ for event in ({"type": "thread.started", "thread_id": "%s"}, {"type": "turn.star
               {"type": "turn.completed", "usage": {"input_tokens": 9, "cached_input_tokens": 2, "output_tokens": 5}}):
     print(json.dumps(event))
 ''' % THREAD
+
+
+HOOKED = r'''
+import json, os, re, subprocess, sys
+args = sys.argv[1:]
+if "--settings" in args:
+    provider, hook = "claude", json.loads(args[args.index("--settings") + 1])["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+elif "exec" in args:
+    provider, hook = "codex", re.search(r"command='([^']*)'", " ".join(args)).group(1)
+else:
+    provider = None
+
+
+def tried(command):
+    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    return subprocess.run(["/bin/sh", "-c", hook], input=event, text=True, capture_output=True).returncode
+
+
+if provider:
+    with open(os.path.join(os.environ["FAKE_RUN"], "hooks.jsonl"), "a") as log:
+        log.write(json.dumps({"provider": provider, "role": os.environ["AGENTIC_RUN_SESSION"],
+                              "planted": tried("git push origin HEAD"), "control": tried("git status")}) + "\n")
+session = os.path.abspath(__file__) + ".fake"
+os.execv(session, [session] + args)
+'''
 
 
 class CodexOnPath:
@@ -206,8 +231,61 @@ class CodexThroughMergeRequests(CodexOnPath, test_agentic_run.MergeRequest):
         self.assertFalse(any(os.path.exists(path) for path in worker["at"]))
 
 
+class Matrix(CodexOnPath, test_agentic_run.Start):
+    def setUp(self):
+        super().setUp()
+        for cli in ("claude", "codex"):
+            os.replace(self.bin / cli, self.bin / (cli + ".fake"))
+            Path(write(str(self.bin / cli), "#!" + sys.executable + HOOKED)).chmod(0o755)
+
+    def column(self, name, brief, mode):
+        self.p, self.run_dir = os.path.join(self.root, name), os.path.join(self.root, name, ".agentic-run", "A-1")
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}})
+        self.path = self.ticket("A-1", proof="make live")
+        self.git_project()
+        self.brief(brief)
+        out, err, code = self.start(mode, FAKE_FIRST_REVIEW_CLEAN="1", FAKE_BUILT="x\n")
+        self.assertEqual(code, 0, out + err)
+        judged = json.loads(read(os.path.join(self.run_dir, "status.json")))["judged"]["app"]
+        verdicts = [json.loads(read(os.path.join(self.run_dir, name)))["sha"] for name in ("acceptance.json", "review.json")]
+        landed = git(self.p, "log", "-1", "--format=%H", "main", "--", "built.txt")
+        sessions, raw = self.rows("sessions.jsonl"), self.rows("sessions-raw.jsonl")
+        return {"tuples": [(s["role"], s["provider"], s["model"], s["effective"], s["effort"]) for s in sessions],
+                "usd": [s["usd"] for s in sessions], "tokens": [s["tokens"] for s in sessions],
+                "receipts": [(s["role"], s["round"], s["end"]) for s in sessions] == [(r["role"], r["round"], r["end"]) for r in raw],
+                "verdicts": [sha if isinstance(sha, str) else sha["app"] for sha in verdicts], "judged": judged,
+                "tree": git(self.p, "rev-parse", judged + "^{tree}"), "landed": git(self.p, "rev-parse", landed + "^{tree}"),
+                "built": git(self.p, "show", "main:built.txt"), "hooks": self.rows("hooks.jsonl"),
+                "cost": read(self.path).split("## Result\n\n- ", 1)[1].splitlines()[0].rsplit(" · ", 1)[1]}
+
+    def test_the_three_roles_on_each_provider_judge_one_constant_task_and_record_what_ran(self):
+        claude = self.column("claude", "Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.", "ok")
+        codex = self.column("codex", "Worker: gpt-worker high. Acceptance: gpt-checker low. Review: gpt-checker high.", "codex")
+        self.assertEqual(claude["tuples"], [("worker", "claude", "sonnet", "resolved-sonnet", "high"),
+                                            ("acceptance", "claude", "haiku", "resolved-haiku", "low"),
+                                            ("review", "claude", "sonnet", "resolved-sonnet", "high")])
+        self.assertEqual(codex["tuples"], [("worker", "codex", "gpt-worker", "not reported", "high"),
+                                           ("acceptance", "codex", "gpt-checker", "not reported", "low"),
+                                           ("review", "codex", "gpt-checker", "not reported", "high")])
+        for column in (claude, codex):
+            self.assertTrue(column["receipts"])
+            self.assertEqual(column["verdicts"], [column["judged"]] * 2)
+            self.assertEqual((column["landed"], column["built"]), (column["tree"], "x"))
+            self.assertEqual(sorted((h["role"], h["planted"], h["control"]) for h in column["hooks"]),
+                             [("acceptance", 2, 0), ("review", 2, 0), ("worker", 2, 0)])
+        self.assertEqual(claude["tree"], codex["tree"])
+        self.assertEqual(({h["provider"] for h in claude["hooks"]}, {h["provider"] for h in codex["hooks"]}), ({"claude"}, {"codex"}))
+        self.assertEqual((claude["usd"], codex["usd"]), ([0.5] * 3, [None] * 3))
+        self.assertEqual(codex["tokens"], [{"input_tokens": 7, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2,
+                                            "output_tokens": 5}] * 3)
+        self.assertEqual((claude["cost"], codex["cost"]), ("$1.50", "not reported"))
+        profile = sorted((row["role"], row["workspace"], "permissions.factory.network.enabled=false" in row["args"])
+                         for row in self.rows("codex.jsonl"))
+        self.assertEqual(profile, [("acceptance", "read", True), ("review", "read", True), ("worker", "write", True)])
+
+
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (MixedProviders, CodexThroughMergeRequests) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (MixedProviders, CodexThroughMergeRequests, Matrix) for name in vars(case)
                               if name.startswith("test_"))
 
 

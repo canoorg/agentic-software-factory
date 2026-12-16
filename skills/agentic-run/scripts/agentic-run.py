@@ -1577,6 +1577,24 @@ def write_session_result(path, text):
                 os.remove(temporary)
 
 
+NOT_REPORTED = "not reported"
+
+
+def model_share(use):
+    """What a model did in a session as the provider reported it: its cost, then its output tokens."""
+    use = use if isinstance(use, dict) else {}
+    return tuple(use[key] if isinstance(use.get(key), (int, float)) else 0 for key in ("costUSD", "outputTokens"))
+
+
+def effective_model(sess):
+    """The model that did the most of a session by the provider's own report (`modelUsage`), or None where it reported none,
+    as Codex never does. A helper model Claude Code runs beside the main one does less."""
+    usage = sess.get("modelUsage")
+    if not isinstance(usage, dict) or not usage:
+        return None
+    return max(sorted(usage), key=lambda name: model_share(usage[name]))
+
+
 class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used."""
 
@@ -1715,12 +1733,11 @@ class Sessions:
                  "turns": sess.get("num_turns"), "usd": sess.get("total_cost_usd"),
                  "effort": getattr(proc, "tr_effort", "default"),
                  "resolved": sorted(sess["modelUsage"]) if isinstance(sess.get("modelUsage"), dict) else [],
+                 "effective": effective_model(sess) or NOT_REPORTED, "provider": provider,
                  "error": bool(sess.get("is_error")), "session": sess.get("session_id"),
                  "message": " ".join(str(sess.get("result", "")).split())[:300] if sess.get("is_error") else "",
                  "tokens": {k: use.get(k, 0) for k in TOKEN_KEYS}}
         entry.update(more or {})
-        if provider == "codex":
-            entry["provider"] = provider
         if role == "review" and getattr(proc, "tr_file", None):
             entry.update(review_findings(proc, self.cfg))
         if self.recheck:

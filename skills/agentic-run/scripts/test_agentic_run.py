@@ -2186,8 +2186,8 @@ class Start(Case):
         self.assertEqual([(s["role"], s["round"], s["model"]) for s in sessions], [
             ("worker", 1, "sonnet"), ("acceptance", 1, "haiku"), ("review", 1, "sonnet"),
             ("worker", 2, "sonnet"), ("review", 2, "sonnet")])
-        self.assertEqual(sorted(sessions[0]), ["effort", "end", "error", "message", "model", "resolved", "role", "round",
-                                               "session", "start", "tokens", "turns", "usd"])
+        self.assertEqual(sorted(sessions[0]), ["effective", "effort", "end", "error", "message", "model", "provider", "resolved",
+                                               "role", "round", "session", "start", "tokens", "turns", "usd"])
         raw = [json.loads(l) for l in read(os.path.join(self.run_dir, "sessions-raw.jsonl")).splitlines()]
         self.assertEqual([(r["role"], r["round"], r["end"]) for r in raw], [(s["role"], s["round"], s["end"]) for s in sessions])
         self.assertEqual(raw[0]["result"], {"is_error": False, "num_turns": 2, "total_cost_usd": 0.5, "session_id": "s",
@@ -6864,7 +6864,7 @@ class Records(Case):
     def test_the_format_file_describes_every_new_file_and_field(self):
         text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
         for word in ("events.jsonl", "starts.jsonl", "commands.jsonl", "gitlab-reads.jsonl", "round1.patch", "`cause`", "`effort`",
-                     "`resolved`", "`pause_minutes`", "`pipelines`", "`runner_hours`", "`red_at`", "`fixed_at`", "`found`",
+                     "`resolved`", "`effective`", "`pause_minutes`", "`pipelines`", "`runner_hours`", "`red_at`", "`fixed_at`", "`found`",
                      "`findings`", "Measures", "recovered_after_seconds", "not recorded", "`judged_id`", "`forecast_reference`",
                      "--evidence", "Throughput", "Forecast", "## Evidence"):
             self.assertIn(word, text)
