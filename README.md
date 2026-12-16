@@ -117,6 +117,8 @@ The `.gitignore` is a whitelist: a file is tracked only when it names it. Everyt
 
 The project contract wins; a default applies where the project leaves the key out, except `tools` (union), `services` (merged by name, project wins) and `checklists` (filled per repo). Formats: [`skills/agentic-run/agentic-ticket-format.md`](skills/agentic-run/agentic-ticket-format.md).
 
+The repos of one ticket merge in the order of the contract key `merge_order`. A repo whose branch holds nothing but markers (`.<repo>/<slug>`) for another repo of the ticket merges before all of them, because the merge of the named repo deletes the branch the marker points to.
+
 `skills/agentic-run/scripts/migrate_english.py` converts a project written in the workflow's earlier German identifiers; the script names it when it finds one. A new project never needs it.
 
 ## Tests
