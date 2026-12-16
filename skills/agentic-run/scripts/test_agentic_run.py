@@ -6,11 +6,13 @@ Docker is never asked (capacity is patched where a command needs it).
 """
 import argparse
 import ast
+import base64
 import contextlib
 import datetime
 import errno
 import gc
 import glob
+import hashlib
 import http.client
 import http.server
 import importlib.util
@@ -24,6 +26,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -46,6 +49,7 @@ def load(name, file):
 
 
 ar = load("agentic_run", "agentic-run.py")
+import guard as guard_module  # noqa: E402
 migrate = load("migrate_english", "migrate_english.py")
 
 
@@ -7365,13 +7369,35 @@ As a visitor, I want to find the imprint, so that I know who runs the site.
 
 Prose that is no story.
 """
+AXE_SOURCE = b"window.axe = {run: function () { return Promise.resolve({violations: []}); }};"
+
+
+def axe_tarball():
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo("package/axe.min.js")
+        info.size = len(AXE_SOURCE)
+        archive.addfile(info, io.BytesIO(AXE_SOURCE))
+    return buffer.getvalue()
+
+
+def sri(data):
+    return "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+
+
+QA_BROWSER_ALLOWED = ("click", "console_messages", "emulate_media", "evaluate", "fill_form", "find", "handle_dialog", "hover",
+                      "navigate", "navigate_back", "network_request", "network_requests", "press_key", "resize", "select_option",
+                      "snapshot", "take_screenshot", "type", "wait_for", "tabs")
+QA_BROWSER_REFUSED = ("run_code_unsafe", "file_upload", "drop", "drag", "close", "get_config", "route", "cookie_list",
+                      "localstorage_get", "network_state_set")
+QA_TOOLS_ALLOWED = ("Read", "Grep", "Glob", "Write", "ToolSearch")
 QA_CANARIES = {"spec": "CANARY-SPEC-91", "source": "CANARY-SOURCE-92", "title": "CANARY-TITLE-93", "history": "CANARY-HISTORY-94",
                "prior": "CANARY-PRIOR-95", "result": "CANARY-RESULT-96", "brief": "CANARY-BRIEF-97", "review": "CANARY-REVIEW-98",
                "acceptance": "CANARY-ACCEPT-99", "password": "CANARY-PASSWORD-90", "diff": "CANARY-DIFF-89"}
 
 
-def clean_verdict():
-    return agent_verdict(findings=[])
+def clean_verdict(*ids):
+    return agent_verdict(findings=[], stories=[{"id": i, "result": "pass"} for i in (ids or ("S-01", "S-02"))])
 
 
 def agent_verdict(**over):
@@ -7392,6 +7418,7 @@ class QaCase(Case):
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
         self.path_env = bin_dir + os.pathsep + os.environ["PATH"]
         self.folder = os.path.join(self.p, ".agentic-run", "qa", "milestone")
+        self.control = os.path.join(self.p, ".agentic-run", "qa", ".control", "milestone")
 
     def args(self, scope="milestone", **over):
         fields = dict(project=self.p, scope=scope, base_url="http://localhost:8080", hosts="localhost:8080", model="sonnet",
@@ -7403,11 +7430,16 @@ class QaCase(Case):
         caller = {"PATH": self.path_env, "FAKE_QA": mode, "FAKE_QA_VERDICT": json.dumps(verdict or agent_verdict())}
         caller.update(fake)
         with mock.patch.dict(os.environ, caller), mock.patch.object(ar, "SESSION_ENV_PREFIXES", FAKE_SESSION_VARIABLES), \
-                mock.patch.object(ar, "QA_POLL_SECONDS", 0.05):
+                mock.patch.object(ar, "QA_POLL_SECONDS", 0.05), mock.patch.object(ar, "download", return_value=axe_tarball()), \
+                mock.patch.object(ar, "QA_AXE", dict(ar.QA_AXE, integrity=sri(axe_tarball()))):
             return run(ar.cmd_qa, self.args(scope, **over))
 
     def seen(self, folder=None):
         return json.loads(read(os.path.join(folder or self.folder, "seen.json")))
+
+    def flag(self, name, folder=None):
+        argv = self.seen(folder)["argv"]
+        return argv[argv.index(name) + 1]
 
     def verdict(self, folder=None):
         return json.loads(read(os.path.join(folder or self.folder, "qa.json")))
@@ -7487,7 +7519,7 @@ class QaScope(QaCase):
             self.assertIn(story, prompt)
 
     def test_a_list_is_those_stories_and_names_its_run_folder(self):
-        out, err, code = self.qa("ok", verdict=clean_verdict(), scope="S-03,S-01")
+        out, err, code = self.qa("ok", verdict=clean_verdict("S-03", "S-01"), scope="S-03,S-01")
         self.assertEqual(code, 0, out + err)
         folder = os.path.join(self.p, ".agentic-run", "qa", "S-03+S-01")
         prompt = self.seen(folder)["argv"][self.seen(folder)["argv"].index("-p") + 1]
@@ -7530,7 +7562,8 @@ class QaBrief(QaCase):
         commit_all(self.p, k["history"])
 
     def prompt(self, scope="milestone", **over):
-        out, err, code = self.qa("ok", verdict=clean_verdict(), scope=scope, **over)
+        ids = () if scope == "milestone" else scope.split(",")
+        out, err, code = self.qa("ok", verdict=clean_verdict(*ids), scope=scope, **over)
         self.assertEqual(code, 0, out + err)
         argv = self.seen(os.path.join(self.p, ".agentic-run", "qa", scope))["argv"]
         return argv[argv.index("-p") + 1]
@@ -7574,19 +7607,19 @@ class QaOrigins(QaCase):
     def test_the_configuration_of_the_browser_tool_names_exactly_the_origins_of_the_hosts(self):
         out, err, code = self.qa("ok", verdict=clean_verdict(), hosts="localhost:8080,cdn.example.com", base_url="http://localhost:8080")
         self.assertEqual(code, 0, out + err)
-        config = json.loads(read(os.path.join(self.folder, "qa-mcp.json")))
+        config = json.loads(read(os.path.join(self.control, "qa-mcp.json")))
         self.assertEqual(list(config["mcpServers"]), ["browser"])
         args = config["mcpServers"]["browser"]["args"]
         self.assertEqual(args[args.index("--allowed-origins") + 1].split(";"), ["http://localhost:8080", "https://cdn.example.com"])
         self.assertTrue(any(a.startswith("@playwright/mcp@") and re.fullmatch(r"@playwright/mcp@\d+\.\d+\.\d+", a) for a in args))
         argv = self.seen()["argv"]
         self.assertIn("--strict-mcp-config", argv)
-        self.assertEqual(argv[argv.index("--mcp-config") + 1], os.path.join(self.folder, "qa-mcp.json"))
+        self.assertEqual(argv[argv.index("--mcp-config") + 1], os.path.join(os.path.realpath(self.control), "qa-mcp.json"))
         self.assertNotIn("--add-dir", argv)
 
     def test_the_browser_goes_through_a_proxy_of_the_script_that_holds_the_same_origins(self):
         self.qa("ok")
-        args = json.loads(read(os.path.join(self.folder, "qa-mcp.json")))["mcpServers"]["browser"]["args"]
+        args = json.loads(read(os.path.join(self.control, "qa-mcp.json")))["mcpServers"]["browser"]["args"]
         self.assertRegex(args[args.index("--proxy-server") + 1], r"^http://127\.0\.0\.1:\d+$")
 
 
@@ -7703,10 +7736,13 @@ class QaGuard(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = os.path.realpath(tmp.name)
         self.folder = os.path.join(self.root, ".agentic-run", "qa", "milestone")
+        self.control = os.path.join(self.root, ".agentic-run", "qa", ".control", "milestone")
         os.makedirs(self.folder)
+        os.makedirs(self.control)
 
     def hook(self, name, tool_input, session="qa", **env):
-        env = dict(os.environ, AGENTIC_RUN_SESSION=session, AGENTIC_RUN_QA_DIR=self.folder, AGENTIC_RUN_QA_ACTIONS="3", **env)
+        env = dict(os.environ, AGENTIC_RUN_SESSION=session, AGENTIC_RUN_QA_DIR=self.folder, AGENTIC_RUN_QA_CONTROL=self.control,
+                   AGENTIC_RUN_QA_ACTIONS=env.pop("ceiling", "3"), **env)
         env.pop("AGENTIC_RUN_FORBIDDEN", None)
         return subprocess.run([sys.executable, self.guard], input=json.dumps({"tool_name": name, "tool_input": tool_input}),
                               capture_output=True, text=True, env=env, cwd=self.folder)
@@ -7715,18 +7751,37 @@ class QaGuard(unittest.TestCase):
         r = self.hook(name, tool_input, **env)
         self.assertEqual(r.returncode, 2, (name, tool_input, r.stderr))
         self.assertIn("agentic-run:", r.stderr)
+        return r
 
     def allowed(self, name, tool_input, **env):
         r = self.hook(name, tool_input, **env)
         self.assertEqual(r.returncode, 0, (name, tool_input, r.stderr))
 
+    def test_a_tool_that_is_not_on_the_list_is_refused_whatever_it_is_called(self):
+        for name, tool_input in (("Bash", {"command": "ls"}), ("WebFetch", {"url": "http://x"}), ("WebSearch", {"query": "x"}),
+                                 ("Agent", {"prompt": "x"}), ("Task", {"prompt": "x"}), ("Skill", {"skill": "x"}),
+                                 ("Edit", {"file_path": os.path.join(self.folder, "qa.json")}),
+                                 ("MultiEdit", {"file_path": os.path.join(self.folder, "qa.json")}),
+                                 ("NotebookEdit", {"notebook_path": os.path.join(self.folder, "n.ipynb")}),
+                                 ("mcp__other__run", {}), ("mcp__browser__browser_no_such_tool", {}), ("", {})):
+            self.assertIn("not on the list", self.refused(name, tool_input).stderr, name)
+
+    def test_the_browser_tools_that_run_code_outside_the_page_or_open_files_are_refused(self):
+        for name in QA_BROWSER_REFUSED:
+            self.assertIn("not on the list", self.refused("mcp__browser__browser_" + name, {}).stderr, name)
+
+    def test_the_listed_tools_are_allowed(self):
+        for name in QA_BROWSER_ALLOWED:
+            self.allowed("mcp__browser__browser_" + name, {}, ceiling="100")
+        self.allowed("ToolSearch", {"query": "browser"})
+        self.allowed("Read", {"file_path": os.path.join(self.folder, "qa.json")})
+        self.allowed("Grep", {"pattern": "x"})
+        self.allowed("Glob", {"pattern": "*.png"})
+        self.allowed("Write", {"file_path": os.path.join(self.folder, "qa.json"), "content": "{}"})
+        self.allowed("Write", {"file_path": "evidence/F-1.png", "content": "x"})
+
     def test_a_write_outside_the_run_folder_is_refused(self):
         self.refused("Write", {"file_path": os.path.join(self.root, "docs", "x.md"), "content": "x"})
-
-    def test_an_edit_outside_the_run_folder_is_refused(self):
-        self.refused("Edit", {"file_path": os.path.join(self.root, "src", "app.py"), "old_string": "a", "new_string": "b"})
-        self.refused("MultiEdit", {"file_path": "../../../src/app.py", "edits": []})
-        self.refused("NotebookEdit", {"notebook_path": os.path.join(self.root, "n.ipynb")})
 
     def test_a_path_that_leaves_the_folder_by_dots_or_a_link_is_refused(self):
         self.refused("Write", {"file_path": "../escape.md", "content": "x"})
@@ -7734,30 +7789,56 @@ class QaGuard(unittest.TestCase):
         self.refused("Write", {"file_path": os.path.join(self.folder, "link", "escape.md"), "content": "x"})
         self.refused("Write", {"file_path": self.folder + "-sibling/x.md", "content": "x"})
 
-    def test_a_write_or_edit_inside_the_run_folder_is_allowed(self):
-        self.allowed("Write", {"file_path": os.path.join(self.folder, "qa.json"), "content": "{}"})
-        self.allowed("Write", {"file_path": "evidence/F-1.png", "content": "x"})
-        self.allowed("Edit", {"file_path": os.path.join(self.folder, "qa.json"), "old_string": "a", "new_string": "b"})
+    def test_a_write_to_what_only_the_script_and_the_guard_write_is_refused(self):
+        for name in ("actions.jsonl", "sessions.jsonl", "qa-mcp.json", "axe.min.js", "sessions-raw.jsonl"):
+            self.assertIn("writes only inside", self.refused("Write", {"file_path": os.path.join(self.control, name), "content": "x"}).stderr)
+        self.refused("Write", {"file_path": os.path.relpath(os.path.join(self.control, "actions.jsonl"), self.folder), "content": "x"})
 
-    def test_a_session_that_is_not_qa_is_not_held_to_the_folder(self):
+    def test_a_read_outside_the_run_folder_is_refused_so_that_no_code_ticket_or_credential_is_readable(self):
+        for path in (os.path.join(self.root, "src", "app.py"), os.path.join(self.root, "docs", "epics", "a", "A-1.md"),
+                     os.path.expanduser("~/.ssh/id_rsa"), os.path.expanduser("~/.claude/settings.json"), "../../../.claude/agentic-run.json",
+                     os.path.join(self.control, "qa-mcp.json"), os.path.join(self.control, "actions.jsonl"), "/etc/passwd"):
+            self.assertIn("reads only inside", self.refused("Read", {"file_path": path}).stderr, path)
+        os.symlink(self.root, os.path.join(self.folder, "link"))
+        self.refused("Read", {"file_path": os.path.join(self.folder, "link", "x")})
+
+    def test_a_search_outside_the_run_folder_is_refused(self):
+        self.refused("Grep", {"pattern": "password", "path": self.root})
+        self.refused("Grep", {"pattern": "password", "path": "../.."})
+        self.refused("Grep", {"pattern": "password", "glob": "/**/*"})
+        self.refused("Grep", {"pattern": "password", "glob": "../../**"})
+        self.refused("Glob", {"pattern": "**/*.py", "path": self.root})
+        self.refused("Glob", {"pattern": "/Users/*/.ssh/*"})
+        self.refused("Glob", {"pattern": "../../*"})
+        self.refused("Glob", {"pattern": "~/*"})
+        self.allowed("Glob", {"pattern": "evidence/*.png", "path": self.folder})
+        self.allowed("Grep", {"pattern": "x", "path": "evidence", "glob": "*.json"})
+
+    def test_a_session_that_is_not_qa_is_not_held_to_the_list_or_the_folder(self):
         self.allowed("Write", {"file_path": os.path.join(self.root, "docs", "x.md"), "content": "x"}, session="worker")
         self.allowed("Bash", {"command": "git commit -m x"}, session="worker")
+        self.allowed("Edit", {"file_path": "x"}, session="worker")
 
-    def test_a_qa_session_without_its_folder_cannot_be_checked_and_is_refused(self):
-        env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_QA_DIR"}
-        r = subprocess.run([sys.executable, self.guard], input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": "x"}}),
-                           capture_output=True, text=True, env=dict(env, AGENTIC_RUN_SESSION="qa"))
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("could not check", r.stderr)
+    def test_a_qa_session_without_its_folders_cannot_be_checked_and_is_refused(self):
+        for missing in ("AGENTIC_RUN_QA_DIR", "AGENTIC_RUN_QA_CONTROL"):
+            env = {k: v for k, v in os.environ.items() if k != missing}
+            env.update(AGENTIC_RUN_SESSION="qa", AGENTIC_RUN_QA_DIR=self.folder, AGENTIC_RUN_QA_CONTROL=self.control)
+            del env[missing]
+            r = subprocess.run([sys.executable, self.guard], input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": "x"}}),
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 2, missing)
+            self.assertIn("could not check", r.stderr)
 
     def git(self, command):
-        return self.hook("Bash", {"command": command})
+        return guard_module.qa_git_refusal(command)
 
     def refuse_git(self, command):
         for text in (command, "cd x && " + command, "rtk " + command, "git -C /repo " + command[4:]):
-            r = self.git(text)
-            self.assertEqual(r.returncode, 2, text)
-            self.assertIn("agentic-run:", r.stderr)
+            self.assertTrue(self.git(text), text)
+
+    def test_a_command_in_any_tool_input_is_held_to_the_git_rule_before_the_list(self):
+        self.assertIn("git", self.refused("Bash", {"command": "git commit -m x"}).stderr)
+        self.assertIn("git", self.refused("mcp__browser__browser_evaluate", {"command": "git push"}).stderr)
 
     def test_git_commit_is_refused(self):
         self.refuse_git("git commit -m x")
@@ -7782,36 +7863,37 @@ class QaGuard(unittest.TestCase):
 
     def test_git_tag_is_refused(self):
         self.refuse_git("git tag v1")
-        self.assertEqual(self.git("git tag -d v1").returncode, 2)
+        self.assertTrue(self.git("git tag -d v1"))
 
     def test_git_branch_with_a_name_is_refused(self):
         self.refuse_git("git branch feature")
         for command in ("git branch -D feature", "git branch -m old new", "git branch -f feature HEAD~1"):
-            self.assertEqual(self.git(command).returncode, 2, command)
+            self.assertTrue(self.git(command), command)
 
     def test_every_other_git_command_that_changes_a_repo_is_refused(self):
         for command in ("git add .", "git rm f", "git mv a b", "git restore f", "git stash", "git cherry-pick abc", "git revert abc",
                         "git clean -fd", "git pull", "git apply p.diff", "git update-ref refs/heads/x HEAD", "git worktree add x"):
-            self.assertEqual(self.git(command).returncode, 2, command)
+            self.assertTrue(self.git(command), command)
 
-    def test_reading_git_is_allowed(self):
+    def test_reading_git_is_allowed_by_the_git_rule(self):
         for command in ("git status", "git log --oneline -3", "git diff HEAD~1", "git branch", "git branch -a", "git branch --list",
-                        "git tag", "git tag -l", "git show HEAD", "echo git commit"):
-            self.assertEqual(self.git(command).returncode, 0, command)
+                        "git tag", "git tag -l", "git show HEAD", "echo git commit", ""):
+            self.assertIsNone(self.git(command), command)
 
-    def test_the_browser_tool_is_counted_and_refused_beyond_the_ceiling(self):
+    def test_the_browser_tool_is_counted_in_the_control_folder_and_refused_beyond_the_ceiling(self):
         for n in range(3):
             self.allowed("mcp__browser__browser_click", {})
         self.refused("mcp__browser__browser_navigate", {"url": "http://x"})
-        lines = read(os.path.join(self.folder, "actions.jsonl")).splitlines()
+        lines = read(os.path.join(self.control, "actions.jsonl")).splitlines()
         self.assertEqual(len(lines), 4)
         self.assertEqual(json.loads(lines[0])["tool"], "mcp__browser__browser_click")
         self.assertIn("budget", self.hook("mcp__browser__browser_click", {}).stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "actions.jsonl")))
 
     def test_a_tool_other_than_the_browser_is_not_counted(self):
-        self.allowed("Bash", {"command": "ls"})
         self.allowed("Read", {"file_path": "x"})
-        self.assertFalse(os.path.exists(os.path.join(self.folder, "actions.jsonl")))
+        self.allowed("Write", {"file_path": "x", "content": "y"})
+        self.assertFalse(os.path.exists(os.path.join(self.control, "actions.jsonl")))
 
 
 class QaSupervisor(QaCase):
@@ -7823,8 +7905,8 @@ class QaSupervisor(QaCase):
         self.assertIn("ended at the minute budget", out + err)
         self.assertIn("qa.json", err)
         self.assertTrue(os.path.isfile(os.path.join(self.folder, "seen.json")))
-        self.assertTrue(os.path.isfile(os.path.join(self.folder, "died-qa-r1.txt")))
-        self.assertTrue(os.path.isfile(os.path.join(self.folder, "sessions.jsonl")))
+        self.assertTrue(os.path.isfile(os.path.join(self.control, "died-qa-r1.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.control, "sessions.jsonl")))
 
     def test_a_verdict_written_before_the_end_is_kept_and_the_unfinished_stories_are_reported(self):
         partial = agent_verdict(stories=[{"id": "S-01", "result": "fail"}])
@@ -7847,20 +7929,21 @@ class QaSupervisor(QaCase):
         self.assertIn("Unfinished stories: S-02", self.qa("ok", verdict=verdict)[0].splitlines())
 
     def test_the_hooks_the_script_configures_stop_the_browser_tool_at_the_action_ceiling(self):
-        calls = [["mcp__browser__browser_click", {}]] * 5 + [["Bash", {"command": "ls"}]]
+        calls = [["mcp__browser__browser_click", {}]] * 5 + [["Read", {"file_path": "qa.json"}]]
         out, err, code = self.qa("hooks", fake={"FAKE_HOOK_CALLS": json.dumps(calls)}, actions=3)
         self.assertEqual(code, 3, out + err)
         codes = [c for _, c in json.loads(read(os.path.join(self.folder, "hooks.json")))]
         self.assertEqual(codes, [0, 0, 0, 2, 2, 0])
         self.assertEqual(self.verdict()["budget"]["actions"], 3)
 
-    def test_the_hooks_cover_the_shell_the_file_tools_and_the_browser_tool(self):
+    def test_the_guard_is_hooked_to_every_tool_of_the_session(self):
         self.qa("ok")
-        hooks = json.loads(self.seen()["argv"][self.seen()["argv"].index("--settings") + 1])["hooks"]["PreToolUse"]
-        self.assertEqual([h["matcher"] for h in hooks], ["Bash", "Write|Edit|MultiEdit|NotebookEdit", "mcp__browser__.*"])
+        hooks = json.loads(self.flag("--settings"))["hooks"]["PreToolUse"]
+        self.assertEqual([h["matcher"] for h in hooks], [".*"])
         self.assertEqual({h["hooks"][0]["command"] for h in hooks}, {ar.GUARD})
         env = self.seen()["env"]
-        self.assertEqual((env["AGENTIC_RUN_QA_DIR"], env["AGENTIC_RUN_QA_ACTIONS"]), (os.path.realpath(self.folder), "150"))
+        self.assertEqual((env["AGENTIC_RUN_QA_DIR"], env["AGENTIC_RUN_QA_CONTROL"], env["AGENTIC_RUN_QA_ACTIONS"]),
+                         (os.path.realpath(self.folder), os.path.realpath(self.control), "150"))
 
 
 class QaVerdictAfterTheSession(QaCase):
@@ -8034,6 +8117,174 @@ class QaOutcome(QaCase):
         self.assertRegex(out, r"QA milestone · \S+ · resolved-sonnet · [\d.]+ min · unknown · ")
 
 
+class QaTools(QaCase):
+    def listed_in(self, flag):
+        return self.flag(flag).split(",")
+
+    def test_the_command_line_gives_the_session_no_shell_and_only_the_listed_tools(self):
+        self.contract(qa="batch", permissions="bypassPermissions")
+        out, err, code = self.qa("ok", verdict=clean_verdict())
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.listed_in("--tools"), list(QA_TOOLS_ALLOWED))
+        browser = ["mcp__browser__browser_" + n for n in QA_BROWSER_ALLOWED]
+        self.assertEqual(self.listed_in("--allowedTools"), list(QA_TOOLS_ALLOWED) + browser)
+        denied = self.listed_in("--disallowedTools")
+        for tool in ("Bash", "WebFetch", "WebSearch", "Agent", "Task", "Edit", "MultiEdit", "NotebookEdit", "Skill"):
+            self.assertIn(tool, denied)
+        for name in ("run_code_unsafe", "file_upload", "drop", "drag", "close"):
+            self.assertIn("mcp__browser__browser_" + name, denied)
+        self.assertFalse(set(denied) & set(self.listed_in("--allowedTools")))
+        self.assertNotIn("Bash", self.listed_in("--tools") + self.listed_in("--allowedTools"))
+
+    def test_the_permission_mode_denies_what_is_not_named_whatever_the_contract_says(self):
+        for mode in ("bypassPermissions", "acceptEdits", "plan"):
+            self.contract(qa="batch", permissions=mode)
+            self.qa("ok", verdict=clean_verdict())
+            self.assertEqual(self.flag("--permission-mode"), "dontAsk", mode)
+            shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa"))
+
+    def test_the_session_has_no_other_mcp_server_no_skills_and_a_restricted_mode(self):
+        self.qa("ok", verdict=clean_verdict())
+        argv = self.seen()["argv"]
+        for flag in ("--strict-mcp-config", "--disable-slash-commands", "--restricted"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv.count("--mcp-config"), 1)
+        self.assertEqual(list(json.loads(read(os.path.join(self.control, "qa-mcp.json")))["mcpServers"]), ["browser"])
+
+    def test_the_role_file_names_no_shell(self):
+        text = read(QA_ROLE)
+        head = text.split("\n---\n", 1)[0]
+        self.assertNotIn("tools:", head)
+        self.assertNotIn("Bash", text)
+        self.assertNotIn("through the shell", text)
+        self.assertIn("browser_evaluate", text)
+        self.assertIn("axe.run", text)
+
+
+class QaAxe(QaCase):
+    def test_axe_is_brought_into_every_page_by_an_init_script_the_runner_writes_from_the_pinned_package(self):
+        out, err, code = self.qa("ok", verdict=clean_verdict())
+        self.assertEqual(code, 0, out + err)
+        args = json.loads(read(os.path.join(self.control, "qa-mcp.json")))["mcpServers"]["browser"]["args"]
+        script = args[args.index("--init-script") + 1]
+        self.assertEqual(script, os.path.join(os.path.realpath(self.control), "axe.min.js"))
+        self.assertEqual(read(script).encode(), AXE_SOURCE)
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "axe.min.js")))
+        self.assertNotIn("--allow-unrestricted-file-access", args)
+
+    def test_the_package_is_pinned_by_version_and_by_the_hash_of_its_tarball(self):
+        self.assertEqual(ar.QA_AXE["version"], "4.14.1")
+        self.assertEqual(ar.QA_AXE["url"], "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz")
+        self.assertRegex(ar.QA_AXE["integrity"], r"^sha512-[A-Za-z0-9+/]{86}==$")
+
+    def test_a_tarball_that_is_not_the_pinned_one_is_refused_with_exit_4(self):
+        out, err, code = run(ar.axe_script, axe_tarball() + b"x", sri(axe_tarball()))
+        self.assertEqual(code, 4)
+        self.assertIn("axe-core", err)
+        self.assertEqual(ar.axe_script(axe_tarball(), sri(axe_tarball())), AXE_SOURCE.decode())
+
+    def test_a_package_that_cannot_be_fetched_stops_the_call_before_any_session_and_any_run_folder(self):
+        with mock.patch.dict(os.environ, {"PATH": self.path_env}), mock.patch.object(ar, "download", side_effect=OSError("offline")):
+            out, err, code = run(ar.cmd_qa, self.args())
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("axe-core", err)
+        self.assertFalse(os.path.exists(os.path.join(self.p, ".agentic-run", "qa")))
+
+
+class QaControl(QaCase):
+    def test_what_the_agent_must_not_write_lives_in_a_folder_it_cannot_write(self):
+        out, err, code = self.qa("hooks", fake={"FAKE_HOOK_CALLS": json.dumps([["mcp__browser__browser_click", {}]])})
+        self.assertEqual(code, 3, out + err)
+        for name in ("actions.jsonl", "sessions.jsonl", "sessions-raw.jsonl", "qa-mcp.json", "axe.min.js"):
+            self.assertTrue(os.path.isfile(os.path.join(self.control, name)), name)
+            self.assertFalse(os.path.exists(os.path.join(self.folder, name)), name)
+        self.assertEqual(sorted(os.listdir(self.folder)), ["hooks.json", "qa.json", "seen.json"])
+        self.assertEqual(self.seen()["cwd"], os.path.realpath(self.folder))
+
+    def test_a_write_by_the_session_into_the_control_folder_is_refused_by_the_hooks_the_script_configured(self):
+        target = os.path.join(os.path.realpath(self.control), "actions.jsonl")
+        calls = [["Write", {"file_path": target, "content": ""}], ["Write", {"file_path": "evidence.png", "content": "x"}]]
+        self.qa("hooks", fake={"FAKE_HOOK_CALLS": json.dumps(calls)})
+        self.assertEqual([c for _, c in json.loads(read(os.path.join(self.folder, "hooks.json")))], [2, 0])
+        self.assertFalse(os.path.exists(target))
+
+    def test_an_earlier_run_keeps_its_control_folder(self):
+        self.qa("ok")
+        write(os.path.join(self.control, "marker.txt"), "first")
+        self.qa("ok")
+        kept = [d for d in os.listdir(os.path.join(self.p, ".agentic-run", "qa", ".control")) if d.startswith("milestone-")]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(read(os.path.join(self.p, ".agentic-run", "qa", ".control", kept[0], "marker.txt")), "first")
+        self.assertFalse(os.path.exists(os.path.join(self.control, "marker.txt")))
+
+
+class QaLines(QaCase):
+    BAD_LINES = ("two\nlines", "carriage\rreturn", "esc\x1b[2Jscreen", "bell\x07", "nul\x00", "bidi‮override", "zero​width",
+                 "sep line", "\n## 2026-12-16 · QA fake", "x" * 501, "", "   ", 7, None)
+
+    def test_a_fingerprint_is_one_line_of_four_plain_parts(self):
+        for good in ("journey|/|visitor|wake-button", "a|b|c|d", "state|/scenarios/thread-race|signed-in|run:1", "usability|/en/legal|visitor|h1#title"):
+            self.assertEqual(ar.qa_problems(one_finding_changed(fingerprint=good)), [], good)
+        for bad in ("journey|/|visitor", "a|b|c|d|e", "a||c|d", "a|b|c| d", "a|b|c|`d`", "a|b|c|d\n## x", "a|b|c|\x1b[31md", "a|b|c|d‮",
+                    "a|b|c|" + "d" * 61, "a b|b|c|d", "a|b|c|d;ls", "a|b|c|<d>", "", None, 3):
+            problems = ar.qa_problems(one_finding_changed(fingerprint=bad))
+            self.assertEqual(len(problems), 1, (bad, problems))
+            self.assertIn("findings[0].fingerprint", problems[0])
+
+    def test_every_text_of_a_finding_is_one_line_without_control_characters(self):
+        for field in ("expected", "actual", "oracle", "id", "story"):
+            for bad in self.BAD_LINES:
+                problems = ar.qa_problems(one_finding_changed(**{field: bad}))
+                self.assertTrue(problems and all("findings[0]." + field in p for p in problems), (field, bad, problems))
+        for field in ("steps", "evidence"):
+            for bad in self.BAD_LINES[:11]:
+                problems = ar.qa_problems(one_finding_changed(**{field: ["fine", bad]}))
+                self.assertTrue(problems and "findings[0]." + field in problems[0], (field, bad, problems))
+        for bad in self.BAD_LINES[:9]:
+            self.assertTrue(ar.qa_problems(qa_verdict(unproven=[bad])), bad)
+
+    def test_duplicate_of_is_null_or_the_name_of_a_run_and_a_finding(self):
+        for good in (None, "earlier/F-1", "milestone-20261216T101500/F-12"):
+            self.assertEqual(ar.qa_problems(one_finding_changed(duplicate_of=good)), [], good)
+        for bad in ("x\ny", "no-slash", "a/b/c", "../x/F-1", "earlier/F 1", "", 3, "e/\x1b"):
+            self.assertIn("findings[0].duplicate_of", " ".join(ar.qa_problems(one_finding_changed(duplicate_of=bad))), bad)
+
+    def test_a_story_must_be_in_the_scope_when_the_scope_is_known(self):
+        scope = ["S-01", "S-02"]
+        self.assertEqual(ar.qa_problems(qa_verdict(), scope), [])
+        problems = ar.qa_problems(one_finding_changed(story="S-09"), scope)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("findings[0].story 'S-09' is not in the scope (S-01, S-02)", problems[0])
+        problems = ar.qa_problems(qa_verdict(stories=[{"id": "S-09", "result": "pass"}]), scope)
+        self.assertIn("stories[0].id 'S-09' is not in the scope", " ".join(problems))
+
+    def test_a_story_has_the_shape_of_an_id_also_without_a_scope(self):
+        for bad in ("S-1; rm", "s-1", "S1", "S-01\n", "S-01 "):
+            self.assertTrue(ar.qa_problems(one_finding_changed(story=bad)), bad)
+
+    def test_a_verdict_with_a_story_outside_the_scope_is_refused_by_the_command(self):
+        out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(story="S-03")]), scope="S-01,S-02")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("qa.json: findings[0].story 'S-03' is not in the scope", err)
+
+    def test_a_text_that_would_open_a_heading_or_a_command_never_reaches_the_inbox_or_the_terminal(self):
+        inbox = os.path.join(self.p, "docs", "workflow", "decisions.md")
+        before = read(inbox)
+        for field, bad in (("actual", "x\n## 2026-12-16 · QA fake\n- decide yes"), ("fingerprint", "a|b|c|d\n## x"),
+                           ("oracle", "o\x1b]0;title\x07"), ("expected", "e‮x")):
+            owner = qa_finding(severity="owner", becomes="owner", **{field: bad})
+            out, err, code = self.qa("ok", verdict=agent_verdict(findings=[owner]))
+            self.assertEqual(code, 4, (field, out, err))
+            self.assertNotIn("\x1b", out + err)
+            self.assertEqual(read(inbox), before, field)
+            shutil.rmtree(os.path.join(self.p, ".agentic-run", "qa"))
+
+    def test_a_fault_line_does_not_print_the_text_it_refused(self):
+        out, err, code = self.qa("ok", verdict=agent_verdict(findings=[qa_finding(actual="a\x1b[2Jb")]))
+        self.assertEqual(code, 4)
+        self.assertNotIn("\x1b", err)
+
+
 class QaTextsOfTheCommand(unittest.TestCase):
     BASE = os.path.join(HERE, "..", "..", "..")
 
@@ -8044,7 +8295,10 @@ class QaTextsOfTheCommand(unittest.TestCase):
                       ".agentic-run/qa/<scope>/", "qa.json", "qa-mcp.json", "actions.jsonl", "exit 0", "exit 3", "exit 4", "exit 5",
                       "150 actions and 90 minutes", "60 actions and 20 minutes", "duplicate_of", "owner inbox", "QA <scope>",
                       "--proxy-server", "does not serve as a security boundary", "does not affect redirects", "Codex",
-                      "network", "not a sandbox", "unfinished", "a proof that the permission profile"):
+                      "network", "not a sandbox", "unfinished", "a proof that the permission profile", "no shell", "dontAsk",
+                      "--tools", "--disallowedTools", "browser_run_code_unsafe", "--init-script", "axe-core", ".control/<scope>/",
+                      "sha512", "What is a boundary now, and what is not", "What still is not a boundary", "one line of at most 500",
+                      "four parts", "is a story of the scope", "ToolSearch", "--restricted"):
             self.assertIn(words, section, words)
 
     def test_the_run_skill_names_the_command_and_what_the_master_does_with_the_exit_code(self):

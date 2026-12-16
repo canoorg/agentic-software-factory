@@ -67,7 +67,7 @@ Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skil
 | `agentic-master` | Turns a session into the master: checks tools and services, loads role and state |
 | `agentic-run` | The master's procedure and the script; `agentic-ticket-format.md` holds the formats, `checklists/` the area rules |
 | `agentic-worker`, `agentic-acceptance`, `agentic-reviewer` (agents) | Implement, check the acceptance of, and review one ticket; started only by the script |
-| `agentic-qa` (agent) | Tests one scope of user stories against a running system as a QA engineer and writes `qa.json`; started only by `ar qa`, only where the contract says `qa: batch`, on a Claude model (a Codex session has no network) |
+| `agentic-qa` (agent) | Tests one scope of user stories against a running system as a QA engineer and writes `qa.json`; started only by `ar qa`, only where the contract says `qa: batch`, on a Claude model (a Codex session has no network), with no shell and only a list of tools |
 | `agentic-diagnose` (agent) | Finds why the environment is red, read-only |
 | `agentic-watchdog` | Wakes the master after a usage limit paused it |
 | `agentic-milestone-review` | Reviews a finished milestone with the owner: decisions, fix tickets, findings, costs |

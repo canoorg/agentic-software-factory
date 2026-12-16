@@ -43,6 +43,7 @@ No session pushes with git; agentic-push-ticket.py pushes the ticket branch of a
 Formats: ../agentic-ticket-format.md
 """
 import argparse
+import base64
 import contextlib
 import fcntl
 import datetime
@@ -51,6 +52,7 @@ import http.client
 import http.server
 from html.parser import HTMLParser
 import hashlib
+import io
 import json
 import math
 import os
@@ -62,16 +64,19 @@ import socket
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
+import unicodedata
 from types import SimpleNamespace
 import urllib.parse
+import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codex_session  # noqa: E402
-from guard import blocked  # noqa: E402
+from guard import QA_BUILTIN_TOOLS, QA_REFUSED_TOOLS, QA_TOOLS, blocked  # noqa: E402
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
 from sandbox_processes import end_processes  # noqa: E402
 
@@ -139,9 +144,10 @@ QA_MODES = ("off", "batch")
 QA_STORIES = os.path.join("docs", "stories.md")
 QA_BUDGETS = {"milestone": (150, 90), "list": (60, 20)}
 QA_BROWSER = ("npx", "@playwright/mcp@0.0.87")
-QA_MATCHERS = ("Bash", "Write|Edit|MultiEdit|NotebookEdit", "mcp__browser__.*")
 QA_LOOPBACK = ("localhost", "127.0.0.1")
 QA_POLL_SECONDS = 1
+QA_AXE = {"version": "4.14.1", "url": "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz",
+          "integrity": "sha512-FHfa+lmNjQZfJz1q8wKqIDwC6DExcHt/pkjNQb09a3NPjCKg2rhu5qb2S4r76ASyFNNtuFooJpZe37OgudVGtQ=="}
 STORY_HEADING = re.compile(r"^## ([A-Z]+-\d+) · (.+)$", re.M)
 PLUGINS_OF_EVERY_SESSION = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
@@ -1338,7 +1344,11 @@ QA_MAX_FINDINGS = 10
 QA_FIELDS = ("sha", "env", "base_url", "stories", "findings", "budget", "unproven")
 QA_FINDING_FIELDS = ("id", "severity", "class", "story", "steps", "expected", "actual", "oracle", "evidence", "reproduced",
                      "fingerprint", "duplicate_of", "becomes")
-QA_FINDING_TEXT = ("id", "story", "expected", "actual", "oracle", "fingerprint")
+QA_LINE_LIMIT = 500
+QA_FINGERPRINT = re.compile(r"[\w./:#-]{1,60}(?:\|[\w./:#-]{1,60}){3}", re.ASCII)
+QA_DUPLICATE = re.compile(r"[\w+][\w.+-]*/[\w+][\w.-]*", re.ASCII)
+QA_STORY = re.compile(r"[A-Z]+-[0-9]+")
+QA_FINDING_LINES = ("id", "expected", "actual", "oracle")
 QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 QA_UNKNOWN_COST = "unknown"
 QA_TASK_PARTS = ("stories", "expected", "targets")
@@ -1352,8 +1362,27 @@ def qa_number(value):
     return type(value) in (int, float) and value >= 0
 
 
-def qa_list_of_text(value):
-    return isinstance(value, list) and bool(value) and all(map(filled_text, value))
+def qa_line_problems(where, value):
+    """One line of plain text: no control character (a newline, an escape, a bidirectional mark), no line separator, at most
+    QA_LINE_LIMIT characters. What reaches the owner inbox, the terminal or a draft is such a line, so that it can neither open a
+    heading nor move the cursor."""
+    if not filled_text(value):
+        return [where + " is empty"]
+    if len(value) > QA_LINE_LIMIT or any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") for c in value):
+        return ["%s must be one line of at most %d characters without control characters" % (where, QA_LINE_LIMIT)]
+    return []
+
+
+def qa_lines_problems(where, value, least=1):
+    if not (isinstance(value, list) and len(value) >= least):
+        return [where + (" must be a list with at least one entry" if least else " must be a list")]
+    return [p for n, line in enumerate(value) for p in qa_line_problems("%s[%d]" % (where, n), line)]
+
+
+def qa_story_problems(where, value, scope):
+    if not (isinstance(value, str) and QA_STORY.fullmatch(value)):
+        return [where + " must be a story ID like S-01"]
+    return [] if scope is None or value in scope else ["%s %r is not in the scope (%s)" % (where, value, ", ".join(scope))]
 
 
 def qa_choice(where, value, allowed):
@@ -1371,19 +1400,24 @@ def qa_budget_problems(budget):
     return ["budget.%s is missing or invalid" % key for key, valid in QA_BUDGET.items() if key not in budget or not valid(budget[key])]
 
 
-def qa_finding_problems(n, f):
+def qa_finding_problems(n, f, scope):
     where = "findings[%d]" % n
     if not isinstance(f, dict):
         return [where + " is not an object"]
     problems = [where + ".%s is missing" % key for key in QA_FINDING_FIELDS if key not in f]
-    for key in QA_FINDING_TEXT:
-        if key in f and not filled_text(f[key]):
-            problems.append(where + ".%s is empty" % key)
+    for key in QA_FINDING_LINES:
+        if key in f:
+            problems += qa_line_problems(where + "." + key, f[key])
     for key in ("steps", "evidence"):
-        if key in f and not qa_list_of_text(f[key]):
-            problems.append(where + ".%s must be a list with at least one entry" % key)
-    if "duplicate_of" in f and f["duplicate_of"] is not None and not filled_text(f["duplicate_of"]):
-        problems.append(where + ".duplicate_of must be null or the id of a finding")
+        if key in f:
+            problems += qa_lines_problems(where + "." + key, f[key])
+    if "story" in f:
+        problems += qa_story_problems(where + ".story", f["story"], scope)
+    if "fingerprint" in f and not (isinstance(f["fingerprint"], str) and QA_FINGERPRINT.fullmatch(f["fingerprint"])):
+        problems.append(where + ".fingerprint must be four parts class|page|role|element of letters, digits and _ . / : # -, each up to 60")
+    if "duplicate_of" in f and f["duplicate_of"] is not None and not (
+            isinstance(f["duplicate_of"], str) and QA_DUPLICATE.fullmatch(f["duplicate_of"])):
+        problems.append(where + ".duplicate_of must be null or <run folder>/<finding id>")
     for key, allowed in (("severity", QA_SEVERITIES), ("class", QA_CLASSES), ("becomes", QA_BECOMES)):
         if key in f:
             problems += qa_choice(where + "." + key, f[key], allowed)
@@ -1394,29 +1428,30 @@ def qa_finding_problems(n, f):
     return problems
 
 
-def qa_problems(verdict):
-    """What is wrong with a qa.json read as JSON: one line per fault, each naming its field; [] for a valid verdict. The
-    findings are at most QA_MAX_FINDINGS, ordered by severity, and each carries an oracle, its steps and two reproductions,
-    or one reproduction and a ticket of its own. The cost a provider did not report is the word "unknown", never a number."""
+def qa_problems(verdict, scope=None):
+    """What is wrong with a qa.json read as JSON: one line per fault, each naming its field and never quoting the text it
+    refuses; [] for a valid verdict. The findings are at most QA_MAX_FINDINGS, ordered by severity, and each carries an oracle,
+    its steps and two reproductions, or one reproduction and a ticket of its own; its story is one of the `scope` (a list of IDs)
+    where that is given, its fingerprint four plain parts, every text one line. The cost a provider did not report is the word
+    "unknown", never a number."""
     if not isinstance(verdict, dict):
         return ["qa.json is not a JSON object"]
     problems = ["qa.json lacks " + key for key in QA_FIELDS if key not in verdict]
     if "env" in verdict:
         problems += qa_choice("env", verdict["env"], QA_ENVS)
-    if "base_url" in verdict and not filled_text(verdict["base_url"]):
-        problems.append("base_url is empty")
+    if "base_url" in verdict:
+        problems += qa_line_problems("base_url", verdict["base_url"])
     if "sha" in verdict and not (isinstance(verdict["sha"], dict) and verdict["sha"] and all(map(filled_text, verdict["sha"].values()))):
         problems.append("sha must name the commit of at least one repo")
-    if "unproven" in verdict and not (isinstance(verdict["unproven"], list) and all(map(filled_text, verdict["unproven"]))):
-        problems.append("unproven must be a list of texts")
+    if "unproven" in verdict:
+        problems += qa_lines_problems("unproven", verdict["unproven"], least=0)
     if "budget" in verdict:
         problems += qa_budget_problems(verdict["budget"])
     stories = verdict.get("stories", [])
     if not isinstance(stories, list):
         problems.append("stories is not a list")
     for n, story in enumerate(stories if isinstance(stories, list) else []):
-        if not (isinstance(story, dict) and filled_text(story.get("id"))):
-            problems.append("stories[%d].id is missing" % n)
+        problems += qa_story_problems("stories[%d].id" % n, story.get("id") if isinstance(story, dict) else None, scope)
         problems += qa_choice("stories[%d].result" % n, story.get("result") if isinstance(story, dict) else None, QA_RESULTS)
     findings = verdict.get("findings", [])
     if not isinstance(findings, list):
@@ -1424,7 +1459,7 @@ def qa_problems(verdict):
     if len(findings) > QA_MAX_FINDINGS:
         problems.append("findings holds %d entries, at most %d" % (len(findings), QA_MAX_FINDINGS))
     for n, finding in enumerate(findings):
-        problems += qa_finding_problems(n, finding)
+        problems += qa_finding_problems(n, finding, scope)
     ranks = [QA_SEVERITIES.index(f["severity"]) for f in findings if isinstance(f, dict) and f.get("severity") in QA_SEVERITIES]
     if ranks != sorted(ranks):
         problems.append("findings are not ordered %s" % ", ".join(QA_SEVERITIES))
@@ -4801,32 +4836,55 @@ def origin_proxy(origins):
         server.server_close()
 
 
-def write_qa_mcp(folder, origins, port):
-    """The only MCP server of the session: the browser, with the allowed origins as its own option and the proxy of the script
-    in front. Playwright sends loopback through a proxy by itself (its source, chromium.ts, shouldProxyLoopback)."""
-    args = list(QA_BROWSER[1:]) + ["--isolated", "--allowed-origins", ";".join(origins), "--proxy-server", "http://127.0.0.1:%d" % port]
-    path = os.path.join(folder, "qa-mcp.json")
+def download(url):
+    with urllib.request.urlopen(url, timeout=60) as answer:
+        return answer.read(32 * 1024 * 1024)
+
+
+def axe_script(tarball, integrity):
+    """axe.min.js of the pinned axe-core package (MPL-2.0), taken from the tarball of the npm registry once its sha512 is the one
+    pinned in the script; any other bytes are exit 4. The browser loads the file into every page before the page's own scripts."""
+    if "sha512-" + base64.b64encode(hashlib.sha512(tarball).digest()).decode() != integrity:
+        die("axe-core: the package downloaded is not the pinned one (%s)" % integrity, 4)
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as archive:
+        return archive.extractfile("package/axe.min.js").read().decode("utf-8")
+
+
+def write_qa_mcp(control, origins, port, axe):
+    """The only MCP server of the session: the browser, with the allowed origins as its own option, the proxy of the script in
+    front and axe-core as an init script of every page. Playwright sends loopback through a proxy by itself (its source,
+    chromium.ts, shouldProxyLoopback), and refuses file: addresses and files outside its workspace unless told otherwise."""
+    script = os.path.join(control, "axe.min.js")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(axe)
+    args = list(QA_BROWSER[1:]) + ["--isolated", "--allowed-origins", ";".join(origins), "--proxy-server", "http://127.0.0.1:%d" % port,
+                                   "--init-script", script]
+    path = os.path.join(control, "qa-mcp.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"mcpServers": {"browser": {"command": QA_BROWSER[0], "args": args}}}, f, indent=2)
     return path
 
 
 class QaSessions(Sessions):
-    """The session of the role `qa`: its own working folder, no project folder, only the browser as an MCP server, and the guard
-    on the shell, the file tools and the browser tool. It runs in a process group of its own, so that the end of the pass takes
-    the browser with it."""
+    """The session of the role `qa`: its own working folder, no project folder, only the browser as an MCP server. It has no shell
+    and no tool but the ones of QA_TOOLS: the command line names them (`--tools`, `--allowedTools`, `--disallowedTools`) and
+    denies the rest whatever permission mode the contract names (`dontAsk`), and the guard, hooked to every tool, refuses any
+    other again. The run of the session (its records, its settings, the browser's configuration) lies in the control folder,
+    which no tool of the session writes. It runs in a process group of its own, so that the end of the pass takes the browser
+    with it."""
 
     own_group = True
 
-    def __init__(self, folder, project, c, actions):
-        super().__init__(folder, project, folder, [{}], c)
-        self.env.update(AGENTIC_RUN_QA_DIR=folder, AGENTIC_RUN_QA_ACTIONS=str(actions))
+    def __init__(self, folder, control, project, c, actions):
+        super().__init__(folder, project, control, [{}], c)
+        self.env.update(AGENTIC_RUN_QA_DIR=folder, AGENTIC_RUN_QA_CONTROL=control, AGENTIC_RUN_QA_ACTIONS=str(actions))
 
     def claude_command(self, cli, prompt, agent, model, extra, effort):
         settings = session_settings(self.cfgs, self.c)
-        settings["hooks"]["PreToolUse"] += [{"matcher": m, "hooks": [{"type": "command", "command": GUARD}]} for m in QA_MATCHERS[1:]]
-        cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
-               self.c.get("permissions", "bypassPermissions"), "--output-format", "json", "--settings", json.dumps(settings),
+        settings["hooks"]["PreToolUse"] = [{"matcher": ".*", "hooks": [{"type": "command", "command": GUARD}]}]
+        cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode", "dontAsk", "--restricted",
+               "--disable-slash-commands", "--tools", ",".join(QA_BUILTIN_TOOLS), "--allowedTools", ",".join(QA_TOOLS),
+               "--disallowedTools", ",".join(QA_REFUSED_TOOLS), "--output-format", "json", "--settings", json.dumps(settings),
                "--strict-mcp-config", "--mcp-config", os.path.join(self.run, "qa-mcp.json")]
         return cmd + (["--effort", effort] if effort else [])
 
@@ -4848,11 +4906,11 @@ def run_until(proc, minutes):
                 return (*proc.communicate(), True)
 
 
-def qa_budget(sessions, folder, actions, started, ended):
+def qa_budget(sessions, control, actions, started, ended):
     """What the script observed of the session: the browser calls its guard counted (at most the ceiling), the elapsed time,
     and model, effort, tokens and cost of the session record. A cost nobody reported is "unknown", never zero."""
-    entry = read_jsonl(os.path.join(folder, "sessions.jsonl"))[-1]
-    calls = len(read_jsonl(os.path.join(folder, "actions.jsonl")) or [])
+    entry = read_jsonl(os.path.join(control, "sessions.jsonl"))[-1]
+    calls = len(read_jsonl(os.path.join(control, "actions.jsonl")) or [])
     cost = entry["usd"] if entry["usd"] is not None and not sessions.total.get("unreported_cost") else QA_UNKNOWN_COST
     return {"actions": min(calls, actions), "minutes": round((ended - started) / 60, 1), "usd": cost,
             "model": ",".join(entry["resolved"]) or entry["model"], "effort": entry["effort"], "tokens": entry["tokens"]}
@@ -4909,17 +4967,24 @@ def cmd_qa(a):
     actions, minutes = a.actions or default_actions, a.minutes or default_minutes
     shas = {name: git(os.path.normpath(os.path.join(project, cfg.get("path", "."))), "rev-parse", "HEAD")
             for name, cfg in c["repos"].items()}
+    try:
+        axe = axe_script(download(QA_AXE["url"]), QA_AXE["integrity"])
+    except OSError as error:
+        die("axe-core %s could not be fetched (%s); the pass needs it in every page" % (QA_AXE["version"], error), 4)
     runs = os.path.join(project, ".agentic-run", "qa")
-    folder = os.path.join(runs, scope)
-    if os.path.isdir(folder):
-        os.rename(folder, "%s-%s" % (folder, time.strftime("%Y%m%dT%H%M%S", time.gmtime(os.path.getmtime(folder)))))
+    old = [base for base in (runs, os.path.join(runs, ".control")) if os.path.isdir(os.path.join(base, scope))]
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(os.path.getmtime(os.path.join(old[0], scope)))) if old else ""
+    for base in old:
+        os.rename(os.path.join(base, scope), "%s-%s" % (os.path.join(base, scope), stamp))
+    folder, control = (os.path.join(base, scope) for base in (runs, os.path.join(runs, ".control")))
     os.makedirs(folder)
-    folder = os.path.realpath(folder)
+    os.makedirs(control)
+    folder, control = os.path.realpath(folder), os.path.realpath(control)
     prompt = qa_prompt(qa_brief(stories, ids, a.base_url, origins), actions, minutes, folder)
-    sessions = QaSessions(folder, project, c, actions)
+    sessions = QaSessions(folder, control, project, c, actions)
     started = time.time()
     with origin_proxy(origins) as port:
-        write_qa_mcp(folder, origins, port)
+        write_qa_mcp(control, origins, port, axe)
         proc = sessions.start(prompt, QA_AGENT, a.model, effort=a.effort or "", session_role="qa")
         try:
             out, err, over = run_until(proc, minutes)
@@ -4936,8 +5001,8 @@ def cmd_qa(a):
         die("qa.json is missing in %s%s" % (folder, " (the session was ended at the minute budget)" if over else ""), 4)
     if not isinstance(verdict, dict):
         die("qa.json is not JSON in %s" % folder, 4)
-    verdict.update(sha=shas, env=env, base_url=a.base_url, budget=qa_budget(sessions, folder, actions, started, proc.tr_end))
-    problems = qa_problems(verdict)
+    verdict.update(sha=shas, env=env, base_url=a.base_url, budget=qa_budget(sessions, control, actions, started, proc.tr_end))
+    problems = qa_problems(verdict, ids)
     if problems:
         die("\n".join("qa.json: " + problem for problem in problems), 4)
     earlier = earlier_findings(project, folder)
@@ -4980,7 +5045,8 @@ def qa_runs(project):
         verdict, folder = load_json(path), os.path.dirname(path)
         if not (isinstance(verdict, dict) and not qa_problems(verdict)):
             continue
-        started = ((read_jsonl(os.path.join(folder, "sessions.jsonl")) or [{}])[0].get("start") or "–")[:10]
+        control = os.path.join(os.path.dirname(folder), ".control", os.path.basename(folder))
+        started = ((read_jsonl(os.path.join(control, "sessions.jsonl")) or [{}])[0].get("start") or "–")[:10]
         budget, findings = verdict["budget"], verdict["findings"]
         lines.append("QA %s · %s · %s · %s min · %s · %s · %d became a ticket" % (
             os.path.basename(folder), started, budget["model"], budget["minutes"],
