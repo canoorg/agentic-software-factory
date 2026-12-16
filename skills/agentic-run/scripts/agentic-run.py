@@ -2267,6 +2267,7 @@ def run_refusals(project, c, t, model):
     if unknown:
         yield "Repo '%s' is not in the contract" % unknown[0], "", []
         return
+    yield from input_refusals(project, t)
     repos = ticket_repos(t, c, project)
     run = os.path.join(project, ".agentic-run", t["id"])
     old = [f for f in LEGACY_FILES if os.path.exists(os.path.join(run, f))]
@@ -2295,6 +2296,18 @@ def run_refusals(project, c, t, model):
             yield problem, "", []
     yield from forbidden_refusals(c, t.get("proof"), c.get("runner_hours"), *[cfg.get("check") for _, cfg, _ in repos],
                                   *[resource_command(c, name, "start") for name in lock_names(t, c)])
+
+
+def input_refusals(project, t):
+    """Every path of the header `inputs` must be a readable file or folder inside the project, the project itself too. The
+    hold lasts as long as the input is missing, so no record of it can outlive the repair or be lost in a restart."""
+    root = os.path.realpath(project)
+    for name in as_list(t.get("inputs", "")):
+        path = os.path.realpath(os.path.join(root, name))
+        if path != root and not path.startswith(root + os.sep):
+            yield "input %s is outside the project" % name, "input", [t["id"]]
+        elif not os.access(path, os.R_OK):
+            yield "input %s is not there" % name, "input", [t["id"]]
 
 
 def checkout_refusals(c, repos):
@@ -4460,18 +4473,6 @@ def credential_reasons(t, ctx):
             for where, command in ticket_commands(t, ctx.c) if reads_owner_credential(command)]
 
 
-def input_reasons(t, ctx):
-    """Every path of the header `inputs` must be a readable file or folder inside the project, the project itself too."""
-    reasons, root = [], os.path.realpath(ctx.project)
-    for name in as_list(t.get("inputs", "")):
-        path = os.path.realpath(os.path.join(root, name))
-        if path != root and not path.startswith(root + os.sep):
-            reasons.append("input %s is outside the project" % name)
-        elif not os.access(path, os.R_OK):
-            reasons.append("input %s is not there" % name)
-    return reasons
-
-
 def leftover_reasons(t, ctx):
     """Leftovers in leftovers.md of the ticket itself or of one of its deps: the master has not given them an owner."""
     if ctx.leftovers is None:
@@ -4546,7 +4547,7 @@ def admission_of(t, ctx):
     """(reasons, not declared) of one ticket; what an admitted ticket needs of pool hours and money is no longer left for
     the next ticket of the set."""
     reasons = start_reasons(t, ctx) + repo_reasons(t, ctx) + authority_reasons(t, ctx) + credential_reasons(t, ctx)
-    reasons += input_reasons(t, ctx) + leftover_reasons(t, ctx) + probe_reasons(t, ctx)
+    reasons += leftover_reasons(t, ctx) + probe_reasons(t, ctx)
     supply, undeclared, needs = supply_reasons(t, ctx)
     reasons += supply
     if not reasons:

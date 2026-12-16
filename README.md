@@ -113,7 +113,7 @@ The `.gitignore` is a whitelist: a file is tracked only when it names it. Everyt
 | | Global | Project |
 |---|---|---|
 | File | `~/.claude/agentic-run.defaults.json` | `<project>/.claude/agentic-run.json` |
-| Holds | `tools`, `services`, `main_branch`, `parallel`, `forbidden`, `preflight`, `checklists`, `providers`, `models`, `budget_usd`, `overrun_factor` (first values of a trial) | `tickets`, `decisions`, `repos` (`path`, `check`, `checklist`, `push_url`), optionally `main_branch`, `resource_commands`, `proof_setup`, `runner_hours` and `usd_left` (read by `ar admit`) |
+| Holds | `tools`, `services`, `main_branch`, `parallel`, `forbidden`, `preflight`, `checklists`, `providers`, `models`, `budget_usd`, `overrun_factor` (first values of a trial) | `tickets`, `decisions`, `repos` (`path`, `check`, `checklist`, `push_url`), optionally `main_branch`, `resource_commands`, `proof_setup`, `runner_hours` and `usd_left` (read by `ar admit`), `forecast_reference` (named once by the forecast of `ar report`) |
 
 The project contract wins; a default applies where the project leaves the key out, except `tools` (union), `services` (merged by name, project wins) and `checklists` (filled per repo). Formats: [`skills/agentic-run/agentic-ticket-format.md`](skills/agentic-run/agentic-ticket-format.md).
 
@@ -123,10 +123,11 @@ The repos of one ticket merge in the order of the contract key `merge_order`. A 
 
 ## Tests
 
-`test_mixed_run.py`, `test_codex_run.py` and `test_codex_safety.py` cover the Codex sessions and tickets of mixed providers; CI runs them without model access. `prove_codex_cli.py` additionally needs the pinned CLI on PATH.
+`test_mixed_run.py`, `test_codex_run.py` and `test_codex_safety.py` cover the Codex sessions and tickets of mixed providers; CI runs them without model access. `test_factory_recovery.py` is a simulation on two disposable projects with fake sessions: a missing input holds its ticket in `admit` and `start` across a restart while the other project passes, one run continues after the repair, and `ar report --evidence` binds the result to both verdicts and refuses a swapped one. `prove_codex_cli.py` additionally needs the pinned CLI on PATH.
 
 ```
 python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
+python3 ~/.claude/skills/agentic-run/scripts/test_factory_recovery.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
 python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
 python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
