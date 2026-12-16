@@ -2333,13 +2333,14 @@ def start_ticket(a, ctx):
             AGAIN.format(round=round_no, problems="\n".join("- " + p for p in problems), **ptr)
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
-        work = wt_repos
-        drop_old_work(run, wt_repos)
-        if session_provider(c, worker)[0] == "codex":
+        work, own_checkouts = wt_repos, session_provider(c, worker)[0] == "codex"
+        if own_checkouts:
             unsaved = [name for name, _, path in wt_repos if dirty(path, project, c)]
             if unsaved:
                 die("Uncommitted changes in %s: a Codex worker starts from the commit and would not see them. Commit "
                     "them, or drop them when a run was killed while it took over a commit" % ", ".join(unsaved), 4, "repo-state", unsaved)
+        drop_old_work(run, wt_repos)
+        if own_checkouts:
             work = work_checkouts(run, wt_repos)
             for (_, _, wt), (_, _, own) in zip(wt_repos, work):
                 prompt = prompt.replace(wt, own)
