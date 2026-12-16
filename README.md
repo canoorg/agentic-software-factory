@@ -18,7 +18,7 @@ The author's choices, needed only by projects that use them:
 - **`agentic-run.defaults.json`:** `tools` holds only what every project needs (`git`, `jq`) and `services` is empty; a project names its own stack under `tools` and `services` of its contract (`.claude/agentic-run.json`). The `forbidden` guard patterns fit a Kubernetes, Terraform and Google Cloud project; a different stack edits that list in its own copy.
 - **`rtk`**, a token-saving CLI proxy: `CLAUDE.md` imports `RTK.md`. Without `rtk` the text is loaded and changes nothing; delete the line `@RTK.md` if you do not want it.
 
-The tests and a secret scan of the whole history (gitleaks, allow file `.gitleaks.toml`, one reason per entry) run by themselves on every push and pull request; the run is seen under the Actions tab of `canoorg/agentic-software-factory` on GitHub.
+The tests and a secret scan of the whole history (gitleaks, allow file `.gitleaks.toml`, one reason per entry) run by themselves: on GitLab, the source of truth, `.gitlab-ci.yml` runs them on every branch; on GitHub, the mirror, `.github/workflows/tests.yml` runs the same suites on every push and pull request. A test keeps both lists equal and fails when a test file is in neither. The pipeline asks for runners with the tag in `RUNNER_TAG` (`gcp`, the owner's group); a copy of the repo on another GitLab sets the CI/CD variable `RUNNER_TAG` of its project to the tag of its own runner. It needs no credential and includes nothing of another project, so a copy is tested as it is.
 
 ## Providers
 
@@ -104,7 +104,7 @@ Not in this repo. `checklists` in `agentic-run.defaults.json` names plugins and 
 
 ## Contributing
 
-GitHub is the source of truth of this repo: `canoorg/agentic-software-factory`. A contribution is a pull request on GitHub. Who may open one is limited by GitHub's interaction limit, which the owner renews when it expires. The limit lapses by itself (GitHub allows 24 hours to 6 months): when it expires and is not renewed, anyone with a GitHub account can open pull requests again. The end date is recorded in the restart document of the platform repo (`docs/restart.md`).
+GitLab is the source of truth of this repo: `https://gitlab.com/canoorg/agentic-software-factory` (private). GitHub holds its public mirror: `https://github.com/canoorg/agentic-software-factory`, which only the owner pushes. A contribution is a pull request on the mirror; nobody merges there, the owner takes it over to GitLab by hand. Who may open one is limited by GitHub's interaction limit, which the owner renews when it expires. The limit lapses by itself (GitHub allows 24 hours to 6 months): when it expires and is not renewed, anyone with a GitHub account can open pull requests again. The end date is recorded in the restart document of the platform repo (`docs/restart.md`).
 
 ## Machine-local, never in the repo
 
@@ -151,11 +151,21 @@ Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs th
 
 A commit on the default branch of this repo reaches every subscribed machine without a person. The subscribers are the contributors of the repo; there is no list to maintain. The rollout is fire and forget: nobody confirms it and nobody waits for it, and a failure shows a notification on the machine and holds nothing up. The master pushes the default branch only after he read the merged diff.
 
-`pull_setup.py` is the pull job of a machine. Every 15 minutes and at login it fetches `origin` of `~/.claude` and fast-forwards the branch that is `origin`'s default branch to the fetched head, only when all hold: GitHub's run of `.github/workflows/tests.yml` for that commit ended `success` (read from the public API without a token, 30 seconds at most); no tracked file of `~/.claude` is changed; no `agentic-run.py start` process runs; the head is a fast-forward of the local branch; the repo's own git config (not the user's global one) defines no filter and no http extraheader. No hook, fsmonitor or filter of the repo runs for its git calls, and no `~/.netrc`, header, askpass or credential helper of the user reaches a remote. Every pull, refusal, deferral and failure writes one line (time, outcome, commit, reason) to `~/.claude/state/pull-setup.log`; a refusal or failure also shows a notification and leaves commit and tree as they were. A start that runs or a run still going is deferred without a notification: the next tick tries again.
+`pull_setup.py` is the pull job of a machine. Every 15 minutes and at login it fetches `origin` of `~/.claude` and fast-forwards the branch that is `origin`'s default branch to the fetched head, only when all hold: the tests of that commit passed where `origin` is (below); no tracked file of `~/.claude` is changed; no `agentic-run.py start` process runs; the head is a fast-forward of the local branch; the repo's own git config (not the user's global one) defines no filter and no http extraheader. No hook, fsmonitor or filter of the repo runs for its git calls, and no `~/.netrc`, header, askpass or credential helper of the user reaches a remote. Every pull, refusal, deferral and failure writes one line (time, outcome, commit, reason) to `~/.claude/state/pull-setup.log`; a refusal or failure also shows a notification and leaves commit and tree as they were. A start that runs or a pipeline still going is deferred without a notification: the next tick tries again.
 
-A subscriber receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `PRINCIPLES.md`, and code that then runs with his rights. `origin` of `~/.claude` must be the `https://github.com/<owner>/<repo>` URL of the public repo (an SSH URL is refused, it would use the user's private key); no token is used or stored. Without a token GitHub allows 60 API calls an hour per address; a tick calls the API once, and only when `origin` has a head the machine does not have, so the job (4 ticks an hour) stays far under the limit.
+A subscriber receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `PRINCIPLES.md`, and code that then runs with his rights. A machine subscribes to one of the two places by the `origin` of `~/.claude`; an SSH URL is refused, it would use the user's private key:
 
-Subscribe: `cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.pull-setup.plist ~/Library/LaunchAgents/` and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist`. Leave: `launchctl bootout gui/$(id -u)/agentic-software-factory.pull-setup`, then delete the copied plist.
+| | GitLab, the source of truth | GitHub, the mirror |
+|---|---|---|
+| Who | the owner and whoever he gives access to the private project | anyone |
+| `origin` | `git -C ~/.claude remote set-url origin https://gitlab.com/canoorg/agentic-software-factory.git` | `git -C ~/.claude remote set-url origin https://github.com/canoorg/agentic-software-factory.git` |
+| Pulled when | the newest pipeline of exactly that commit ended `success` | GitHub's run of `.github/workflows/tests.yml` for that commit ended `success` |
+| Token | the GitLab token (section "GitLab token"), read at each tick; without it nothing is fetched. `curl` gets it on standard input, git from a credential cache that took it on standard input, answers for `https://gitlab.com` alone and ends with the tick | none; without a token GitHub allows 60 API calls an hour per address, and a tick calls the API only when `origin` has a head the machine does not have |
+| Reaches the machine | as soon as the pipeline of the pushed commit is green | after the owner pushed the mirror |
+
+No pipeline yet, a failed and a canceled one are refused with a notification; a created, pending or running one is deferred. Each call to GitLab or GitHub ends after 30 seconds.
+
+Subscribe on macOS: `cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.pull-setup.plist ~/Library/LaunchAgents/` and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist`. Leave: `launchctl bootout gui/$(id -u)/agentic-software-factory.pull-setup`, then delete the copied plist.
 
 ## GitLab token
 
