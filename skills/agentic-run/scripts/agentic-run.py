@@ -125,6 +125,8 @@ AREAS = (("pipeline", re.compile(r"(^|/)\.gitlab-ci[^/]*\.ya?ml$|^\.gitlab/|^tem
          ("infra", re.compile(r"\.(tf|tfvars)$|\.tftest\.hcl$|(^|/)\.terraform\.lock\.hcl$")),
          ("db", re.compile(r"(^|/)(db|migrations?)/|\.sql$")))
 AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
+QA_AGENT = "agentic-qa"
+QA_MODES = ("off", "batch")
 PLUGINS_OF_EVERY_SESSION = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")
@@ -332,6 +334,8 @@ def load_contract(project):
         for other in [n for n in cfg.get("promoted_by", []) if not requests_merge(c["repos"][n])]:
             die("Repo %s is named in promoted_by of %s and does not carry \"merge\": \"request\": a promotion that follows "
                 "a push of the master is held by no merge lock" % (other, name), 4)
+    if c.setdefault("qa", "off") not in QA_MODES:
+        die("Contract key 'qa' must be %s, not %s" % (" or ".join(json.dumps(m) for m in QA_MODES), json.dumps(c["qa"])), 4)
     c["lanes"] = dict(LANES, **c.get("lanes", {}))
     for name, cfg in c["repos"].items():
         if cfg.get("checklist") == "kern":
@@ -1191,7 +1195,7 @@ def cmd_check(a):
     providers = c.get("providers") or {"claude": {"cli": "claude"}}
     installed = [name for name in sorted(providers) if shutil.which(providers[name].get("cli", ""))]
     row(bool(installed), "CLI of a provider", "installed: " + (", ".join(installed) or "none of " + ", ".join(sorted(providers))))
-    for agent in AGENTS:
+    for agent in AGENTS + (QA_AGENT,) * (c["qa"] == "batch"):
         row(os.path.isfile(os.path.join(HOME, ".claude", "agents", agent + ".md")), "Agent " + agent)
     row(len(load_tickets(project, c)) > 0, "Tickets readable")
     refuse_forbidden(c, *[d.get(k) for d in c.get("services", []) for k in ("check", "start")])
@@ -1302,6 +1306,115 @@ def verdict_lists(rev, acc, wanted):
         problems.append("Acceptance invalid: %d criteria for the %d list item(s) under **Acceptance:** of the ticket"
                         % (len(crit), wanted))
     return problems, findings or [], crit or []
+
+
+QA_ENVS = ("stack", "test", "prod")
+QA_RESULTS = ("pass", "fail", "skipped")
+QA_CLASSES = ("journey", "truth", "state", "timing", "a11y", "usability", "contract", "data")
+QA_SEVERITIES = ("blocker", "major", "minor", "owner")
+QA_BECOMES = ("test", "ticket", "owner", "record")
+QA_MAX_FINDINGS = 10
+QA_FIELDS = ("sha", "env", "base_url", "stories", "findings", "budget", "unproven")
+QA_FINDING_FIELDS = ("id", "severity", "class", "story", "steps", "expected", "actual", "oracle", "evidence", "reproduced",
+                     "fingerprint", "duplicate_of", "becomes")
+QA_FINDING_TEXT = ("id", "story", "expected", "actual", "oracle", "fingerprint")
+QA_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+QA_UNKNOWN_COST = "unknown"
+QA_TASK_PARTS = ("stories", "expected", "targets")
+
+
+def qa_count(value):
+    return type(value) is int and value >= 0
+
+
+def qa_number(value):
+    return type(value) in (int, float) and value >= 0
+
+
+def qa_list_of_text(value):
+    return isinstance(value, list) and bool(value) and all(map(filled_text, value))
+
+
+def qa_choice(where, value, allowed):
+    return [] if value in allowed else ["%s %s is not one of %s" % (where, json.dumps(value), ", ".join(allowed))]
+
+
+QA_BUDGET = {"actions": qa_count, "minutes": qa_number, "model": filled_text, "effort": filled_text,
+             "usd": lambda v: qa_number(v) or v == QA_UNKNOWN_COST,
+             "tokens": lambda v: isinstance(v, dict) and set(v) == set(QA_TOKENS) and all(map(qa_count, v.values()))}
+
+
+def qa_budget_problems(budget):
+    if not isinstance(budget, dict):
+        return ["budget is not an object"]
+    return ["budget.%s is missing or invalid" % key for key, valid in QA_BUDGET.items() if key not in budget or not valid(budget[key])]
+
+
+def qa_finding_problems(n, f):
+    where = "findings[%d]" % n
+    if not isinstance(f, dict):
+        return [where + " is not an object"]
+    problems = [where + ".%s is missing" % key for key in QA_FINDING_FIELDS if key not in f]
+    for key in QA_FINDING_TEXT:
+        if key in f and not filled_text(f[key]):
+            problems.append(where + ".%s is empty" % key)
+    for key in ("steps", "evidence"):
+        if key in f and not qa_list_of_text(f[key]):
+            problems.append(where + ".%s must be a list with at least one entry" % key)
+    if "duplicate_of" in f and f["duplicate_of"] is not None and not filled_text(f["duplicate_of"]):
+        problems.append(where + ".duplicate_of must be null or the id of a finding")
+    for key, allowed in (("severity", QA_SEVERITIES), ("class", QA_CLASSES), ("becomes", QA_BECOMES)):
+        if key in f:
+            problems += qa_choice(where + "." + key, f[key], allowed)
+    if "reproduced" in f and not (type(f["reproduced"]) is int and f["reproduced"] in (1, 2)):
+        problems.append(where + ".reproduced must be 1 or 2")
+    elif f.get("reproduced") == 1 and f.get("becomes") in QA_BECOMES and f["becomes"] != "ticket":
+        problems.append(where + ".becomes must be \"ticket\" when reproduced is 1: a finding seen once is a race")
+    return problems
+
+
+def qa_problems(verdict):
+    """What is wrong with a qa.json read as JSON: one line per fault, each naming its field; [] for a valid verdict. The
+    findings are at most QA_MAX_FINDINGS, ordered by severity, and each carries an oracle, its steps and two reproductions,
+    or one reproduction and a ticket of its own. The cost a provider did not report is the word "unknown", never a number."""
+    if not isinstance(verdict, dict):
+        return ["qa.json is not a JSON object"]
+    problems = ["qa.json lacks " + key for key in QA_FIELDS if key not in verdict]
+    if "env" in verdict:
+        problems += qa_choice("env", verdict["env"], QA_ENVS)
+    if "base_url" in verdict and not filled_text(verdict["base_url"]):
+        problems.append("base_url is empty")
+    if "sha" in verdict and not (isinstance(verdict["sha"], dict) and verdict["sha"] and all(map(filled_text, verdict["sha"].values()))):
+        problems.append("sha must name the commit of at least one repo")
+    if "unproven" in verdict and not (isinstance(verdict["unproven"], list) and all(map(filled_text, verdict["unproven"]))):
+        problems.append("unproven must be a list of texts")
+    if "budget" in verdict:
+        problems += qa_budget_problems(verdict["budget"])
+    stories = verdict.get("stories", [])
+    if not isinstance(stories, list):
+        problems.append("stories is not a list")
+    for n, story in enumerate(stories if isinstance(stories, list) else []):
+        if not (isinstance(story, dict) and filled_text(story.get("id"))):
+            problems.append("stories[%d].id is missing" % n)
+        problems += qa_choice("stories[%d].result" % n, story.get("result") if isinstance(story, dict) else None, QA_RESULTS)
+    findings = verdict.get("findings", [])
+    if not isinstance(findings, list):
+        return problems + ["findings is not a list"]
+    if len(findings) > QA_MAX_FINDINGS:
+        problems.append("findings holds %d entries, at most %d" % (len(findings), QA_MAX_FINDINGS))
+    for n, finding in enumerate(findings):
+        problems += qa_finding_problems(n, finding)
+    ranks = [QA_SEVERITIES.index(f["severity"]) for f in findings if isinstance(f, dict) and f.get("severity") in QA_SEVERITIES]
+    if ranks != sorted(ranks):
+        problems.append("findings are not ordered %s" % ", ".join(QA_SEVERITIES))
+    return problems
+
+
+def qa_task_problems(task, canary):
+    """What is wrong with the task a blind QA role is handed, a dict of parts: only QA_TASK_PARTS, and none of them holds the
+    synthetic canary that was planted in the spec, the source, the ticket titles, the history and the earlier evidence."""
+    return (["task part '%s' is not one of %s" % (k, ", ".join(QA_TASK_PARTS)) for k in task if k not in QA_TASK_PARTS]
+            + ["task part '%s' holds the canary" % k for k, text in task.items() if k in QA_TASK_PARTS and canary in text])
 
 
 def gate(repos, rev, acc, project, c, wanted):

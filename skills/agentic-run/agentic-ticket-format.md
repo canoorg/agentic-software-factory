@@ -160,6 +160,7 @@ Models by effort, for every role the brief does not name:
 - `long_proofs` (optional, list of command strings, default empty, read from the project contract only): a row of `proofs.md` whose command is listed here, character for character, runs only with `ar proofs --long`. Without the flag it is reported as `SKIPPED` and stays in the list.
 - `runner_hours` (optional, a command, default absent): prints the runner hours left. `start` runs it once at each start of a run (after the refusals, 60 seconds at most, held against `forbidden` like the other commands of the contract), takes the first number of its output and appends `{"time", "hours"}` to `runner_hours` in `status.json`. A command that fails or prints no number is one line on standard error and records nothing. Without the key nothing is recorded (measure 9).
 - `rules` (path to project rules) is optional; without the file the sessions read the `AGENTS.md` of the project.
+- `qa` (optional, `"off"` or `"batch"`, default `"off"`, read from the project contract only): `batch` is one QA pass per milestone, see "QA verdict `qa.json`"; with it `ar check` asks for the agent file `agentic-qa.md`. Any other value, `"ticket"` included, ends the load of the contract with exit 4 and a line naming `"off"` and `"batch"`.
 
 ## Ticket status
 
@@ -248,6 +249,36 @@ A red pipeline gate gets a fix ticket the same way, with the red pipeline in the
 A fix ticket created after 2026-12-08 carries the header field `found` (see Ticket); the lint asks for it.
 
 For every red proof of the proof round the master creates a ticket: ID with the prefix of the original ticket and the next free number, `deps` on the original ticket, `effort: S` or `M`, `check` set to the red command and `proof` empty (if the red command is a cluster proof, it cannot turn green from a worktree: then `check` set to the check command of the repo and the red command as `proof`), Why names the original ticket and the red output in one sentence, acceptance: "`<command>` is green against `main`". No ticket is reopened for this.
+
+## QA verdict `qa.json`
+
+The verdict of the QA role `agentic-qa` (`agents/agentic-qa.md`): one pass over a scope of user stories against a running system, written by the QA session into the folder its task names. The role runs on any provider the installation lists. A function of the script, `qa_problems`, refuses a verdict with one line per fault, each naming its field. The task handed to the role holds only the parts `stories`, `expected` and `targets`; `qa_task_problems` refuses any other part and any part that holds a synthetic canary planted in the spec, the source, ticket titles, history or earlier evidence.
+
+```json
+{"sha": {"<repo>": "<commit>"}, "env": "stack", "base_url": "http://localhost:8080",
+ "stories": [{"id": "S-01", "result": "pass"}],
+ "findings": [{"id": "F-1", "severity": "blocker", "class": "journey", "story": "S-01", "steps": ["…"], "expected": "…", "actual": "…",
+               "oracle": "…", "evidence": ["evidence/F-1.png"], "reproduced": 2, "fingerprint": "journey|/|visitor|wake-button",
+               "duplicate_of": null, "becomes": "ticket"}],
+ "budget": {"actions": 40, "minutes": 12.5, "usd": 1.25, "model": "…", "effort": "high",
+            "tokens": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}},
+ "unproven": ["…"]}
+```
+
+- Top level, all required: `sha` (per repo the commit the system was built from), `env` (`stack`, `test` or `prod`), `base_url`, `stories` (`id` and `result`: `pass`, `fail` or `skipped`), `findings`, `budget`, `unproven` (what the pass did not reach; an unvisited path is named here).
+- A finding has `id`, `severity`, `class`, `story`, `steps` (a list, never empty), `expected`, `actual`, `oracle` (a line of a story or of the spec, a value from the API module, a promised number; never the site's own mock, replay or state store), `evidence` (a list of files, never empty), `reproduced`, `fingerprint` (class, page, role and name of the element), `duplicate_of` (the `id` of the finding it repeats, else null) and `becomes` (`test`, `ticket`, `owner` or `record`). `class` is `journey`, `truth`, `state`, `timing`, `a11y`, `usability`, `contract` or `data`.
+- `reproduced` is 1 or 2: two of two reproductions in a fresh browser context. A finding seen once is a race, so with `reproduced` 1 `becomes` is `ticket` and nothing else.
+- At most ten findings, ordered `blocker`, `major`, `minor`, `owner`.
+- `budget` is the measured spend of the session: `actions`, `minutes` (elapsed), `model`, `effort`, `tokens` (the four counters of `sessions.jsonl`: `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`) and `usd`. The cost is a number, or the word `unknown` where the provider reported none: never `0` for a cost nobody reported.
+
+Severity, and what the master does with it at the pass of the close:
+
+- `blocker` (a story's journey is broken; a shown state or value is false; data is left behind; axe `critical` on a journey): the close does not pass. Revert first where a merge caused it, then a fix ticket.
+- `major` (a missing error, slow or empty state; a promised time broken; axe `serious`; an earlier story red): a fix ticket before the next merge in that repo.
+- `minor` (a heuristic finding without a broken story; wording): a ticket, or one line in the record saying why it stays, never an open list.
+- `owner` (content, flow, what a visitor should see): the owner's list, answered line by line; it never blocks.
+
+Rule of O9: a `minor` about labels, error texts or the focus order that changes no story becomes a fix ticket the master decides without the owner's list.
 
 ## Run folder `.agentic-run/<ID>/`
 
