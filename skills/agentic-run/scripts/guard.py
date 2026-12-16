@@ -287,6 +287,7 @@ QA_BROWSER_TOOLS = ("click", "console_messages", "emulate_media", "evaluate", "f
 QA_TOOLS = QA_BUILTIN_TOOLS + tuple(QA_BROWSER_PREFIX + name for name in QA_BROWSER_TOOLS)
 QA_REFUSED_TOOLS = ("Bash", "WebFetch", "WebSearch", "Agent", "Task", "Edit", "MultiEdit", "NotebookEdit", "Skill") + tuple(
     QA_BROWSER_PREFIX + name for name in ("run_code_unsafe", "file_upload", "drop", "drag", "close"))
+QA_FILE_PATTERN = re.compile(r"(?!/)(?!.*\.\.)[\w.*?/-]*", re.ASCII)
 
 
 def qa_git_refusal(command):
@@ -300,10 +301,6 @@ def qa_git_refusal(command):
 def inside(folder, path):
     """True when the path, resolved from the folder, links followed, lies in it. A path that starts with ~ is none."""
     return not path.startswith("~") and os.path.commonpath([folder, os.path.realpath(os.path.join(folder, path))]) == folder
-
-
-def pattern_leaves(pattern):
-    return os.path.isabs(pattern) or pattern.startswith("~") or ".." in pattern
 
 
 def qa_refusal(tool, tool_input, command, environ=os.environ):
@@ -322,8 +319,8 @@ def qa_refusal(tool, tool_input, command, environ=os.environ):
     if tool == "Read" and not inside(folder, tool_input["file_path"]):
         return "a QA session reads only inside %s" % folder
     searched = {"Glob": "pattern", "Grep": "glob"}
-    if tool in searched and (not inside(folder, tool_input.get("path", "")) or pattern_leaves(tool_input.get(searched[tool], ""))):
-        return "a QA session reads only inside %s" % folder
+    if tool in searched and not (inside(folder, tool_input.get("path", "")) and QA_FILE_PATTERN.fullmatch(tool_input.get(searched[tool], ""))):
+        return "a QA session reads only inside %s, with a relative file pattern of letters, digits and _ . * ? / -" % folder
     if tool.startswith(QA_BROWSER_PREFIX):
         log = os.path.join(control, "actions.jsonl")
         with open(log, "a", encoding="utf-8") as f:

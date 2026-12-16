@@ -7956,6 +7956,9 @@ class QaGuard(unittest.TestCase):
         self.refused("Glob", {"pattern": "/Users/*/.ssh/*"})
         self.refused("Glob", {"pattern": "../../*"})
         self.refused("Glob", {"pattern": "~/*"})
+        for pattern in ("{/etc,x}/*", "{a,/etc/passwd}", ".{.,x}/.{.,x}/*", "[.][.]/*", "\\.\\./*", "x /etc/*", "x,/etc/*", "@(/etc)/*", "a\n/etc/*"):
+            self.refused("Glob", {"pattern": pattern})
+            self.refused("Grep", {"pattern": "password", "glob": pattern})
         self.allowed("Glob", {"pattern": "evidence/*.png", "path": self.folder})
         self.allowed("Grep", {"pattern": "x", "path": "evidence", "glob": "*.json"})
 
