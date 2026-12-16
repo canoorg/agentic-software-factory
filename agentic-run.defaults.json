@@ -9,11 +9,6 @@
     "claude": {
       "cli": "claude",
       "session": "claude -p <task> --agent <agent> --model <model> [--effort <level>]"
-    },
-    "codex": {
-      "cli": "codex",
-      "session": "codex exec --json --ephemeral --model <model> <role instructions and task>",
-      "reads": ["~/.nvm/versions", "~/.sdkman/candidates", "~/.m2/repository"]
     }
   },
   "models": {
@@ -36,21 +31,6 @@
       "provider": "claude",
       "cost": 4,
       "for": "the hardest reasoning, and the step up after opus failed on the work itself"
-    },
-    "gpt-6-luna": {
-      "provider": "codex",
-      "cost": 1,
-      "for": "small, mechanical checks; every Codex role needs an effort level in the brief"
-    },
-    "gpt-6.2-sol": {
-      "provider": "codex",
-      "cost": 2,
-      "for": "implementation and acceptance checks; every Codex role needs an effort level in the brief"
-    },
-    "gpt-6.2-astra": {
-      "provider": "codex",
-      "cost": 3,
-      "for": "review and complex implementation; every Codex role needs an effort level in the brief"
     }
   },
   "checklists": {

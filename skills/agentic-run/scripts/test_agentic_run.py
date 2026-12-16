@@ -653,6 +653,18 @@ class Record(Case):
         ar.record(self.p, c, "A-1", "open")
         self.assertEqual(git(self.p, "status", "--porcelain"), "M docs/workflow/decisions.md\n?? other.txt")
 
+    def test_a_named_file_that_became_a_folder_is_not_committed_with_what_it_holds(self):
+        self.contract()
+        self.git_project()
+        inbox = os.path.join(self.p, "docs", "workflow", "decisions.md")
+        os.remove(inbox)
+        write(os.path.join(inbox, "planted.md"), "nobody named me\n")
+        head = git(self.p, "rev-parse", "main")
+        out, err, code = run(ar.commit_files, self.p, "main", ["docs/workflow/decisions.md"], "agentic-run: bookkeeping")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("docs/workflow/decisions.md/planted.md was not named", err)
+        self.assertEqual(git(self.p, "rev-parse", "main"), head)
+
     def test_cmd_record(self):
         self.contract()
         self.ticket("A-1")
@@ -2187,8 +2199,8 @@ class Start(Case):
         self.assertEqual([(s["role"], s["round"], s["model"]) for s in sessions], [
             ("worker", 1, "sonnet"), ("acceptance", 1, "haiku"), ("review", 1, "sonnet"),
             ("worker", 2, "sonnet"), ("review", 2, "sonnet")])
-        self.assertEqual(sorted(sessions[0]), ["effort", "end", "error", "id", "message", "model", "resolved", "role", "round",
-                                               "session", "start", "tokens", "turns", "usd"])
+        self.assertEqual(sorted(sessions[0]), ["effective", "effort", "end", "error", "id", "message", "model", "provider",
+                                               "resolved", "role", "round", "session", "start", "tokens", "turns", "usd"])
         raw = [json.loads(l) for l in read(os.path.join(self.run_dir, "sessions-raw.jsonl")).splitlines()]
         self.assertEqual([(r["role"], r["round"], r["end"]) for r in raw], [(s["role"], s["round"], s["end"]) for s in sessions])
         self.assertEqual(raw[0]["result"], {"is_error": False, "num_turns": 2, "total_cost_usd": 0.5, "session_id": "s",
@@ -2504,7 +2516,7 @@ class Start(Case):
     def listed(self, **models):
         claude = {"provider": "claude", "cost": 1, "for": "x"}
         write(self.defaults, json.dumps({
-            "providers": {"claude": {"cli": "claude"}, "codex": {"cli": "codex-not-installed"}, "other": {"cli": "git"}},
+            "providers": {"claude": {"cli": "claude"}, "second": {"cli": "second-not-installed"}, "other": {"cli": "git"}},
             "models": {name: claude if entry is None else entry for name, entry in models.items()}}))
 
     def test_every_model_of_a_run_is_listed_with_an_installed_provider(self):
@@ -2514,7 +2526,7 @@ class Start(Case):
         for models, text, words in (
                 (dict(sonnet=None, haiku=None), "Model: gpt-6.2-sol\n", ["'gpt-6.2-sol'", "not listed", self.defaults]),
                 (dict(sonnet=None), "", ["'haiku'", "not listed"]),
-                (dict(sonnet=None, haiku=None, sol={"provider": "codex"}), "Model: sol\n", ["'sol'", "codex-not-installed", "not installed"]),
+                (dict(sonnet=None, haiku=None, x2={"provider": "second"}), "Model: x2\n", ["'x2'", "second-not-installed", "not installed"]),
                 (dict(sonnet=None, haiku=None, x1={"provider": "other"}), "Model: x1\n", ["'x1'", "'other'", "launch"]),
                 (dict(sonnet=None, haiku=None, x1={"provider": "nope"}), "Model: x1\n", ["'x1'", "'nope'", "providers"])):
             self.listed(**models)
@@ -7228,7 +7240,7 @@ class Records(Case):
     def test_the_format_file_describes_every_new_file_and_field(self):
         text = read(os.path.join(HERE, "..", "agentic-ticket-format.md"))
         for word in ("events.jsonl", "starts.jsonl", "commands.jsonl", "gitlab-reads.jsonl", "round1.patch", "`cause`", "`effort`",
-                     "`resolved`", "`pause_minutes`", "`pipelines`", "`runner_hours`", "`red_at`", "`fixed_at`", "`found`",
+                     "`resolved`", "`effective`", "`pause_minutes`", "`pipelines`", "`runner_hours`", "`red_at`", "`fixed_at`", "`found`",
                      "`findings`", "Measures", "recovered_after_seconds", "not recorded", "`judged_id`", "`forecast_reference`",
                      "--evidence", "Throughput", "Forecast", "## Evidence", "`judged_criteria`", "`nothing_to_merge`", "`id`"):
             self.assertIn(word, text)
@@ -7590,9 +7602,7 @@ SCAN_COMMAND = "gitleaks git --no-banner --redact --config .gitleaks.toml --exit
 RED_CASE_COMMAND = "python3 skills/agentic-run/scripts/test_agentic_run.py SecretScan"
 TEST_COMMANDS = ("python3 skills/agentic-run/scripts/test_agentic_run.py",
                  "python3 skills/agentic-run/scripts/test_rotate_token.py",
-                 "python3 skills/agentic-run/scripts/test_mixed_run.py",
-                 "python3 skills/agentic-run/scripts/test_codex_run.py",
-                 "python3 skills/agentic-run/scripts/test_codex_safety.py",
+                 "python3 skills/agentic-run/scripts/test_role_sessions.py",
                  "python3 skills/agentic-run/scripts/test_factory_recovery.py")
 
 
@@ -8267,7 +8277,7 @@ class QaCase(Case):
     def listed(self, **models):
         claude = {"provider": "claude", "cost": 1, "for": "x"}
         write(self.defaults, json.dumps({
-            "providers": {"claude": {"cli": "claude"}, "codex": {"cli": "git"}, "other": {"cli": "git"}},
+            "providers": {"claude": {"cli": "claude"}, "other": {"cli": "git"}},
             "models": {name: claude if entry is None else entry for name, entry in models.items()}}))
 
 
@@ -8307,12 +8317,11 @@ class QaStart(QaCase):
         self.listed(sonnet=None)
         self.assertEqual(self.qa("ok", verdict=clean_verdict())[2], 0)
 
-    def test_a_codex_model_exits_4_before_any_session_and_says_why(self):
-        self.listed(sol={"provider": "codex"})
-        err = self.refused(model="sol")
-        self.assertIn("'sol'", err)
-        self.assertIn("network", err)
-        self.assertIn("agentic-ticket-format.md", err)
+    def test_a_model_of_a_provider_the_script_cannot_launch_exits_4_before_any_session(self):
+        self.listed(x1={"provider": "other"})
+        err = self.refused(model="x1")
+        self.assertIn("'x1'", err)
+        self.assertIn("no session launch for provider 'other'", err)
 
     def test_the_contract_must_say_batch(self):
         self.contract(qa="off")
@@ -9294,8 +9303,8 @@ class QaTextsOfTheCommand(unittest.TestCase):
         for words in ("--base-url", "--hosts", "--model", "--env", "--effort", "--actions", "--minutes", "docs/stories.md",
                       ".agentic-run/qa/<scope>/", "qa.json", "qa-mcp.json", "actions.jsonl", "exit 0", "exit 3", "exit 4", "exit 5",
                       "150 actions and 90 minutes", "60 actions and 20 minutes", "duplicate_of", "owner inbox", "QA <scope>",
-                      "--proxy-server", "does not serve as a security boundary", "does not affect redirects", "Codex",
-                      "network", "not a sandbox", "unfinished", "a proof that the permission profile", "no shell", "dontAsk",
+                      "--proxy-server", "does not serve as a security boundary", "does not affect redirects",
+                      "network", "not a sandbox", "unfinished", "a proof that it opens the origins of `--hosts`", "no shell", "dontAsk",
                       "--tools", "--disallowedTools", "browser_run_code_unsafe", "--init-script", "axe-core", ".control/<scope>/",
                       "sha512", "What is a boundary now, and what is not", "What still is not a boundary", "one line of at most 500",
                       "four parts", "is a story of the scope", "ToolSearch", "--restricted"):
@@ -9307,7 +9316,7 @@ class QaTextsOfTheCommand(unittest.TestCase):
         for words in ("- unverified QA output:", "UNVERIFIED QA OUTPUT", "data from a page", "in its own words", "no proof that the site is good",
                       "--agents", "qa-playwright.json", "webrtc-ip-handling-policy", "accepted.json", "never hides a `blocker`",
                       "SIGTERM", "WebSockets", "`npx` resolves the pinned version, not a hash", "installed Google Chrome",
-                      "recorded in the changelog"):
+                      "the role file names no provider"):
             self.assertIn(words, section, words)
         self.assertNotRegex(read(QA_ROLE), r"on any provider|duplicate_of` to the id")
 
@@ -9321,7 +9330,7 @@ class QaTextsOfTheCommand(unittest.TestCase):
         for words in ("`ar qa`", "--base-url", "--hosts", "exit 3", "exit 4", ".agentic-run/qa/"):
             self.assertIn(words, text, words)
         self.assertNotIn("which MAN-66 adds", text)
-        self.assertIn("A Codex model is refused", text)
+        self.assertIn("A model of a provider the script cannot launch is refused", text)
 
     def test_the_role_leaves_sha_env_base_url_and_budget_to_the_script(self):
         text = read(os.path.join(HERE, "..", "..", "..", "agents", "agentic-qa.md"))
@@ -9473,7 +9482,7 @@ class Admission(Case):
         self.marks = os.path.join(self.root, "marks")
         os.makedirs(self.marks)
         launch = "#!/bin/sh\ntouch '%s/$(basename \"$0\")'\n" % self.marks
-        for name, body in (("security", KEYCHAIN), ("curl", CURL_TO_FAKE_GITLAB), ("claude", launch), ("codex", launch)):
+        for name, body in (("security", KEYCHAIN), ("curl", CURL_TO_FAKE_GITLAB), ("claude", launch)):
             fake = write(os.path.join(self.bin, name), body.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
             os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
         self.heads = {}
