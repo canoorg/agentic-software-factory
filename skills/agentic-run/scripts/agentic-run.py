@@ -6034,7 +6034,7 @@ def qa_runs(project):
 
 VIEW_WAITING = ("checked", WAITING_MERGE, WAITING, "waiting-for-owner", "blocked", "failed")
 VIEW_WAITS_FOR = {"checked": "master", WAITING_MERGE: "merge", WAITING: "pipeline", "waiting-for-owner": "owner"}
-VIEW_WHO = {"owner": "you", "master": "the master", "merge": "its merge request", "pipeline": "its pipeline"}
+VIEW_WHO = {"owner": "you", "merge": "merge request"}
 VIEW_LABEL = 9
 VIEW_CLEAR = "\x1b[H\x1b[2J"
 
@@ -6069,7 +6069,7 @@ def waiting_lines(project, ts, state):
         status = status_of(state, tid)
         if status in VIEW_WAITING or status == "open" and tid in state and state[tid][6].startswith("Session aborted"):
             who = waited_for(last_event(project, tid).get("waiting_for") or VIEW_WAITS_FOR.get(status, "master"))
-            rows.append((who != "you", "%s %s · waits for %s · %s" % (tid, status, who, state[tid][6])))
+            rows.append((who != "you", "%s %s · %s: %s" % (tid, status, who, state[tid][6])))
     return [line for _, line in sorted(rows, key=lambda row: row[0])]
 
 
@@ -6080,16 +6080,15 @@ def verdict_line(project):
         return "none recorded"
     run = os.path.dirname(max(paths, key=os.path.getmtime))
     acc, rev = (parsed(read_verdict(os.path.join(run, name))) or {} for name in VERDICTS)
-    parts = ["%s round %s" % (os.path.basename(run), rev.get("round", acc.get("round", "–"))),
-             datetime.datetime.fromtimestamp(max(map(os.path.getmtime, [p for p in paths if os.path.dirname(p) == run])))
-             .strftime("%Y-%m-%d %H:%M")]
+    parts = ["%s round %s" % (os.path.basename(run), rev.get("round", acc.get("round", "–")))]
     criteria = [k for k in acc.get("criteria", []) if isinstance(k, dict)] if isinstance(acc.get("criteria"), list) else []
     if acc:
         parts.append("acceptance %d of %d passed" % (sum(k.get("passed") is True for k in criteria), len(criteria)))
     findings = [f for f in rev.get("findings", []) if isinstance(f, dict)] if isinstance(rev.get("findings"), list) else []
     if rev:
         parts.append("review " + (counted(collections.Counter(str(f.get("severity")) for f in findings)) or "clean"))
-    return " · ".join(parts)
+    return " · ".join(parts + [datetime.datetime.fromtimestamp(
+        max(os.path.getmtime(p) for p in paths if os.path.dirname(p) == run)).strftime("%Y-%m-%d %H:%M")])
 
 
 def cost_text(project, ts, state):
@@ -6120,10 +6119,10 @@ def project_view(project, now):
     counts = collections.Counter(status_of(state, tid) for tid in ts)
     running, waiting = list(running_lines(project, ts, state, now)), waiting_lines(project, ts, state)
     return ([(None, "%s · %s" % (os.path.basename(project), now.strftime("%H:%M:%S"))),
-             ("Tickets", " · ".join("%s %d" % kv for kv in counts.most_common())),
-             ("Running", str(len(running)) if running else "none")] + [("", line) for line in running]
+             ("Tickets", " · ".join("%s %d" % kv for kv in counts.most_common()))] + owner_lines(project, c)
+            + [("Running", str(len(running)) if running else "none")] + [("", line) for line in running]
             + [("Waiting", str(len(waiting)) if waiting else "none")] + [("", line) for line in waiting]
-            + [("Verdict", verdict_line(project)), ("Cost", cost_text(project, ts, state))] + owner_lines(project, c))
+            + [("Verdict", verdict_line(project)), ("Cost", cost_text(project, ts, state))])
 
 
 def view_rows(projects, now):

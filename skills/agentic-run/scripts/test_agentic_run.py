@@ -6491,14 +6491,14 @@ class View(Case):
         self.status("B-5", status="blocked", note="blocker.md: no token")
         self.status("B-6", status="open", note="Session aborted: usage limit")
         out, _ = self.view()
-        self.assertIn("waiting-for-merge · waits for its merge request · merge request !7 is open",
+        self.assertIn("waiting-for-merge · merge request: merge request !7 is open",
                       self.line_of(out, "B-1"))
-        self.assertIn("waiting-for-pipeline · waits for its pipeline · pipeline 42 running", self.line_of(out, "B-2"))
-        self.assertIn("waiting-for-owner · waits for you · needs the DNS entry", self.line_of(out, "B-3"))
+        self.assertIn("waiting-for-pipeline · pipeline: pipeline 42 running", self.line_of(out, "B-2"))
+        self.assertIn("waiting-for-owner · you: needs the DNS entry", self.line_of(out, "B-3"))
         self.assertIn("waits for lock merge-app · round 1 · 2 min", self.line_of(out, "B-4"))
-        self.assertIn("blocked · waits for the master · blocker.md: no token", self.line_of(out, "B-5"))
-        self.assertIn("open · waits for the master · Session aborted: usage limit", self.line_of(out, "B-6"))
-        waiting = [l.split()[0] for l in out.splitlines() if l.startswith("  B-") and "waits for" in l and "round" not in l]
+        self.assertIn("blocked · master: blocker.md: no token", self.line_of(out, "B-5"))
+        self.assertIn("open · master: Session aborted: usage limit", self.line_of(out, "B-6"))
+        waiting = [l.split()[0] for l in out.splitlines() if l.startswith("  B-") and "round" not in l]
         self.assertEqual(waiting[0], "B-3")
 
     def test_hostile_text_is_shown_as_text_without_control_characters_and_no_line_is_wider_than_the_pane(self):
