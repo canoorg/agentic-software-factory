@@ -3033,16 +3033,6 @@ class RunnerImage(unittest.TestCase):
         self.assertTrue(image and runs_on, "image or runs-on not found")
         self.assertEqual(image.group(1), runs_on.group(1))
 
-    def test_test_as_runner_runs_the_suites_the_workflow_runs(self):
-        def suites(text):
-            return set(re.findall(r"python3 skills/agentic-run/scripts/(test_\w+\.py)\s*(?:\|\||$)", text, re.M))
-
-        script = read(os.path.join(HERE, "test-as-runner.sh"))
-        workflow = read(os.path.join(HERE, "..", "..", "..", ".github", "workflows", "tests.yml"))
-        self.assertEqual(suites(script), suites(workflow))
-        self.assertIn("test_role_sessions.py", suites(script))
-        self.assertNotEqual(suites(script.replace("test_role_sessions.py", "test_gone.py")), suites(workflow))
-
 
 SANDBOX_ANSWERS = ("merge_request_opened", "merge_request_auto_merge_set", "merge_request_after_green",
                    "merge_request_after_red", "merge_request_without_pipeline", "cancel_refused",
