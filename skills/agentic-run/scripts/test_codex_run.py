@@ -184,6 +184,11 @@ sys.exit(int(os.environ['LC_FACTORY_EXIT']))
                          {str(home / path) for path in ("project", "toolchain", ".claude/skills", ".claude/PRINCIPLES.md")} | {own_tmp}
                          | {str(path.resolve() / ".git") for path in (self.worktree, self.other_worktree)})
 
+    def test_a_session_that_ends_by_itself_without_a_result_leaves_how_it_ended(self):
+        self.serve_events([], exit_code=3)
+        self.execute(self.sessions(), ar.AGENTS[0], "worker")
+        self.assertTrue((self.run_dir / "died-worker-r1.txt").read_text(encoding="utf-8").startswith("exit 3\n"))
+
     def test_codex_usage_does_not_invent_dollars_or_a_resolved_model(self):
         self.serve(WORKER)
         self.execute(self.sessions(), ar.AGENTS[0], "worker")
