@@ -3255,7 +3255,11 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
 @contextlib.contextmanager
 def stops_held():
     """SIGTERM and Ctrl-C take effect after the block: what a push did and what the record says of it stay one step. They
-    are noted, not masked: a program started in the block would inherit the mask."""
+    are noted, not masked: a program started in the block would inherit the mask. Python raises them in the main thread
+    only, so any other thread has nothing to hold."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
     held = []
     before = {number: signal.signal(number, lambda caught, _: held.append(caught)) for number in (signal.SIGTERM, signal.SIGINT)}
     try:
