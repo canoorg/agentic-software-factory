@@ -4386,6 +4386,7 @@ class MergeRequest(Case):
         self.assertEqual({name: v for name, v in forced.items() if v},
                          {"push_with_lease": ["--force-with-lease=%s:%s"],
                           "remove_worktree": ["--force"],
+                          "work_checkouts": ["--force"],
                           "main": ["--force"]})
         self.assertEqual(sorted(name for name, values in held.items() if "push" in values),
                          ["delete_remote_branches", "push_new_branch", "push_with_lease"])
@@ -6099,14 +6100,15 @@ class SessionLog(Case):
         self.assertLess(fast.tr_end + 0.3, slow.tr_end)
         slow.tr_end = fast.tr_end = 2 * 86400
         self.assertEqual(sessions.finish(slow, "acceptance", 1), "")
-        self.assertEqual(sessions.finish(fast, "review", 1), "not json")
+        died = "not json review of round 1 ended without a result, exit 0; its last output is in died-review-r1.txt"
+        self.assertEqual(sessions.finish(fast, "review", 1), died)
         log = [json.loads(l) for l in read(os.path.join(self.p, "sessions.jsonl")).splitlines()]
         self.assertEqual([(s["role"], s["end"][:4], s["usd"], s["error"]) for s in log],
                          [("acceptance", "1970", 1, False), ("review", "1970", None, True)])
         raw = [json.loads(l) for l in read(os.path.join(self.p, "sessions-raw.jsonl")).splitlines()]
         self.assertEqual(raw[0]["result"], {"total_cost_usd": 1})
-        self.assertEqual(raw[1]["result"], {"is_error": True, "result": "not json"})
-        self.assertEqual(sessions.total["usd"], 1)
+        self.assertEqual(raw[1]["result"], {"is_error": True, "result": died})
+        self.assertEqual((sessions.total["usd"], sessions.total["unreported_cost"]), (1, True))
 
     def test_the_environment_of_a_session_is_built_from_an_allow_list(self):
         caller = {"PATH": "/bin", "HOME": "/h", "USER": "u", "LC_ALL": "C", "LC_CTYPE": "UTF-8", "LANG": "C",
