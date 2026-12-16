@@ -1,0 +1,9 @@
+[Unit]
+Description=Rotate the GitLab token of agentic-software-factory at login and on Sundays at 03:17
+
+[Timer]
+OnActiveSec=0
+OnCalendar=Sun *-*-* 03:17:00
+
+[Install]
+WantedBy=timers.target

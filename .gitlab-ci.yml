@@ -47,6 +47,7 @@ tests:
     - runuser -u tester -- python3 skills/agentic-run/scripts/test_codex_safety.py
     - runuser -u tester -- python3 skills/agentic-run/scripts/test_rotate_token.py
     - runuser -u tester -- python3 skills/agentic-run/scripts/test_pull_setup.py
+    - runuser -u tester -- python3 skills/agentic-run/scripts/test_schedules.py
     - runuser -u tester -- python3 skills/agentic-run/scripts/test_skill_inventory.py
     - runuser -u tester -- python3 skills/agentic-run/scripts/test_comments.py
     - runuser -u tester -- python3 skills/agentic-run/scripts/test_agentic_run.py SecretScan

@@ -1,0 +1,6 @@
+[Unit]
+Description=Pull the setup of agentic-software-factory into ~/.claude once the tests of its head passed
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'mkdir -p "$$HOME/.claude/state" && exec /usr/bin/python3 "$$HOME/.claude/skills/agentic-run/scripts/pull_setup.py" 2>> "$$HOME/.claude/state/pull-setup.err"'

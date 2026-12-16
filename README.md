@@ -42,7 +42,7 @@ Offline proofs, without a model call: `test_mixed_run.py` runs whole tickets wit
 |---|---|---|
 | GitLab token | Keychain (`security`) | Secret Service (`secret-tool`, package `libsecret-tools`), entry `service GITLAB_TOKEN` |
 | Failure notice | `osascript` | `notify-send`, where installed; the failure file is written in any case |
-| Weekly rotation, pull of the setup | `launchd` | not set up yet; run the scripts by hand |
+| Weekly rotation, pull of the setup | `launchd` jobs in `skills/agentic-run/launchd/` | systemd user timers in `skills/agentic-run/systemd/`, the same commands at the same times; a test compares them |
 
 ## Install
 
@@ -108,7 +108,7 @@ GitLab is the source of truth of this repo: `https://gitlab.com/canoorg/agentic-
 
 ## Machine-local, never in the repo
 
-The `.gitignore` is a whitelist: a file is tracked only when it names it. Everything else Claude Code keeps in `~/.claude` stays local: `settings.json` and `settings.local.json`, transcripts and memory (`projects/`), `sessions/`, `history.jsonl`, `plugins/`, `cache/`, `scheduled-tasks/`, the logs of the scripts (`state/`), and third-party skills and agents. The GitLab token lives only in the Keychain.
+The `.gitignore` is a whitelist: a file is tracked only when it names it. Everything else Claude Code keeps in `~/.claude` stays local: `settings.json` and `settings.local.json`, transcripts and memory (`projects/`), `sessions/`, `history.jsonl`, `plugins/`, `cache/`, `scheduled-tasks/`, the logs of the scripts (`state/`), and third-party skills and agents. The GitLab token lives only in the Keychain or the Secret Service.
 
 ## Configuration
 
@@ -131,6 +131,7 @@ The repos of one ticket merge in the order of the contract key `merge_order`. A 
 python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
 python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
 python3 ~/.claude/skills/agentic-run/scripts/test_pull_setup.py
+python3 ~/.claude/skills/agentic-run/scripts/test_schedules.py
 python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
 python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py
 ```
@@ -167,18 +168,32 @@ No pipeline yet, a failed and a canceled one are refused with a notification; a 
 
 Subscribe on macOS: `cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.pull-setup.plist ~/Library/LaunchAgents/` and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist`. Leave: `launchctl bootout gui/$(id -u)/agentic-software-factory.pull-setup`, then delete the copied plist.
 
+Subscribe on Linux: `mkdir -p ~/.config/systemd/user`, `cp ~/.claude/skills/agentic-run/systemd/agentic-software-factory.pull-setup.* ~/.config/systemd/user/`, `systemctl --user daemon-reload` and `systemctl --user enable --now agentic-software-factory.pull-setup.timer`. Leave: `systemctl --user disable --now agentic-software-factory.pull-setup.timer`, then delete the two copied files and run `systemctl --user daemon-reload`.
+
 ## GitLab token
 
-The token lives in the Keychain entry named in `gitlab_token.py` and nowhere else; every script hands it to `curl` on standard input. Store it yourself: `security add-generic-password -a "$USER" -s GITLAB_TOKEN -w` (it prompts for the value).
+The token lives in the entry named in `gitlab_token.py` and nowhere else: the Keychain on macOS, the Secret Service on Linux. Every script hands it to `curl` or git on standard input; a missing or failing store is a failure, never a fallback to a variable or a file. Store it yourself, it prompts for the value:
 
-`rotate_token.py` rotates it through GitLab's self-rotate call (scope `self_rotate`, end date 30 days ahead) and writes the new token to the same entry. Exit 1: not rotated, entry unchanged. Exit 2: rotated but not stored; make a new token. Failures show a notification and go to `~/.claude/state/`. The optional schedule runs it on Sundays and at login:
+- macOS: `security add-generic-password -a "$USER" -s GITLAB_TOKEN -w`
+- Linux: `secret-tool store --label=GITLAB_TOKEN service GITLAB_TOKEN`
+
+`rotate_token.py` rotates it through GitLab's self-rotate call (scope `self_rotate`, end date 30 days ahead) and writes the new token to the same entry. Exit 1: not rotated, entry unchanged. Exit 2: rotated but not stored; make a new token. Failures show a notification and go to `~/.claude/state/`. The optional schedule runs it on Sundays at 03:17 and at login. macOS:
 
 ```
 cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.rotate-gitlab-token.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist
 ```
 
-Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-token`.
+Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-token`. Linux:
+
+```
+mkdir -p ~/.config/systemd/user
+cp ~/.claude/skills/agentic-run/systemd/agentic-software-factory.rotate-gitlab-token.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now agentic-software-factory.rotate-gitlab-token.timer
+```
+
+Unload: `systemctl --user disable --now agentic-software-factory.rotate-gitlab-token.timer`, then delete the two copied files and run `systemctl --user daemon-reload`. A user timer runs while the user is logged in, as a launchd agent does.
 
 ## Other tools
 
