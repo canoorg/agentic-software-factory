@@ -9,6 +9,9 @@
   revert <project> <ID> --reason TEXT [--repo NAME] take the merge of a ticket back through a merge request revert/<ID>
   record <project> <ID> <status> [--note TEXT]       set a ticket's running state by hand
   result <project> [ID ...]                          rewrite the Result section of done tickets
+  qa     <project> <milestone|S-01,S-02> --base-url URL --hosts H,H --model X
+                                                     one QA pass of the agent agentic-qa against a running site; its findings
+                                                     become an exit code (0, 3), drafts and the owner's list
   capacity <project>                                 free lanes right now (memory, load, running runs)
   proofs <project> [--only ID] [--long] [--setup|--skip-setup]
                                                      run the deferred e2e proofs against main, under the k3d lock
@@ -44,14 +47,18 @@ import contextlib
 import fcntl
 import datetime
 import glob
+import http.client
+import http.server
 from html.parser import HTMLParser
 import hashlib
 import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -129,6 +136,13 @@ AREAS = (("pipeline", re.compile(r"(^|/)\.gitlab-ci[^/]*\.ya?ml$|^\.gitlab/|^tem
 AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
 QA_AGENT = "agentic-qa"
 QA_MODES = ("off", "batch")
+QA_STORIES = os.path.join("docs", "stories.md")
+QA_BUDGETS = {"milestone": (150, 90), "list": (60, 20)}
+QA_BROWSER = ("npx", "@playwright/mcp@0.0.87")
+QA_MATCHERS = ("Bash", "Write|Edit|MultiEdit|NotebookEdit", "mcp__browser__.*")
+QA_LOOPBACK = ("localhost", "127.0.0.1")
+QA_POLL_SECONDS = 1
+STORY_HEADING = re.compile(r"^## ([A-Z]+-\d+) · (.+)$", re.M)
 PLUGINS_OF_EVERY_SESSION = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")
@@ -1470,6 +1484,8 @@ def write_session_result(path, text):
 class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used."""
 
+    own_group = False
+
     def __init__(self, cwd, project, run, cfgs, c, recheck=False, worktrees=()):
         """Each session stands alone: nothing in its environment ties it to the calling session."""
         self.cwd, self.run, self.total, self.limited, self.recheck = cwd, run, {}, None, recheck
@@ -1501,13 +1517,12 @@ class Sessions:
             env = dict(self.env, AGENTIC_RUN_ROLE="worker" if role == "worker" else "checker", AGENTIC_RUN_SESSION=role)
             proc = self.start_codex(cli, prompt, agent, model, effort, role, env, worktrees or self.worktrees)
         else:
-            proc = self.start_claude(cli, prompt, agent, model, extra, effort)
+            proc = self.start_claude(cli, prompt, agent, model, extra, effort, role)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
         proc.tr_provider = provider
         return proc
 
-    def start_claude(self, cli, prompt, agent, model, extra, effort):
-        role = SESSION_ROLES[agent]
+    def start_claude(self, cli, prompt, agent, model, extra, effort, role):
         cloudsdk = os.path.join(self.run, "cloudsdk-" + role)
         if os.path.exists(cloudsdk):
             shutil.rmtree(cloudsdk)
@@ -1516,7 +1531,7 @@ class Sessions:
                    CLOUDSDK_CONFIG=cloudsdk, ENABLE_CLAUDEAI_MCP_SERVERS="false")
         cmd = self.claude_command(cli, prompt, agent, model, extra, effort)
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=self.own_group)
 
     def codex_reads(self, worktrees):
         """What of the home a Codex session may read: the project, the rules of the installation, the git directories of its
@@ -4562,7 +4577,7 @@ def cmd_report(a):
     print("Fix tickets: %d" % len(fixes))
     for t in fixes:
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
-    print("\n".join(measures(project, scope)))
+    print("\n".join(qa_runs(project) + measures(project, scope)))
     log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
     if os.path.isfile(log):
         with open(log, encoding="utf-8") as f:
@@ -4594,6 +4609,316 @@ def cmd_result(a):
             continue
         commits = [x for x in r[5].split() if x != "–"]
         print(write_result(t, run, r[1], r[3], r[4], commits, r[6] if r[6] != "–" else "", date=r[2]))
+
+
+def qa_stories(project):
+    """The stories of docs/stories.md as {id: {"title", "as", "journey"}} in file order: only what a blind reader may see, the
+    story sentence and its journey. Needs, Source, Risk and Known today of a story name code, spec sections and defects."""
+    path = os.path.join(project, QA_STORIES)
+    if not os.path.isfile(path):
+        die("No %s: the QA pass tests the stories of that file" % QA_STORIES, 4)
+    with open(path, encoding="utf-8") as f:
+        parts = STORY_HEADING.split(f.read())
+    stories = {}
+    for sid, title, body in zip(parts[1::3], parts[2::3], parts[3::3]):
+        sentence, _, rest = body.split("\n## ", 1)[0].partition("**Journey:**")
+        journey = rest.split("\n**", 1)[0].strip()
+        if not journey:
+            die("Story %s of %s has no **Journey:**" % (sid, QA_STORIES), 4)
+        stories[sid] = {"title": title.strip(), "as": sentence.strip(), "journey": journey}
+    return stories
+
+
+def qa_scope(arg, stories):
+    """(name of the scope, story IDs): `milestone` is every story, otherwise a comma list of IDs of the file."""
+    if arg == "milestone":
+        return arg, list(stories)
+    ids = list(dict.fromkeys(arg.split(",")))
+    unknown = [i for i in ids if i not in stories]
+    if unknown:
+        die("Unknown story ID %s; %s holds %s" % (", ".join(map(repr, unknown)), QA_STORIES, ", ".join(stories)), 4)
+    return "+".join(ids), ids
+
+
+def qa_origins(hosts):
+    """The origins a pass may reach: a host with an optional port, http for a loopback name, https for the rest."""
+    for host in hosts:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d{1,5})?", host):
+            die("--hosts: '%s' is no host (a name with an optional port, comma separated)" % host, 4)
+    return [("http" if h.partition(":")[0] in QA_LOOPBACK else "https") + "://" + h for h in hosts]
+
+
+def qa_brief(stories, ids, base_url, origins):
+    """The blind brief in its three parts: story text, expected behaviour, approved targets. Nothing else reaches the reader."""
+    return {"stories": "\n\n".join("%s · %s\n%s" % (i, stories[i]["title"], stories[i]["as"]) for i in ids),
+            "expected": "\n\n".join("%s\n%s" % (i, stories[i]["journey"]) for i in ids),
+            "targets": "Base URL: %s\nOrigins: %s" % (base_url, ", ".join(origins))}
+
+
+def qa_prompt(parts, actions, minutes, folder):
+    return ("Test this scope of the running system.\n\nStories:\n%(stories)s\n\nExpected behaviour:\n%(expected)s\n\n"
+            "Approved targets:\n%(targets)s\n\n" % parts
+            + "Budget: %d actions and %g minutes.\nWrite qa.json and its evidence into %s, nothing else.\n" % (actions, minutes, folder))
+
+
+def tunnel(client, upstream):
+    with upstream:
+        sockets = [client, upstream]
+        while True:
+            ready = select.select(sockets, [], [], 60)[0]
+            if not ready:
+                return
+            for source in ready:
+                data = source.recv(65536)
+                if not data:
+                    return
+                (upstream if source is client else client).sendall(data)
+
+
+HOP_BY_HOP = ("connection", "proxy-connection", "keep-alive", "transfer-encoding", "te", "upgrade", "content-length")
+
+
+@contextlib.contextmanager
+def origin_proxy(origins):
+    """A forward proxy on a free loopback port that passes only the origins named and answers 403 to every other, a redirect
+    to one included: the browser asks it again for each hop. A tunnel (CONNECT) is opened only to a https origin, a plain
+    request only to a http one. It runs as a thread of the command, for the life of the session; the port is yielded."""
+    parsed = [urllib.parse.urlsplit(o) for o in origins]
+    allowed = {(u.scheme, u.hostname.lower(), u.port or (443 if u.scheme == "https" else 80)) for u in parsed}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            host, _, port = self.path.rpartition(":")
+            if ("https", host.lower(), int(port or 443)) not in allowed:
+                return self.send_error(403, "%s is not an approved origin" % self.path)
+            try:
+                upstream = socket.create_connection((host, int(port)), timeout=10)
+            except OSError:
+                return self.send_error(502)
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            tunnel(self.connection, upstream)
+
+        def forward(self):
+            target = urllib.parse.urlsplit(self.path)
+            if (target.scheme, (target.hostname or "").lower(), target.port or 80) not in allowed:
+                return self.send_error(403, "%s is not an approved origin" % self.path)
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
+            upstream = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=30)
+            upstream.request(self.command, (target.path or "/") + ("?" + target.query if target.query else ""), body, headers)
+            answer = upstream.getresponse()
+            data = answer.read()
+            self.send_response(answer.status, answer.reason)
+            for name, value in answer.getheaders():
+                if name.lower() not in HOP_BY_HOP:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = forward
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def write_qa_mcp(folder, origins, port):
+    """The only MCP server of the session: the browser, with the allowed origins as its own option and the proxy of the script
+    in front. Playwright sends loopback through a proxy by itself (its source, chromium.ts, shouldProxyLoopback)."""
+    args = list(QA_BROWSER[1:]) + ["--isolated", "--allowed-origins", ";".join(origins), "--proxy-server", "http://127.0.0.1:%d" % port]
+    path = os.path.join(folder, "qa-mcp.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"mcpServers": {"browser": {"command": QA_BROWSER[0], "args": args}}}, f, indent=2)
+    return path
+
+
+class QaSessions(Sessions):
+    """The session of the role `qa`: its own working folder, no project folder, only the browser as an MCP server, and the guard
+    on the shell, the file tools and the browser tool. It runs in a process group of its own, so that the end of the pass takes
+    the browser with it."""
+
+    own_group = True
+
+    def __init__(self, folder, project, c, actions):
+        super().__init__(folder, project, folder, [{}], c)
+        self.env.update(AGENTIC_RUN_QA_DIR=folder, AGENTIC_RUN_QA_ACTIONS=str(actions))
+
+    def claude_command(self, cli, prompt, agent, model, extra, effort):
+        settings = session_settings(self.cfgs, self.c)
+        settings["hooks"]["PreToolUse"] += [{"matcher": m, "hooks": [{"type": "command", "command": GUARD}]} for m in QA_MATCHERS[1:]]
+        cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
+               self.c.get("permissions", "bypassPermissions"), "--output-format", "json", "--settings", json.dumps(settings),
+               "--strict-mcp-config", "--mcp-config", os.path.join(self.run, "qa-mcp.json")]
+        return cmd + (["--effort", effort] if effort else [])
+
+
+def end_session(proc):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def run_until(proc, minutes):
+    """Wait for the session; at the minute budget end it. Returns (out, err, ended by the budget)."""
+    deadline = time.time() + minutes * 60
+    while True:
+        try:
+            return (*proc.communicate(timeout=QA_POLL_SECONDS), False)
+        except subprocess.TimeoutExpired:
+            if time.time() >= deadline:
+                end_session(proc)
+                return (*proc.communicate(), True)
+
+
+def qa_budget(sessions, folder, actions, started, ended):
+    """What the script observed of the session: the browser calls its guard counted (at most the ceiling), the elapsed time,
+    and model, effort, tokens and cost of the session record. A cost nobody reported is "unknown", never zero."""
+    entry = read_jsonl(os.path.join(folder, "sessions.jsonl"))[-1]
+    calls = len(read_jsonl(os.path.join(folder, "actions.jsonl")) or [])
+    cost = entry["usd"] if entry["usd"] is not None and not sessions.total.get("unreported_cost") else QA_UNKNOWN_COST
+    return {"actions": min(calls, actions), "minutes": round((ended - started) / 60, 1), "usd": cost,
+            "model": ",".join(entry["resolved"]) or entry["model"], "effort": entry["effort"], "tokens": entry["tokens"]}
+
+
+def earlier_findings(project, folder):
+    """{fingerprint: "<run folder>/<finding id>"} of the qa.json files of the other runs of the project, the oldest first."""
+    found = {}
+    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", "*", "qa.json")), key=os.path.getmtime):
+        verdict = load_json(path)
+        if os.path.realpath(os.path.dirname(path)) != folder and isinstance(verdict, dict) and isinstance(verdict.get("findings"), list):
+            for f in verdict["findings"]:
+                if isinstance(f, dict):
+                    found.setdefault(f.get("fingerprint"), "%s/%s" % (os.path.basename(os.path.dirname(path)), f.get("id")))
+    return found
+
+
+def one_line(text):
+    return " ".join(str(text).split())
+
+
+def print_draft(f):
+    title = "Fix: %s %s: %s" % (f["story"], f["class"], one_line(f["actual"])[:80])
+    print("DRAFT %s (%s): %s" % (f["id"], f["becomes"], title))
+    print("  Steps: " + " ".join("%d. %s" % (n, one_line(step)) for n, step in enumerate(f["steps"], 1)))
+    print("  Expected: " + one_line(f["expected"]))
+    print("  Actual: " + one_line(f["actual"]))
+    print("  Oracle: " + one_line(f["oracle"]))
+
+
+def cmd_qa(a):
+    """One QA pass: validate the call, start the session of the role agentic-qa with a blind brief behind an origin proxy, end it
+    at the minute budget, then judge qa.json. Exit 0 with no blocker or major of its own, 3 with one, 4 for a refused call or an
+    unusable verdict, 5 when the session itself failed."""
+    project = os.path.abspath(a.project)
+    c = load_contract(project)
+    if c["qa"] != "batch":
+        die("The contract says qa: %s; a QA pass runs only with qa: batch" % c["qa"], 4)
+    if not a.model:
+        die("ar qa needs --model: the master names the calibrated model", 4)
+    provider, cli = session_provider(c, a.model)
+    if provider != "claude":
+        die("Model '%s' is a %s model: its sessions run with the network closed and cannot reach a site (agentic-ticket-format.md, "
+            "section `ar qa`, known limits); name a Claude model" % (a.model, provider), 4, "model-not-listed", [a.model])
+    stories = qa_stories(project)
+    scope, ids = qa_scope(a.scope, stories)
+    origins = qa_origins(a.hosts.split(","))
+    base = urllib.parse.urlsplit(a.base_url)
+    if "%s://%s" % (base.scheme, base.netloc) not in origins:
+        die("--base-url %s: its origin is not among those of --hosts (%s)" % (a.base_url, ", ".join(origins)), 4)
+    env = a.env or ("stack" if base.hostname in QA_LOOPBACK else None) or die(
+        "--env is needed (%s): only a loopback base URL is a stack" % ", ".join(QA_ENVS), 4)
+    default_actions, default_minutes = QA_BUDGETS["milestone" if a.scope == "milestone" else "list"]
+    actions, minutes = a.actions or default_actions, a.minutes or default_minutes
+    shas = {name: git(os.path.normpath(os.path.join(project, cfg.get("path", "."))), "rev-parse", "HEAD")
+            for name, cfg in c["repos"].items()}
+    runs = os.path.join(project, ".agentic-run", "qa")
+    folder = os.path.join(runs, scope)
+    if os.path.isdir(folder):
+        os.rename(folder, "%s-%s" % (folder, time.strftime("%Y%m%dT%H%M%S", time.gmtime(os.path.getmtime(folder)))))
+    os.makedirs(folder)
+    folder = os.path.realpath(folder)
+    prompt = qa_prompt(qa_brief(stories, ids, a.base_url, origins), actions, minutes, folder)
+    sessions = QaSessions(folder, project, c, actions)
+    started = time.time()
+    with origin_proxy(origins) as port:
+        write_qa_mcp(folder, origins, port)
+        proc = sessions.start(prompt, QA_AGENT, a.model, effort=a.effort or "", session_role="qa")
+        try:
+            out, err, over = run_until(proc, minutes)
+        finally:
+            end_session(proc)
+    proc.tr_out, proc.tr_end = (out, err), time.time()
+    message = sessions.finish(proc, "qa", 1)
+    if over:
+        print("QA %s: the session was ended at the minute budget of %g minutes" % (scope, minutes))
+    elif message:
+        die("QA %s: the session itself failed: %s" % (scope, message), 5)
+    verdict = load_json(os.path.join(folder, "qa.json"))
+    if not os.path.isfile(os.path.join(folder, "qa.json")):
+        die("qa.json is missing in %s%s" % (folder, " (the session was ended at the minute budget)" if over else ""), 4)
+    if not isinstance(verdict, dict):
+        die("qa.json is not JSON in %s" % folder, 4)
+    verdict.update(sha=shas, env=env, base_url=a.base_url, budget=qa_budget(sessions, folder, actions, started, proc.tr_end))
+    problems = qa_problems(verdict)
+    if problems:
+        die("\n".join("qa.json: " + problem for problem in problems), 4)
+    earlier = earlier_findings(project, folder)
+    for f in verdict["findings"]:
+        f["duplicate_of"] = earlier.get(f["fingerprint"], f["duplicate_of"])
+    with open(os.path.join(folder, "qa.json"), "w", encoding="utf-8") as f:
+        json.dump(verdict, f, indent=2)
+        f.write("\n")
+    findings = verdict["findings"]
+    for f in findings:
+        line = "\t".join([f["severity"], f["class"], f["story"], f["becomes"], f["fingerprint"]])
+        print(line + ("\tduplicate of " + f["duplicate_of"] if f["duplicate_of"] else ""))
+    new = [f for f in findings if not f["duplicate_of"]]
+    owners = [f for f in new if f["severity"] == "owner"]
+    if owners:
+        inbox = os.path.join(project, c["decisions"])
+        with open(inbox, "a", encoding="utf-8") as f:
+            f.write("\n## %s · QA %s\n" % (datetime.date.today().isoformat(), scope) + "".join(
+                "- %s · %s: %s (expected: %s; oracle: %s)\n" % (o["fingerprint"], o["story"], one_line(o["actual"]),
+                                                              one_line(o["expected"]), one_line(o["oracle"])) for o in owners))
+    for f in new:
+        if f["becomes"] in ("test", "ticket"):
+            print_draft(f)
+    done = {s["id"] for s in verdict["stories"] if s["result"] in ("pass", "fail")}
+    unfinished = [i for i in ids if i not in done]
+    if unfinished:
+        print("Unfinished stories: " + ", ".join(unfinished))
+    counts = {s: sum(f["severity"] == s for f in findings) for s in QA_SEVERITIES}
+    print("QA %s: %s, %d actions, %s min, %s" % (scope, ", ".join("%d %s" % (n, s) for s, n in counts.items()),
+                                                 verdict["budget"]["actions"], verdict["budget"]["minutes"],
+                                                 "cost unknown" if verdict["budget"]["usd"] == QA_UNKNOWN_COST else "$%.2f" % verdict["budget"]["usd"]))
+    sys.exit(3 if any(f["severity"] in ("blocker", "major") for f in new) else 0)
+
+
+def qa_runs(project):
+    """One line per QA run of the project: scope (the folder), date, model, minutes, cost, findings by severity, how many
+    became a ticket."""
+    lines = []
+    for path in sorted(glob.glob(os.path.join(project, ".agentic-run", "qa", "*", "qa.json"))):
+        verdict, folder = load_json(path), os.path.dirname(path)
+        if not (isinstance(verdict, dict) and not qa_problems(verdict)):
+            continue
+        started = ((read_jsonl(os.path.join(folder, "sessions.jsonl")) or [{}])[0].get("start") or "–")[:10]
+        budget, findings = verdict["budget"], verdict["findings"]
+        lines.append("QA %s · %s · %s · %s min · %s · %s · %d became a ticket" % (
+            os.path.basename(folder), started, budget["model"], budget["minutes"],
+            "unknown" if budget["usd"] == QA_UNKNOWN_COST else "$%.2f" % budget["usd"],
+            ", ".join("%s %d" % (s, sum(f["severity"] == s for f in findings)) for s in QA_SEVERITIES),
+            sum(f["becomes"] == "ticket" for f in findings)))
+    return lines
 
 
 def end_at_a_stop():
@@ -4687,6 +5012,17 @@ def main():
     w.add_argument("project")
     w.add_argument("tickets", nargs="*")
     w.set_defaults(fn=cmd_result)
+    q = sub.add_parser("qa")
+    q.add_argument("project")
+    q.add_argument("scope", help="milestone (every story of docs/stories.md) or a comma list of story IDs")
+    q.add_argument("--base-url", required=True, help="the running site to test")
+    q.add_argument("--hosts", required=True, help="comma separated hosts (with an optional port) the browser may reach")
+    q.add_argument("--model", help="the calibrated model, listed in the global defaults")
+    q.add_argument("--env", choices=QA_ENVS, help="stack, test or prod; stack by default for a loopback base URL")
+    q.add_argument("--effort", choices=MODEL_EFFORTS, help="the effort of the role plan")
+    q.add_argument("--actions", type=int, help="ceiling of browser actions (150 for milestone, 60 for a list)")
+    q.add_argument("--minutes", type=float, help="ceiling of minutes (90 for milestone, 20 for a list)")
+    q.set_defaults(fn=cmd_qa)
     a = p.parse_args()
     end_at_a_stop()
     code = 1

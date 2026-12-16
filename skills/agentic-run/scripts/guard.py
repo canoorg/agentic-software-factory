@@ -267,12 +267,45 @@ def token_misuse(command, hosts=("gitlab.com",)):
     return False
 
 
+GIT_START = r"(?:^\s*|[|;&(`\n]\s*|\brtk\s+(?:proxy\s+)?|\bsudo\s+)git\b(?:\s+-[cC]\s+\S+|\s+--\S+)*\s+"
+QA_GIT = [GIT_START + r"(?:commit|push|checkout|switch|reset|merge|rebase|cherry-pick|revert|stash|add|rm|mv|restore|clean|pull"
+          r"|fetch|apply|am|update-ref|symbolic-ref|worktree)\b",
+          GIT_START + r"branch\b(?:\s+-[a-zA-Z]*[dDmMcCfu]|\s+--(?:delete|move|copy|force|set-upstream-to|unset-upstream)\b"
+          r"|\s+(?:-\S+\s+)*[^-\s;&|)`])",
+          GIT_START + r"tag\b(?!(?:\s+(?:-l|--list))?\s*(?:$|[;&|)`]))"]
+QA_WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
+QA_BROWSER_PREFIX = "mcp__browser__"
+
+
+def qa_refusal(tool, tool_input, command, environ=os.environ):
+    """Why a call of a session of the role `qa` is refused, or None. Its files stay in its own run folder; no git command
+    changes a repo or a ref; the browser tool is counted and stops at the ceiling of actions. The git rule is text matching
+    like the other patterns of the guard, not a sandbox: a shell that builds the command from a string is not seen."""
+    folder = os.path.realpath(environ["AGENTIC_RUN_QA_DIR"])
+    if tool in QA_WRITE_TOOLS:
+        path = os.path.realpath(os.path.join(folder, tool_input[QA_WRITE_TOOLS[tool]]))
+        if os.path.commonpath([folder, path]) != folder:
+            return "a QA session writes only inside %s, not %s" % (folder, path)
+    if tool.startswith(QA_BROWSER_PREFIX):
+        log = os.path.join(folder, "actions.jsonl")
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"tool": tool}) + "\n")
+        with open(log, encoding="utf-8") as f:
+            if len(f.readlines()) > int(environ["AGENTIC_RUN_QA_ACTIONS"]):
+                return "the budget of browser actions is spent: write qa.json now and stop"
+    if blocked(command, QA_GIT):
+        return "a QA session changes no repo and no ref: no git commit, push, checkout, switch, reset, merge, rebase, tag or branch with a name"
+    return None
+
+
 def main():
     """Input, a list or a pattern that cannot be read refuses the command: an unchecked one must not run."""
     try:
-        command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
+        data = json.load(sys.stdin)
+        command = data.get("tool_input", {}).get("command", "")
         hit = blocked(command, json.loads(os.environ.get("AGENTIC_RUN_FORBIDDEN", "[]")))
         misuse = token_misuse(command, json.loads(os.environ.get("AGENTIC_RUN_GITLAB_HOSTS", '["gitlab.com"]')))
+        refusal = qa_refusal(data.get("tool_name", ""), data["tool_input"], command) if os.environ.get("AGENTIC_RUN_SESSION") == "qa" else None
     except Exception as e:
         print("agentic-run: the guard could not check this command (%s: %s). Refused; report blocked if it stays."
               % (type(e).__name__, e), file=sys.stderr)
@@ -283,6 +316,9 @@ def main():
     if hit:
         print("agentic-run: command forbidden (pattern %s). Do not work around it. If the step is needed, "
               "report blocked." % hit, file=sys.stderr)
+        sys.exit(2)
+    if refusal:
+        print("agentic-run: " + refusal + ". Do not work around it.", file=sys.stderr)
         sys.exit(2)
 
 

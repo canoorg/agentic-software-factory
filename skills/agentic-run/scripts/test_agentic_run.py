@@ -10,6 +10,7 @@ import contextlib
 import datetime
 import errno
 import glob
+import http.client
 import http.server
 import importlib.util
 import io
@@ -18,6 +19,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -7169,6 +7171,763 @@ class QaTexts(unittest.TestCase):
 
     def test_the_readme_lists_the_role(self):
         self.assertIn("`agentic-qa` (agent)", read(os.path.join(self.BASE, "README.md")))
+
+
+FAKE_QA_CLAUDE = r"""#!/usr/bin/env python3
+import json, os, re, subprocess, sys, time
+a = sys.argv
+mode = os.environ.get("FAKE_QA", "ok")
+json.dump({"argv": a, "cwd": os.getcwd(), "env": {k: v for k, v in os.environ.items() if k.startswith("AGENTIC_RUN_")}},
+          open("seen.json", "w"))
+settings = json.loads(a[a.index("--settings") + 1])
+if mode == "hooks":
+    codes = []
+    for name, tool_input in json.loads(os.environ["FAKE_HOOK_CALLS"]):
+        for entry in settings["hooks"]["PreToolUse"]:
+            if re.fullmatch(entry["matcher"], name):
+                r = subprocess.run(entry["hooks"][0]["command"], shell=True, capture_output=True, text=True,
+                                   input=json.dumps({"tool_name": name, "tool_input": tool_input}))
+                codes.append([name, r.returncode])
+    json.dump(codes, open("hooks.json", "w"))
+if mode not in ("none", "hang"):
+    open("qa.json", "w").write("{not json" if mode == "invalid" else os.environ["FAKE_QA_VERDICT"])
+if mode in ("hang", "write-then-hang"):
+    time.sleep(600)
+result = {"is_error": False, "num_turns": 3, "session_id": "s", "usage": {"input_tokens": 11, "cache_creation_input_tokens": 2,
+          "cache_read_input_tokens": 3, "output_tokens": 5},
+          "modelUsage": {"resolved-" + a[a.index("--model") + 1]: {"inputTokens": 11}}}
+if not os.environ.get("FAKE_NO_COST"):
+    result["total_cost_usd"] = 0.5
+print(json.dumps(result))
+"""
+
+
+STORIES_FILE = """# User stories of the site
+
+Intro text.
+
+## Actors
+
+- Visitor.
+
+## S-01 · Wake the platform
+As a visitor, I want to wake the platform, so that the showcase runs.
+**Journey:**
+1. A visitor opens any page.
+2. The notice says the platform is asleep.
+**Needs:** platform asleep; the account password is PASSWORD-OF-A-DEMO
+**Source:** main spec section 3; code `lib/wake.svelte.ts`
+**Risk:** high
+**Known today:** the dot says awake too early (`wake.svelte.ts:47`)
+
+## S-02 · Run the first scenario
+As a visitor on a phone, I want to run a scenario, so that I see the result.
+**Journey:**
+1. The visitor taps a card.
+2. The result appears.
+**Source:** frontend design section 5
+
+## S-03 · Find the legal pages
+As a visitor, I want to find the imprint, so that I know who runs the site.
+**Journey:**
+1. The footer links to the imprint.
+
+## Not a story
+
+Prose that is no story.
+"""
+QA_CANARIES = {"spec": "CANARY-SPEC-91", "source": "CANARY-SOURCE-92", "title": "CANARY-TITLE-93", "history": "CANARY-HISTORY-94",
+               "prior": "CANARY-PRIOR-95", "result": "CANARY-RESULT-96", "brief": "CANARY-BRIEF-97", "review": "CANARY-REVIEW-98",
+               "acceptance": "CANARY-ACCEPT-99", "password": "CANARY-PASSWORD-90", "diff": "CANARY-DIFF-89"}
+
+
+def clean_verdict():
+    return agent_verdict(findings=[])
+
+
+def agent_verdict(**over):
+    return without_key(without_key(without_key(without_key(qa_verdict(**over), "sha"), "env"), "base_url"), "budget")
+
+
+class QaCase(Case):
+    """`ar qa` with a fake claude CLI that writes the verdict named in FAKE_QA_VERDICT into its working folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract(qa="batch")
+        write(os.path.join(self.p, "docs", "stories.md"), STORIES_FILE)
+        self.ticket("A-1")
+        self.git_project()
+        bin_dir = os.path.join(self.root, "bin")
+        fake = write(os.path.join(bin_dir, "claude"), FAKE_QA_CLAUDE.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        self.path_env = bin_dir + os.pathsep + os.environ["PATH"]
+        self.folder = os.path.join(self.p, ".agentic-run", "qa", "milestone")
+
+    def args(self, scope="milestone", **over):
+        fields = dict(project=self.p, scope=scope, base_url="http://localhost:8080", hosts="localhost:8080", model="sonnet",
+                      env=None, effort=None, actions=None, minutes=None)
+        fields.update(over)
+        return argparse.Namespace(**fields)
+
+    def qa(self, mode="ok", verdict=None, scope="milestone", fake=(), **over):
+        caller = {"PATH": self.path_env, "FAKE_QA": mode, "FAKE_QA_VERDICT": json.dumps(verdict or agent_verdict())}
+        caller.update(fake)
+        with mock.patch.dict(os.environ, caller), mock.patch.object(ar, "SESSION_ENV_PREFIXES", FAKE_SESSION_VARIABLES), \
+                mock.patch.object(ar, "QA_POLL_SECONDS", 0.05):
+            return run(ar.cmd_qa, self.args(scope, **over))
+
+    def seen(self, folder=None):
+        return json.loads(read(os.path.join(folder or self.folder, "seen.json")))
+
+    def verdict(self, folder=None):
+        return json.loads(read(os.path.join(folder or self.folder, "qa.json")))
+
+    def listed(self, **models):
+        claude = {"provider": "claude", "cost": 1, "for": "x"}
+        write(self.defaults, json.dumps({
+            "providers": {"claude": {"cli": "claude"}, "codex": {"cli": "git"}, "other": {"cli": "git"}},
+            "models": {name: claude if entry is None else entry for name, entry in models.items()}}))
+
+
+class QaStart(QaCase):
+    def refused(self, mode="ok", **over):
+        out, err, code = self.qa(mode, **over)
+        self.assertEqual(code, 4, out + err)
+        self.assertFalse(os.path.exists(os.path.join(self.p, ".agentic-run", "qa")), "no session, no run folder")
+        return err
+
+    def test_the_session_is_the_role_agentic_qa_with_the_model_and_the_effort_asked_for(self):
+        out, err, code = self.qa("ok", verdict=clean_verdict(), effort="high")
+        self.assertEqual(code, 0, out + err)
+        argv = self.seen()["argv"]
+        self.assertEqual((argv[argv.index("--agent") + 1], argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1]),
+                         ("agentic-qa", "sonnet", "high"))
+        self.assertEqual(self.seen()["cwd"], os.path.realpath(self.folder))
+        self.assertEqual(self.seen()["env"]["AGENTIC_RUN_SESSION"], "qa")
+        self.assertEqual(self.seen()["env"]["AGENTIC_RUN_ROLE"], "checker")
+
+    def test_without_a_model_the_command_exits_4_before_any_session(self):
+        self.assertIn("--model", self.refused(model=None))
+
+    def test_a_model_the_defaults_do_not_list_exits_4_before_any_session(self):
+        self.listed(haiku=None)
+        err = self.refused(model="sonnet")
+        self.assertIn("'sonnet'", err)
+        self.assertIn("not listed", err)
+
+    def test_a_model_whose_provider_the_defaults_do_not_list_exits_4_before_any_session(self):
+        self.listed(x1={"provider": "nope"})
+        err = self.refused(model="x1")
+        self.assertIn("'nope'", err)
+        self.assertIn("providers", err)
+
+    def test_a_listed_claude_model_starts(self):
+        self.listed(sonnet=None)
+        self.assertEqual(self.qa("ok", verdict=clean_verdict())[2], 0)
+
+    def test_a_codex_model_exits_4_before_any_session_and_says_why(self):
+        self.listed(sol={"provider": "codex"})
+        err = self.refused(model="sol")
+        self.assertIn("'sol'", err)
+        self.assertIn("network", err)
+        self.assertIn("agentic-ticket-format.md", err)
+
+    def test_the_contract_must_say_batch(self):
+        self.contract(qa="off")
+        self.assertIn("qa", self.refused())
+
+    def test_a_base_url_outside_the_hosts_or_a_host_that_is_no_host_exits_4(self):
+        self.assertIn("origin", self.refused(base_url="http://localhost:9999"))
+        self.assertIn("origin", self.refused(base_url="http://example.com", hosts="example.com"))
+        self.assertIn("host", self.refused(hosts="local host,x"))
+
+    def test_the_command_is_registered_with_its_options(self):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "agentic-run.py"), "qa", "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for option in ("scope", "--base-url", "--hosts", "--model", "--env", "--effort", "--actions", "--minutes"):
+            self.assertIn(option, r.stdout)
+
+
+class QaScope(QaCase):
+    def test_milestone_is_every_story_of_the_file(self):
+        out, err, code = self.qa("ok", verdict=clean_verdict())
+        self.assertEqual(code, 0, out + err)
+        prompt = self.seen()["argv"][self.seen()["argv"].index("-p") + 1]
+        for story in ("S-01 · Wake the platform", "S-02 · Run the first scenario", "S-03 · Find the legal pages"):
+            self.assertIn(story, prompt)
+
+    def test_a_list_is_those_stories_and_names_its_run_folder(self):
+        out, err, code = self.qa("ok", verdict=clean_verdict(), scope="S-03,S-01")
+        self.assertEqual(code, 0, out + err)
+        folder = os.path.join(self.p, ".agentic-run", "qa", "S-03+S-01")
+        prompt = self.seen(folder)["argv"][self.seen(folder)["argv"].index("-p") + 1]
+        self.assertIn("S-03 · Find the legal pages", prompt)
+        self.assertIn("S-01 · Wake the platform", prompt)
+        self.assertNotIn("S-02", prompt)
+
+    def test_an_unknown_story_id_exits_4_before_any_session(self):
+        for scope in ("S-01,S-99", "S-99", "S-01,"):
+            out, err, code = self.qa("ok", scope=scope)
+            self.assertEqual(code, 4, scope)
+            self.assertIn("S-99" if "99" in scope else "''", err)
+            self.assertFalse(os.path.exists(os.path.join(self.p, ".agentic-run", "qa")))
+
+    def test_a_project_without_the_stories_file_or_a_story_without_a_journey_exits_4(self):
+        write(os.path.join(self.p, "docs", "stories.md"), "## S-01 · Only a title\nAs a visitor, I want x.\n")
+        out, err, code = self.qa("ok")
+        self.assertEqual(code, 4)
+        self.assertIn("S-01", err)
+        os.remove(os.path.join(self.p, "docs", "stories.md"))
+        self.assertEqual(self.qa("ok")[2], 4)
+
+
+class QaBrief(QaCase):
+    def plant(self):
+        """Every class the brief must not hold, each with its own canary: in a ticket title, the spec, the source, the history,
+        an earlier verdict, the files of a ticket run, a diff and a password."""
+        k = QA_CANARIES
+        self.ticket("A-2", title=k["title"] + " the dot says awake too early", milestone="M1")
+        write(os.path.join(self.p, "docs", "specs", "m7.md"), "# Spec\n%s\n" % k["spec"])
+        write(os.path.join(self.p, "src", "app.py"), "x = '%s'\n" % k["source"])
+        write(os.path.join(self.p, ".agentic-run", "A-2", "result.json"), json.dumps({"summary": k["result"]}))
+        write(os.path.join(self.p, ".agentic-run", "A-2", "brief.md"), "Model: opus. %s\n" % k["brief"])
+        write(os.path.join(self.p, ".agentic-run", "A-2", "review.json"), json.dumps({"findings": [{"problem": k["review"]}]}))
+        write(os.path.join(self.p, ".agentic-run", "A-2", "acceptance.json"), json.dumps({"criteria": [{"evidence": k["acceptance"]}]}))
+        write(os.path.join(self.p, ".agentic-run", "A-2", "round1.patch"), "diff --git a/f b/f\n+%s\n" % k["diff"])
+        write(os.path.join(self.p, ".claude", "secrets.txt"), "password: %s\n" % k["password"])
+        write(os.path.join(self.p, ".agentic-run", "qa", "earlier", "qa.json"),
+              json.dumps(dict(qa_verdict(), unproven=[k["prior"]])))
+        commit_all(self.p, k["history"])
+
+    def prompt(self, scope="milestone", **over):
+        out, err, code = self.qa("ok", verdict=clean_verdict(), scope=scope, **over)
+        self.assertEqual(code, 0, out + err)
+        argv = self.seen(os.path.join(self.p, ".agentic-run", "qa", scope))["argv"]
+        return argv[argv.index("-p") + 1]
+
+    def test_the_brief_holds_the_story_text_the_expected_behaviour_and_the_approved_targets(self):
+        prompt = self.prompt()
+        for part in ("As a visitor, I want to wake the platform, so that the showcase runs.", "1. A visitor opens any page.",
+                     "2. The notice says the platform is asleep.", "Base URL: http://localhost:8080",
+                     "Origins: http://localhost:8080", "150 actions and 90 minutes", self.folder):
+            self.assertIn(part, prompt)
+
+    def test_the_budget_defaults_are_150_and_90_for_milestone_and_60_and_20_for_a_list_and_can_be_set(self):
+        self.assertIn("60 actions and 20 minutes", self.prompt(scope="S-01"))
+        self.assertIn("7 actions and 3 minutes", self.prompt(actions=7, minutes=3))
+
+    def test_the_brief_holds_no_ticket_spec_source_history_earlier_verdict_run_file_diff_or_password(self):
+        self.plant()
+        prompt = self.prompt()
+        for kind, canary in QA_CANARIES.items():
+            self.assertNotIn(canary, prompt, kind)
+        for text in ("diff --git", "@@", "result.json", "brief.md", "review.json", "acceptance.json", "A-2", "PASSWORD-OF-A-DEMO",
+                     "**Needs", "**Source", "**Risk", "Known today", "wake.svelte.ts", "main spec", "frontend design"):
+            self.assertNotIn(text, prompt, text)
+
+    def test_the_parts_of_the_brief_pass_the_canary_check_and_a_canary_in_the_stories_is_found(self):
+        self.plant()
+        parts = ar.qa_brief(ar.qa_stories(self.p), ["S-01", "S-02"], "http://localhost:8080", ["http://localhost:8080"])
+        self.assertEqual(sorted(parts), ["expected", "stories", "targets"])
+        for kind, canary in QA_CANARIES.items():
+            self.assertEqual(ar.qa_task_problems(parts, canary), [], kind)
+        write(os.path.join(self.p, "docs", "stories.md"), STORIES_FILE.replace("2. The result appears.", "2. CANARY-IN-JOURNEY"))
+        leaked = ar.qa_brief(ar.qa_stories(self.p), ["S-02"], "http://localhost:8080", ["http://localhost:8080"])
+        self.assertEqual(ar.qa_task_problems(leaked, "CANARY-IN-JOURNEY"), ["task part 'expected' holds the canary"])
+
+
+class QaOrigins(QaCase):
+    def test_the_origins_of_the_hosts_are_http_for_loopback_and_https_for_the_rest(self):
+        self.assertEqual(ar.qa_origins(["localhost:8080", "127.0.0.1:3000", "example.com", "cdn.example.com:8443"]),
+                         ["http://localhost:8080", "http://127.0.0.1:3000", "https://example.com", "https://cdn.example.com:8443"])
+
+    def test_the_configuration_of_the_browser_tool_names_exactly_the_origins_of_the_hosts(self):
+        out, err, code = self.qa("ok", verdict=clean_verdict(), hosts="localhost:8080,cdn.example.com", base_url="http://localhost:8080")
+        self.assertEqual(code, 0, out + err)
+        config = json.loads(read(os.path.join(self.folder, "qa-mcp.json")))
+        self.assertEqual(list(config["mcpServers"]), ["browser"])
+        args = config["mcpServers"]["browser"]["args"]
+        self.assertEqual(args[args.index("--allowed-origins") + 1].split(";"), ["http://localhost:8080", "https://cdn.example.com"])
+        self.assertTrue(any(a.startswith("@playwright/mcp@") and re.fullmatch(r"@playwright/mcp@\d+\.\d+\.\d+", a) for a in args))
+        argv = self.seen()["argv"]
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--mcp-config") + 1], os.path.join(self.folder, "qa-mcp.json"))
+        self.assertNotIn("--add-dir", argv)
+
+    def test_the_browser_goes_through_a_proxy_of_the_script_that_holds_the_same_origins(self):
+        self.qa("ok")
+        args = json.loads(read(os.path.join(self.folder, "qa-mcp.json")))["mcpServers"]["browser"]["args"]
+        self.assertRegex(args[args.index("--proxy-server") + 1], r"^http://127\.0\.0\.1:\d+$")
+
+
+class Servers:
+    """Two local servers: A answers, and sends /go on to B; B counts what reaches it."""
+
+    def __init__(self):
+        outer = self
+        self.reached = []
+
+        class A(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/go":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:%d/secret" % outer.b.server_address[1])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    body = b"A answers"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        class B(A):
+            def do_GET(self):
+                outer.reached.append(self.path)
+                super().do_GET()
+
+        self.a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), A)
+        self.b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), B)
+        self.threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (self.a, self.b)]
+        for thread in self.threads:
+            thread.start()
+
+    def close(self):
+        for server in (self.a, self.b):
+            server.shutdown()
+            server.server_close()
+
+
+def through(proxy_port, url, hops=4):
+    """What a browser does with a proxy: every request, a redirect's included, goes to the proxy with the full URL."""
+    for _ in range(hops):
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+        conn.request("GET", url)
+        response = conn.getresponse()
+        body = response.read()
+        if response.status in (301, 302, 303, 307, 308):
+            url = response.getheader("Location")
+            continue
+        return response.status, body
+    raise AssertionError("too many redirects")
+
+
+class QaProxy(unittest.TestCase):
+    def setUp(self):
+        self.servers = Servers()
+        self.addCleanup(self.servers.close)
+        self.a_port, self.b_port = self.servers.a.server_address[1], self.servers.b.server_address[1]
+
+    def test_a_permitted_origin_is_reached_through_the_proxy(self):
+        with ar.origin_proxy(["http://127.0.0.1:%d" % self.a_port]) as port:
+            self.assertEqual(through(port, "http://127.0.0.1:%d/ok" % self.a_port), (200, b"A answers"))
+
+    def test_an_out_of_scope_origin_is_denied_and_never_reached(self):
+        with ar.origin_proxy(["http://127.0.0.1:%d" % self.a_port]) as port:
+            status, body = through(port, "http://127.0.0.1:%d/secret" % self.b_port)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.servers.reached, [])
+
+    def test_a_redirect_from_a_permitted_origin_to_a_forbidden_one_is_denied_at_the_second_hop(self):
+        with ar.origin_proxy(["http://127.0.0.1:%d" % self.a_port]) as port:
+            status, body = through(port, "http://127.0.0.1:%d/go" % self.a_port)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.servers.reached, [], "the forbidden server saw no request")
+
+    def test_the_same_redirect_is_followed_when_both_origins_are_permitted(self):
+        origins = ["http://127.0.0.1:%d" % p for p in (self.a_port, self.b_port)]
+        with ar.origin_proxy(origins) as port:
+            self.assertEqual(through(port, "http://127.0.0.1:%d/go" % self.a_port), (200, b"A answers"))
+        self.assertEqual(self.servers.reached, ["/secret"])
+
+    def connect(self, port, target):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target, target)).encode())
+            answer = s.recv(4096).split(b"\r\n")[0]
+            if b" 200 " not in answer:
+                return answer
+            s.sendall(b"GET /ok HTTP/1.0\r\n\r\n")
+            data = b""
+            while chunk := s.recv(4096):
+                data += chunk
+            return answer, data
+
+    def test_a_tunnel_is_opened_only_to_a_permitted_origin(self):
+        with ar.origin_proxy(["https://localhost:%d" % self.a_port]) as port:
+            answer, data = self.connect(port, "localhost:%d" % self.a_port)
+            denied = self.connect(port, "127.0.0.1:%d" % self.b_port)
+        self.assertIn(b"200", answer)
+        self.assertTrue(data.endswith(b"A answers"))
+        self.assertIn(b"403", denied)
+        self.assertEqual(self.servers.reached, [])
+
+
+class QaGuard(unittest.TestCase):
+    guard = os.path.join(HERE, "guard.py")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.realpath(tmp.name)
+        self.folder = os.path.join(self.root, ".agentic-run", "qa", "milestone")
+        os.makedirs(self.folder)
+
+    def hook(self, name, tool_input, session="qa", **env):
+        env = dict(os.environ, AGENTIC_RUN_SESSION=session, AGENTIC_RUN_QA_DIR=self.folder, AGENTIC_RUN_QA_ACTIONS="3", **env)
+        env.pop("AGENTIC_RUN_FORBIDDEN", None)
+        return subprocess.run([sys.executable, self.guard], input=json.dumps({"tool_name": name, "tool_input": tool_input}),
+                              capture_output=True, text=True, env=env, cwd=self.folder)
+
+    def refused(self, name, tool_input, **env):
+        r = self.hook(name, tool_input, **env)
+        self.assertEqual(r.returncode, 2, (name, tool_input, r.stderr))
+        self.assertIn("agentic-run:", r.stderr)
+
+    def allowed(self, name, tool_input, **env):
+        r = self.hook(name, tool_input, **env)
+        self.assertEqual(r.returncode, 0, (name, tool_input, r.stderr))
+
+    def test_a_write_outside_the_run_folder_is_refused(self):
+        self.refused("Write", {"file_path": os.path.join(self.root, "docs", "x.md"), "content": "x"})
+
+    def test_an_edit_outside_the_run_folder_is_refused(self):
+        self.refused("Edit", {"file_path": os.path.join(self.root, "src", "app.py"), "old_string": "a", "new_string": "b"})
+        self.refused("MultiEdit", {"file_path": "../../../src/app.py", "edits": []})
+        self.refused("NotebookEdit", {"notebook_path": os.path.join(self.root, "n.ipynb")})
+
+    def test_a_path_that_leaves_the_folder_by_dots_or_a_link_is_refused(self):
+        self.refused("Write", {"file_path": "../escape.md", "content": "x"})
+        os.symlink(self.root, os.path.join(self.folder, "link"))
+        self.refused("Write", {"file_path": os.path.join(self.folder, "link", "escape.md"), "content": "x"})
+        self.refused("Write", {"file_path": self.folder + "-sibling/x.md", "content": "x"})
+
+    def test_a_write_or_edit_inside_the_run_folder_is_allowed(self):
+        self.allowed("Write", {"file_path": os.path.join(self.folder, "qa.json"), "content": "{}"})
+        self.allowed("Write", {"file_path": "evidence/F-1.png", "content": "x"})
+        self.allowed("Edit", {"file_path": os.path.join(self.folder, "qa.json"), "old_string": "a", "new_string": "b"})
+
+    def test_a_session_that_is_not_qa_is_not_held_to_the_folder(self):
+        self.allowed("Write", {"file_path": os.path.join(self.root, "docs", "x.md"), "content": "x"}, session="worker")
+        self.allowed("Bash", {"command": "git commit -m x"}, session="worker")
+
+    def test_a_qa_session_without_its_folder_cannot_be_checked_and_is_refused(self):
+        env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_QA_DIR"}
+        r = subprocess.run([sys.executable, self.guard], input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": "x"}}),
+                           capture_output=True, text=True, env=dict(env, AGENTIC_RUN_SESSION="qa"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("could not check", r.stderr)
+
+    def git(self, command):
+        return self.hook("Bash", {"command": command})
+
+    def refuse_git(self, command):
+        for text in (command, "cd x && " + command, "rtk " + command, "git -C /repo " + command[4:]):
+            r = self.git(text)
+            self.assertEqual(r.returncode, 2, text)
+            self.assertIn("agentic-run:", r.stderr)
+
+    def test_git_commit_is_refused(self):
+        self.refuse_git("git commit -m x")
+
+    def test_git_push_is_refused(self):
+        self.refuse_git("git push origin main")
+
+    def test_git_checkout_is_refused(self):
+        self.refuse_git("git checkout other")
+
+    def test_git_switch_is_refused(self):
+        self.refuse_git("git switch other")
+
+    def test_git_reset_is_refused(self):
+        self.refuse_git("git reset --hard HEAD~1")
+
+    def test_git_merge_is_refused(self):
+        self.refuse_git("git merge other")
+
+    def test_git_rebase_is_refused(self):
+        self.refuse_git("git rebase main")
+
+    def test_git_tag_is_refused(self):
+        self.refuse_git("git tag v1")
+        self.assertEqual(self.git("git tag -d v1").returncode, 2)
+
+    def test_git_branch_with_a_name_is_refused(self):
+        self.refuse_git("git branch feature")
+        for command in ("git branch -D feature", "git branch -m old new", "git branch -f feature HEAD~1"):
+            self.assertEqual(self.git(command).returncode, 2, command)
+
+    def test_every_other_git_command_that_changes_a_repo_is_refused(self):
+        for command in ("git add .", "git rm f", "git mv a b", "git restore f", "git stash", "git cherry-pick abc", "git revert abc",
+                        "git clean -fd", "git pull", "git apply p.diff", "git update-ref refs/heads/x HEAD", "git worktree add x"):
+            self.assertEqual(self.git(command).returncode, 2, command)
+
+    def test_reading_git_is_allowed(self):
+        for command in ("git status", "git log --oneline -3", "git diff HEAD~1", "git branch", "git branch -a", "git branch --list",
+                        "git tag", "git tag -l", "git show HEAD", "echo git commit"):
+            self.assertEqual(self.git(command).returncode, 0, command)
+
+    def test_the_browser_tool_is_counted_and_refused_beyond_the_ceiling(self):
+        for n in range(3):
+            self.allowed("mcp__browser__browser_click", {})
+        self.refused("mcp__browser__browser_navigate", {"url": "http://x"})
+        lines = read(os.path.join(self.folder, "actions.jsonl")).splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(json.loads(lines[0])["tool"], "mcp__browser__browser_click")
+        self.assertIn("budget", self.hook("mcp__browser__browser_click", {}).stderr)
+
+    def test_a_tool_other_than_the_browser_is_not_counted(self):
+        self.allowed("Bash", {"command": "ls"})
+        self.allowed("Read", {"file_path": "x"})
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "actions.jsonl")))
+
+
+class QaSupervisor(QaCase):
+    def test_a_session_that_never_ends_is_ended_at_the_minute_budget_and_its_run_folder_is_kept(self):
+        started = time.time()
+        out, err, code = self.qa("hang", minutes=0.02)
+        self.assertLess(time.time() - started, 30)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("ended at the minute budget", out + err)
+        self.assertIn("qa.json", err)
+        self.assertTrue(os.path.isfile(os.path.join(self.folder, "seen.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.folder, "died-qa-r1.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.folder, "sessions.jsonl")))
+
+    def test_a_verdict_written_before_the_end_is_kept_and_the_unfinished_stories_are_reported(self):
+        partial = agent_verdict(stories=[{"id": "S-01", "result": "fail"}])
+        out, err, code = self.qa("write-then-hang", verdict=partial, minutes=0.02)
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("ended at the minute budget", out)
+        self.assertIn("Unfinished stories: S-02, S-03", out.splitlines())
+        self.assertEqual(self.verdict()["budget"]["minutes"], 0.0)
+
+    def test_a_session_that_finishes_all_stories_reports_none_unfinished(self):
+        verdict = agent_verdict(stories=[{"id": "S-01", "result": "pass"}, {"id": "S-02", "result": "pass"},
+                                         {"id": "S-03", "result": "pass"}], findings=[])
+        out, err, code = self.qa("ok", verdict=verdict)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Unfinished", out)
+
+    def test_a_skipped_story_is_unfinished(self):
+        verdict = agent_verdict(stories=[{"id": "S-01", "result": "pass"}, {"id": "S-02", "result": "skipped"},
+                                         {"id": "S-03", "result": "pass"}], findings=[])
+        self.assertIn("Unfinished stories: S-02", self.qa("ok", verdict=verdict)[0].splitlines())
+
+    def test_the_hooks_the_script_configures_stop_the_browser_tool_at_the_action_ceiling(self):
+        calls = [["mcp__browser__browser_click", {}]] * 5 + [["Bash", {"command": "ls"}]]
+        out, err, code = self.qa("hooks", fake={"FAKE_HOOK_CALLS": json.dumps(calls)}, actions=3)
+        self.assertEqual(code, 3, out + err)
+        codes = [c for _, c in json.loads(read(os.path.join(self.folder, "hooks.json")))]
+        self.assertEqual(codes, [0, 0, 0, 2, 2, 0])
+        self.assertEqual(self.verdict()["budget"]["actions"], 3)
+
+    def test_the_hooks_cover_the_shell_the_file_tools_and_the_browser_tool(self):
+        self.qa("ok")
+        hooks = json.loads(self.seen()["argv"][self.seen()["argv"].index("--settings") + 1])["hooks"]["PreToolUse"]
+        self.assertEqual([h["matcher"] for h in hooks], ["Bash", "Write|Edit|MultiEdit|NotebookEdit", "mcp__browser__.*"])
+        self.assertEqual({h["hooks"][0]["command"] for h in hooks}, {ar.GUARD})
+        env = self.seen()["env"]
+        self.assertEqual((env["AGENTIC_RUN_QA_DIR"], env["AGENTIC_RUN_QA_ACTIONS"]), (os.path.realpath(self.folder), "150"))
+
+
+class QaVerdictAfterTheSession(QaCase):
+    def test_a_missing_qa_json_exits_4_and_names_the_file(self):
+        out, err, code = self.qa("none")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("qa.json is missing", err)
+        self.assertTrue(os.path.isdir(self.folder))
+
+    def test_a_qa_json_that_is_no_json_exits_4(self):
+        out, err, code = self.qa("invalid")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("qa.json is not JSON", err)
+
+    def test_an_invalid_verdict_exits_4_with_a_line_naming_each_fault(self):
+        bad = agent_verdict(findings=[qa_finding(oracle="", severity="critical")])
+        out, err, code = self.qa("ok", verdict=bad)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("qa.json: findings[0].oracle is empty", err)
+        self.assertIn("qa.json: findings[0].severity", err)
+        self.assertNotIn("DRAFT", out)
+
+    def test_the_fields_the_script_owns_are_set_by_it_whatever_the_agent_wrote(self):
+        lying = dict(agent_verdict(), env="prod", base_url="https://elsewhere.example", sha={"x": "y"},
+                     budget={"actions": 999, "minutes": 0, "usd": 0, "model": "m", "effort": "e", "tokens": {}})
+        out, err, code = self.qa("ok", verdict=lying, effort="high")
+        self.assertEqual(code, 3, out + err)
+        v = self.verdict()
+        self.assertEqual((v["env"], v["base_url"]), ("stack", "http://localhost:8080"))
+        self.assertEqual(v["sha"], {"app": git(self.p, "rev-parse", "HEAD")})
+        self.assertEqual(v["budget"]["actions"], 0)
+        self.assertEqual(v["budget"]["model"], "resolved-sonnet")
+        self.assertEqual(v["budget"]["effort"], "high")
+        self.assertEqual(v["budget"]["usd"], 0.5)
+        self.assertIsInstance(v["budget"]["minutes"], float)
+        self.assertEqual(v["budget"]["tokens"], {"input_tokens": 11, "cache_creation_input_tokens": 2,
+                                                 "cache_read_input_tokens": 3, "output_tokens": 5})
+        self.assertEqual(ar.qa_problems(v), [])
+
+    def test_the_env_is_stack_for_loopback_hosts_and_must_be_named_for_others(self):
+        out, err, code = self.qa("ok", hosts="example.com", base_url="https://example.com")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("--env", err)
+        out, err, code = self.qa("ok", hosts="example.com", base_url="https://example.com", env="prod")
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.verdict()["env"], "prod")
+
+    def test_a_cost_the_provider_did_not_report_is_unknown_and_never_zero(self):
+        out, err, code = self.qa("ok", fake={"FAKE_NO_COST": "1"})
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(self.verdict()["budget"]["usd"], "unknown")
+
+    def test_a_run_of_the_same_scope_keeps_the_earlier_run_folder(self):
+        self.qa("ok")
+        write(os.path.join(self.folder, "marker.txt"), "first")
+        self.qa("ok")
+        kept = [d for d in os.listdir(os.path.join(self.p, ".agentic-run", "qa")) if d.startswith("milestone-")]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(read(os.path.join(self.p, ".agentic-run", "qa", kept[0], "marker.txt")), "first")
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "marker.txt")))
+
+
+class QaFindings(QaCase):
+    def earlier(self, **over):
+        write(os.path.join(self.p, ".agentic-run", "qa", "earlier", "qa.json"), json.dumps(dict(qa_verdict(), **over)))
+
+    def test_a_finding_with_the_fingerprint_of_an_earlier_run_is_marked_a_duplicate_of_it_and_a_new_one_is_not(self):
+        self.earlier()
+        verdict = agent_verdict(findings=[qa_finding(), qa_finding(id="F-2", severity="major", fingerprint="state|/|visitor|error")])
+        out, err, code = self.qa("ok", verdict=verdict)
+        first, second = self.verdict()["findings"]
+        self.assertEqual((first["duplicate_of"], second["duplicate_of"]), ("earlier/F-1", None))
+        self.assertEqual(code, 3, "the new major still counts")
+        self.assertIn("duplicate of earlier/F-1", [l for l in out.splitlines() if "journey|/|visitor|wake-button" in l][0])
+
+    def test_a_blocker_that_only_repeats_an_earlier_finding_does_not_fail_the_pass(self):
+        self.earlier()
+        out, err, code = self.qa("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.verdict()["findings"][0]["duplicate_of"], "earlier/F-1")
+        self.assertNotIn("DRAFT", out)
+
+    def test_an_earlier_verdict_that_cannot_be_read_is_no_earlier_finding(self):
+        write(os.path.join(self.p, ".agentic-run", "qa", "broken", "qa.json"), "{not json")
+        self.assertEqual(self.qa("ok")[2], 3)
+        self.assertIsNone(self.verdict()["findings"][0]["duplicate_of"])
+
+
+class QaOutcome(QaCase):
+    def one(self, severity, becomes="ticket", **over):
+        return agent_verdict(findings=[qa_finding(severity=severity, becomes=becomes, **over)])
+
+    def tickets(self):
+        return sorted(glob.glob(os.path.join(self.p, "docs", "epics", "**", "*.md"), recursive=True))
+
+    def test_a_blocker_exits_3_and_a_line_names_severity_class_story_becomes_and_fingerprint(self):
+        before = self.tickets()
+        out, err, code = self.qa("ok", verdict=self.one("blocker"))
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("\t".join(["blocker", "journey", "S-01", "ticket", "journey|/|visitor|wake-button"]), out.splitlines())
+        self.assertEqual(self.tickets(), before, "no ticket file")
+
+    def test_a_major_exits_3(self):
+        out, err, code = self.qa("ok", verdict=self.one("major", fingerprint="state|/|visitor|error"))
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("\t".join(["major", "journey", "S-01", "ticket", "state|/|visitor|error"]), out.splitlines())
+
+    def test_a_minor_exits_0_and_still_prints_its_line(self):
+        out, err, code = self.qa("ok", verdict=self.one("minor", becomes="record"))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("\t".join(["minor", "journey", "S-01", "record", "journey|/|visitor|wake-button"]), out.splitlines())
+        self.assertNotIn("DRAFT", out)
+
+    def test_an_owner_finding_exits_0_and_goes_to_the_owner_inbox_under_one_heading(self):
+        verdict = agent_verdict(findings=[qa_finding(id="F-1", severity="owner", becomes="owner", actual="the page says x",
+                                                     expected="the page says y", fingerprint="usability|/|visitor|title"),
+                                          qa_finding(id="F-2", severity="owner", becomes="owner", actual="the menu is long",
+                                                     expected="a short menu", fingerprint="usability|/|visitor|menu")])
+        inbox = os.path.join(self.p, "docs", "workflow", "decisions.md")
+        out, err, code = self.qa("ok", verdict=verdict)
+        self.assertEqual(code, 0, out + err)
+        text = read(inbox)
+        self.assertEqual(text.count("## %s · QA milestone" % TODAY), 1)
+        lines = text.split("## %s · QA milestone\n" % TODAY)[1].strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all(l.startswith("- ") for l in lines))
+        self.assertIn("the page says x", lines[0])
+        self.assertIn("usability|/|visitor|title", lines[0])
+        self.assertNotIn("DRAFT", out)
+
+    def test_no_owner_finding_leaves_the_inbox_alone(self):
+        inbox = os.path.join(self.p, "docs", "workflow", "decisions.md")
+        before = read(inbox)
+        self.qa("ok", verdict=self.one("blocker"))
+        self.assertEqual(read(inbox), before)
+
+    def test_a_finding_that_becomes_a_ticket_or_a_test_gets_a_draft_and_no_ticket_file(self):
+        before = self.tickets()
+        verdict = agent_verdict(findings=[
+            qa_finding(id="F-1", steps=["open the site", "press wake"], actual="the button is gone", expected="the button stays"),
+            qa_finding(id="F-2", severity="major", becomes="test", fingerprint="a|b|c|d", actual="x", expected="y",
+                       oracle="S-02: it works", steps=["one"]),
+            qa_finding(id="F-3", severity="minor", becomes="record", fingerprint="e|f|g|h")])
+        out, err, code = self.qa("ok", verdict=verdict)
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(out.count("DRAFT "), 2)
+        draft = out.split("DRAFT F-1")[1].split("DRAFT F-2")[0]
+        for part in ("Fix: S-01 journey: the button is gone", "open the site", "press wake", "Expected: the button stays",
+                     "Actual: the button is gone", "Oracle: S-01: the wake button stays until the site is awake"):
+            self.assertIn(part, draft)
+        self.assertIn("DRAFT F-2 (test)", out)
+        self.assertNotIn("DRAFT F-3", out)
+        self.assertEqual(self.tickets(), before)
+
+    def test_the_budget_of_the_session_is_written_into_the_verdict_and_the_report_prints_one_line_per_run(self):
+        self.qa("ok", verdict=agent_verdict(findings=[
+            qa_finding(id="F-1"), qa_finding(id="F-2", severity="major", fingerprint="b|b|b|b", becomes="test"),
+            qa_finding(id="F-3", severity="minor", fingerprint="c|c|c|c", becomes="record"),
+            qa_finding(id="F-4", severity="owner", fingerprint="d|d|d|d", becomes="owner")]), effort="high")
+        out, err, code = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))
+        line = [l for l in out.splitlines() if l.startswith("QA ")]
+        self.assertEqual(len(line), 1, out)
+        budget = self.verdict()["budget"]
+        self.assertEqual(line[0], "QA milestone · %s · resolved-sonnet · %s min · $0.50 · blocker 1, major 1, minor 1, owner 1 · "
+                                  "1 became a ticket" % (TODAY, budget["minutes"]))
+
+    def test_the_report_prints_an_unknown_cost_as_unknown_and_no_line_without_a_qa_run(self):
+        self.assertNotIn("\nQA ", run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0])
+        self.qa("ok", fake={"FAKE_NO_COST": "1"})
+        out = run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None))[0]
+        self.assertRegex(out, r"QA milestone · \S+ · resolved-sonnet · [\d.]+ min · unknown · ")
+
+
+class QaTextsOfTheCommand(unittest.TestCase):
+    BASE = os.path.join(HERE, "..", "..", "..")
+
+    def test_the_format_describes_the_command_its_options_the_run_folder_the_exit_codes_and_the_known_limits(self):
+        text = read(os.path.join(self.BASE, "skills", "agentic-run", "agentic-ticket-format.md"))
+        section = text.split("## `ar qa`", 1)[1].split("\n## ", 1)[0]
+        for words in ("--base-url", "--hosts", "--model", "--env", "--effort", "--actions", "--minutes", "docs/stories.md",
+                      ".agentic-run/qa/<scope>/", "qa.json", "qa-mcp.json", "actions.jsonl", "exit 0", "exit 3", "exit 4", "exit 5",
+                      "150 actions and 90 minutes", "60 actions and 20 minutes", "duplicate_of", "owner inbox", "QA <scope>",
+                      "--proxy-server", "does not serve as a security boundary", "does not affect redirects", "Codex",
+                      "network", "not a sandbox", "unfinished", "a proof that the permission profile"):
+            self.assertIn(words, section, words)
+
+    def test_the_run_skill_names_the_command_and_what_the_master_does_with_the_exit_code(self):
+        text = read(os.path.join(self.BASE, "skills", "agentic-run", "SKILL.md"))
+        for words in ("`ar qa`", "--base-url", "--hosts", "exit 3", "exit 4", ".agentic-run/qa/"):
+            self.assertIn(words, text, words)
+        self.assertNotIn("which MAN-66 adds", text)
+        self.assertIn("A Codex model is refused", text)
+
+    def test_the_role_leaves_sha_env_base_url_and_budget_to_the_script(self):
+        text = read(os.path.join(HERE, "..", "..", "..", "agents", "agentic-qa.md"))
+        self.assertIn("The script that started you writes `sha`, `env`, `base_url` and `budget`", text)
 
 
 if __name__ == "__main__":
