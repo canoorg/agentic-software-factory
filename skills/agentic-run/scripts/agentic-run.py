@@ -79,6 +79,7 @@ STATUSES = ("open", "in-progress", "checked", WAITING_MERGE, WAITING, DONE, "blo
 HOLDS_REPOS = {WAITING_MERGE: "waits for its merge request", WAITING: "waits at the pipeline gate"}
 SESSION_ROLES = {"agentic-worker": "worker", "agentic-acceptance": "acceptance", "agentic-reviewer": "review"}
 POLL_SECONDS = 15
+DIED_LINES = 40
 GATE_MINUTES = 180
 MERGE_MINUTES = 60
 LIMIT_STEP_SECONDS = POLL_SECONDS
@@ -1463,7 +1464,8 @@ class Sessions:
             try:
                 sess = json.loads(out)
             except ValueError:
-                sess = {"is_error": True, "result": (err or out).strip()[-300:]}
+                sess = {"is_error": True, "result": self.died(proc, role, round_no, out, err)}
+                self.total["unreported_cost"] = True
         # to check token counts later
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
@@ -1496,6 +1498,17 @@ class Sessions:
             self.total["unreported_cost"] = True
         self.total["turns"] = self.total.get("turns", 0) + (entry["turns"] or 0)
         return entry["message"] or ("no message" if entry["error"] else "")
+
+    def died(self, proc, role, round_no, out, err):
+        """Keeps how a session ended that returned no result, with the end of its output, and says it in one line after
+        what it wrote last."""
+        how = "killed by signal %d" % -proc.returncode if proc.returncode < 0 else "exit %d" % proc.returncode
+        name = "died-%s-r%d.txt" % (role, round_no)
+        with open(os.path.join(self.run, name), "w", encoding="utf-8") as f:
+            f.write("%s\n\nstandard output:\n%s\n\nstandard error:\n%s\n" % (how, *(
+                "\n".join(text.splitlines()[-DIED_LINES:]) for text in (out, err))))
+        return " ".join(filter(None, [(err or out).strip()[-150:], "%s of round %d ended without a result, %s; its last output "
+                                      "is in %s" % (role, round_no, how, name)]))
 
     def finish_codex(self, proc, role, out):
         if getattr(proc, "tr_launch_error", None):
@@ -2346,7 +2359,7 @@ def start_ticket(a, ctx):
     commits = [git(path, "rev-parse", "--short", "HEAD") for _, _, path in wt_repos]
     if code == 0:
         note_judged(run, t, {name: path for name, _, path in wt_repos})
-    requested, merge_failed = merge_sequence(c, [r for r in repos if requests_merge(r[1])]), False
+    requested, merge_failed = markers_first(merge_sequence(c, [r for r in repos if requests_merge(r[1])]), wt_of, main), False
     if code == 0 and not a.no_merge and requested:
         use_reads_log(project)
         try:
@@ -2669,6 +2682,19 @@ def forget_auto_merge(run, name, kind):
 
 def merge_request_url(name, cfg, iid):
     return "%s/merge_requests/%s" % (gitlab_api(name, cfg), iid)
+
+
+def markers_first(sequence, wt_of, main):
+    """The merge order of a ticket with every repo first whose branch holds nothing but markers for another repo of the
+    ticket. A marker is a file `.<repo>/<slug>`: it makes the pipeline read the ticket branch of that repo, which the
+    merge of that repo deletes."""
+    names = [name for name, _, _ in sequence]
+
+    def only_marks(repo):
+        changed = git(wt_of[repo[0]], "diff", "--name-only", main + "...HEAD").splitlines()
+        return bool(changed) and all(file.startswith(tuple(".%s/" % name for name in names)) for file in changed)
+
+    return sorted(sequence, key=lambda repo: not only_marks(repo))
 
 
 def merge_sequence(c, requested):
@@ -3806,7 +3832,7 @@ def take_up_merge(project, c, t):
     commits, problems, unreviewed = st.get("commit", "").split(), [], False
     note_event(run, WAITING_MERGE, rounds, "merge")
     try:
-        for repo in requested:
+        for repo in markers_first(requested, wt_of, main):
             if not merge_step(project, c, t, run, repo, wt_of, rounds):
                 note_event(run, WAITING_MERGE, rounds, "master")
                 print("TICKET %s: STILL WAITING (%s) after %s min" % (
