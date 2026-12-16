@@ -20,3 +20,9 @@ description = "The token of the tests of the workflow script is an invented valu
 condition = "AND"
 paths = ['''skills/agentic-run/scripts/test_agentic_run\.py''']
 regexes = ['''glpat-test-token-7f3a9c''']
+
+[[allowlists]]
+description = "An invented token in the history: the tests of the setup pull job, deleted with MAN-140, showed with it that no call carries a token; no service knows it"
+condition = "AND"
+paths = ['''skills/agentic-run/scripts/test_pull_setup\.py''']
+regexes = ['''ghp_0123456789abcdefghijklmnopqrstuvwxyz''', '''ghp_zyxwvutsrqponmlkjihgfedcba9876543210''']
