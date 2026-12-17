@@ -208,7 +208,13 @@ asked = [args[args.index("--model") + 1], env.get("ANTHROPIC_DEFAULT_OPUS_MODEL"
          env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5")]
 session = os.path.abspath(__file__) + ".fake"
 with open(os.path.join(run, "launches.jsonl"), "a") as log:
-    log.write(json.dumps({"args": args, "env": dict(os.environ), "settings": sorted(settings)}) + "\n")
+    given = [args[i + 1] for i, a in enumerate(args) if a == "--append-system-prompt-file"]
+    if "--mcp-config" in args:
+        rest = args[args.index("--mcp-config") + 1:]
+        given += rest[:next((i for i, a in enumerate(rest) if a.startswith("--")), len(rest))]
+    files = {path: {"text": open(path).read(), "mode": oct(os.stat(path).st_mode & 0o777),
+                    "folder_mode": oct(os.stat(os.path.dirname(path)).st_mode & 0o777)} for path in given}
+    log.write(json.dumps({"args": args, "env": dict(os.environ), "settings": sorted(settings), "files": files}) + "\n")
 if "ANTHROPIC_BASE_URL" not in env:
     with open(os.path.join(run, "anthropic.jsonl"), "a") as log:
         log.write(json.dumps(asked) + "\n")
@@ -385,7 +391,8 @@ class Routes(test_agentic_run.Start):
         servers = {"mcpServers": {"main": {"command": "true"}}}
         home = os.path.join(self.root, "home")
         plugin = os.path.join(home, ".claude", "plugins", "cache", "market", "probe", "v1")
-        write(os.path.join(plugin, ".mcp.json"), json.dumps({"probe": {"command": "python3",
+        token = "made-up-token-31"
+        write(os.path.join(plugin, ".mcp.json"), json.dumps({"probe": {"command": "python3", "env": {"TOKEN": token},
                                                                        "args": ["${CLAUDE_PLUGIN_ROOT}/server.py"]}}))
         write(os.path.join(home, ".claude", "plugins", "installed_plugins.json"), json.dumps(
             {"version": 2, "plugins": {"probe@market": [{"scope": "user", "installPath": plugin}]}}))
@@ -412,20 +419,69 @@ class Routes(test_agentic_run.Start):
         write(os.path.join(lib, ".mcp.json"), json.dumps({"mcpServers": {"uncommitted": {"command": "true"}}}))
         sessions = ar.Sessions(self.p, self.p, self.run_dir, [{"path": ".", "mcp": "mcp.json", "plugins": ["probe@market"]}, {"path": "../lib"}], ar.load_contract(self.p))
         self.assertEqual(sorted(sessions.mcp), ["lib", "main", "plugin_probe_probe", "root"])
+        git(self.p, "checkout", "-q", "-b", "ticket/A-1")
+        write(os.path.join(self.p, "AGENTS.md"), "RULE-BRANCH\n")
+        test_agentic_run.commit_all(self.p, "A-1: a rule on the ticket branch from an earlier start")
+        git(self.p, "checkout", "-q", "main")
         self.brief("Worker: sonnet. Acceptance: deepseek-flash. Review: sonnet.")
         out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_PLANT=json.dumps(plant))
         self.assertEqual(code, 0, out + err)
         self.assertEqual(elsewhere.seen, [])
-        for launch in self.rows("launches.jsonl"):
-            args = launch["args"]
+        launches = self.rows("launches.jsonl")
+        self.assertEqual(sorted(launch["env"]["AGENTIC_RUN_SESSION"] for launch in launches), ["acceptance", "review", "worker"])
+        for launch in launches:
+            args, role = launch["args"], launch["env"]["AGENTIC_RUN_SESSION"]
             self.assertEqual(args[args.index("--setting-sources") + 1], "user")
             self.assertIn("--strict-mcp-config", args)
+            self.assertNotIn(token, json.dumps(args))
             given = args[args.index("--mcp-config") + 1:args.index("--mcp-config") + 3]
-            self.assertEqual(json.loads(given[0]), {"mcpServers": dict(servers["mcpServers"], root={"command": "true"}, **{
-                "plugin_probe_probe": {"command": "python3", "args": [plugin + "/server.py"]}})})
-            self.assertEqual(given[1], os.path.join(home, ".claude.json"))
-            rules = read(args[args.index("--append-system-prompt-file") + 1])
-            self.assertEqual((rules.count("RULE-MAIN"), rules.count("RULE-DOT"), "RULE-WORKTREE" in rules), (1, 1, False))
+            self.assertEqual(json.loads(launch["files"][given[0]]["text"]), {"mcpServers": dict(
+                servers["mcpServers"], root={"command": "true"}, **{
+                    "plugin_probe_probe": {"command": "python3", "env": {"TOKEN": token}, "args": [plugin + "/server.py"]}})})
+            self.assertEqual(given[1] == os.path.join(home, ".claude.json"), role == "worker")
+            rules = args[args.index("--append-system-prompt-file") + 1]
+            for path in (given[0], rules):
+                self.assertEqual((launch["files"][path]["mode"], launch["files"][path]["folder_mode"]), ("0o600", "0o700"))
+                self.assertFalse(os.path.exists(os.path.dirname(path)))
+                self.assertFalse(os.path.dirname(path).startswith(self.p))
+            rules = launch["files"][rules]["text"]
+            self.assertEqual((rules.count("RULE-MAIN"), rules.count("RULE-DOT"), "RULE-WORKTREE" in rules, "RULE-BRANCH" in rules),
+                             (1, 1, False, False))
+
+    def test_mcp_servers_that_clash_and_a_broken_record_of_the_installed_plugins_end_the_start(self):
+        lib = os.path.join(self.root, "lib")
+        test_agentic_run.init_repo(lib)
+        for folder, server in ((self.p, {"command": "true"}), (lib, {"command": "false"})):
+            write(os.path.join(folder, ".mcp.json"), json.dumps({"mcpServers": {"shared": server, "same": {"command": "x"}}}))
+            test_agentic_run.commit_all(folder, "servers")
+        c = ar.load_contract(self.p)
+        _, err, code = run(ar.Sessions, self.p, self.p, self.run_dir, [{"path": "."}, {"path": "../lib"}], c)
+        self.assertEqual(code, 4, err)
+        self.assertIn("MCP server 'shared' is defined differently by %s and %s" % (
+            os.path.join(self.p, ".mcp.json"), os.path.join(lib, ".mcp.json")), err)
+        self.assertNotIn('"command"', err)
+        write(os.path.join(ar.HOME, ".claude.json"), json.dumps({"mcpServers": {"same": {"command": "y"}}}))
+        _, err, code = run(ar.Sessions, self.p, self.p, self.run_dir, [{"path": "."}], c)
+        self.assertIn("MCP server 'same' is defined differently by %s and %s" % (
+            os.path.join(self.p, ".mcp.json"), os.path.join(ar.HOME, ".claude.json")), err)
+        os.remove(os.path.join(ar.HOME, ".claude.json"))
+        record = os.path.join(ar.HOME, ".claude", "plugins", "installed_plugins.json")
+        for plugins in ([], {"probe@market": [7]}, {"probe@market": [{"scope": "user"}]}):
+            with self.subTest(plugins=plugins):
+                write(record, json.dumps({"version": 2, "plugins": plugins}))
+                _, err, code = run(ar.Sessions, self.p, self.p, self.run_dir, [{"path": ".", "plugins": ["probe@market"]}], c)
+                self.assertEqual(code, 4, err)
+                self.assertIn("%s cannot be read for probe@market" % record, err)
+        here, other = (os.path.join(self.root, name) for name in ("here", "other"))
+        for name in ("here", "other"):
+            write(os.path.join(self.root, name, ".mcp.json"), json.dumps({"mcpServers": {name: {"command": "true"}}}))
+        for entries, found in (([{"scope": "project", "projectPath": "/elsewhere", "installPath": other}], []),
+                               ([{"scope": "project", "projectPath": self.p, "installPath": here}], ["plugin_probe_here"]),
+                               ([{"scope": "project", "projectPath": self.p, "installPath": other},
+                                 {"scope": "user", "installPath": here}], ["plugin_probe_here"])):
+            with self.subTest(entries=entries):
+                write(record, json.dumps({"version": 2, "plugins": {"probe@market": entries}}))
+                self.assertEqual(sorted(ar.plugin_servers({"probe@market"}, self.p)), found)
 
     def test_a_missing_or_refused_key_an_address_that_does_not_answer_a_limit_and_another_model_merge_nothing(self):
         self.brief("Worker: deepseek-flash. Acceptance: haiku. Review: sonnet.")
@@ -449,6 +505,7 @@ class Routes(test_agentic_run.Start):
                 out, err, code = self.start("ok")
                 self.assertEqual(code, 5, out + err)
                 self.assertIn("Session aborted: " + said, out)
+                self.assertEqual([p for launch in self.rows("launches.jsonl") for p in launch["files"] if os.path.exists(p)], [])
                 self.assertEqual(git(self.p, "log", "--format=%s", "main", "--", "built.txt"), "")
 
     def test_a_model_that_would_be_mapped_in_silence_an_address_without_tls_or_a_paid_model_without_price_is_refused(self):

@@ -1812,33 +1812,63 @@ def project_rules(folders, main):
 
 
 def repo_servers(project, cfgs, folders, main):
-    """The MCP servers of every repo of the ticket as its main branch holds them when the run starts: the `.mcp.json` at
-    its root and the file the contract names for it, read from the project's main branch."""
-    servers = {}
+    """The MCP servers of every repo of the ticket as its main branch holds them when the run starts, as (file, servers):
+    the `.mcp.json` at its root and the file the contract names for it, read from the project's main branch."""
+    sources = []
     for cfg, folder in zip(cfgs, folders):
         for where, path in ((folder, ".mcp.json"), (project, cfg.get("mcp"))):
             text = committed_text(where, main_commit(where, main) or "", path) if path else None
             if path and path != ".mcp.json" and text is None:
                 die("The MCP file %s of the contract is not on the main branch %s" % (path, main), 4)
             found = result_of(text or "{}")
-            servers.update(found.get("mcpServers", {}) if isinstance(found, dict) else {})
-    return servers
+            sources.append((os.path.join(where, path or ""), found.get("mcpServers", {}) if isinstance(found, dict) else {}))
+    return sources
 
 
-def plugin_servers(plugins):
+def plugin_servers(plugins, project):
     """The MCP servers of the plugins a session's checklists enable, from the version Claude Code installed
-    (plugins/installed_plugins.json), named as Claude Code names a plugin's server, ${CLAUDE_PLUGIN_ROOT} replaced by the
-    plugin's folder. A plugin that is not installed brings none, as when Claude Code loads it."""
-    installed = (load_json(os.path.join(HOME, ".claude", "plugins", "installed_plugins.json")) or {}).get("plugins", {})
+    (plugins/installed_plugins.json): the entry of scope user, else the one of this project. Named as Claude Code names a
+    plugin's server, ${CLAUDE_PLUGIN_ROOT} replaced by the plugin's folder. A plugin that is not installed brings none, as
+    when Claude Code loads it."""
+    record = os.path.join(HOME, ".claude", "plugins", "installed_plugins.json")
+    data = load_json(record) if os.path.exists(record) else {}
+    installed = data.get("plugins", {}) if isinstance(data, dict) else None
     servers = {}
     for plugin in sorted(plugins):
-        for entry in installed.get(plugin, [])[:1]:
-            root = entry.get("installPath", "")
+        entries = installed.get(plugin, []) if isinstance(installed, dict) else None
+        if not isinstance(entries, list) or not all(
+                isinstance(entry, dict) and isinstance(entry.get("installPath"), str) for entry in entries):
+            die("%s cannot be read for %s: 'plugins' must map each plugin to a list of entries with an installPath"
+                % (record, plugin), 4)
+        chosen = [e for e in entries if e.get("scope") == "user"] + [e for e in entries if e.get("projectPath") == project]
+        for entry in chosen[:1]:
+            root = entry["installPath"]
             found = load_json(os.path.join(root, ".mcp.json")) or {}
             for name, server in found.get("mcpServers", found).items():
                 servers["plugin_%s_%s" % (plugin.partition("@")[0], name)] = json.loads(
                     json.dumps(server).replace("${CLAUDE_PLUGIN_ROOT}", json.dumps(root)[1:-1]))
     return servers
+
+
+def merged_servers(sources):
+    """The MCP servers of the sources, (where, servers), by name; a name two sources define differently ends the start
+    with both sources named, never what they hold."""
+    servers, where = {}, {}
+    for label, found in sources:
+        for name, server in found.items():
+            if name in servers and servers[name] != server:
+                die("MCP server '%s' is defined differently by %s and %s" % (name, where[name], label), 4)
+            servers[name] = server
+            where.setdefault(name, label)
+    return servers
+
+
+def write_private(folder, name, text):
+    """A file only the owner reads, in a folder only the owner opens."""
+    path = os.path.join(folder, name)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
 
 
 def main_commit(cwd, main):
@@ -1867,15 +1897,20 @@ class Sessions:
         main = c.get("main_branch", "main")
         folders = [os.path.normpath(os.path.join(project, cfg.get("path", "."))) for cfg in cfgs]
         self.rules = project_rules([project] + folders, main)
-        self.mcp = dict(repo_servers(project, cfgs, folders, main),
-                        **plugin_servers({p for cfg in cfgs for p in cfg.get("plugins", [])}))
+        sources = repo_servers(project, cfgs, folders, main) + [(os.path.join(HOME, ".claude", "plugins", "installed_plugins.json"),
+                                                                 plugin_servers({p for cfg in cfgs for p in cfg.get("plugins", [])}, project))]
+        self.mcp = merged_servers(sources)
         config = os.path.join(self.env.get("CLAUDE_CONFIG_DIR") or HOME, ".claude.json")
-        self.user_mcp = config if "mcpServers" in (load_json(config) or {}) else None
+        user = (load_json(config) or {}).get("mcpServers")
+        merged_servers(sources + [(config, user if isinstance(user, dict) else {})])
+        self.user_mcp = config if isinstance(user, dict) else None
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)
 
-    def claude_command(self, cli, prompt, agent, model, extra, effort):
+    def claude_command(self, cli, prompt, agent, model, extra, effort, private):
+        """`private` is the session's own folder for the rules and the MCP servers, which can hold a token. The owner's
+        user-scope servers go to the worker alone: a checker only judges (ADR-054)."""
         routed = routed_settings(self.c, model)
         cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
                self.c.get("permissions", "bypassPermissions"), "--output-format", "stream-json" if routed else "json",
@@ -1884,12 +1919,10 @@ class Sessions:
         if routed:
             cmd.append("--verbose")
         if self.rules:
-            rules = os.path.join(self.run, "rules-%s.md" % agent)
-            with open(rules, "w", encoding="utf-8") as f:
-                f.write(self.rules)
-            cmd += ["--append-system-prompt-file", rules]
-        cmd += ["--mcp-config"] + ([json.dumps({"mcpServers": self.mcp})] if self.mcp else []) + (
-            [self.user_mcp] if self.user_mcp else []) if self.mcp or self.user_mcp else []
+            cmd += ["--append-system-prompt-file", write_private(private, "rules.md", self.rules)]
+        given = ([write_private(private, "mcp.json", json.dumps({"mcpServers": self.mcp}))] if self.mcp else []) + (
+            [self.user_mcp] if self.user_mcp and agent == AGENTS[0] else [])
+        cmd += ["--mcp-config"] + given if given else []
         if self.cwd != self.project:
             cmd += ["--add-dir", self.project]
         cmd += list(extra)
@@ -1922,9 +1955,16 @@ class Sessions:
         os.makedirs(cloudsdk)
         env = dict(self.env, AGENTIC_RUN_ROLE="worker" if agent == AGENTS[0] else "checker", AGENTIC_RUN_SESSION=role,
                    CLOUDSDK_CONFIG=cloudsdk, ENABLE_CLAUDEAI_MCP_SERVERS="false")
-        cmd = self.claude_command(cli, prompt, agent, model, extra, effort)
-        return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        private = tempfile.mkdtemp(prefix="agentic-session-")
+        try:
+            proc = subprocess.Popen(self.claude_command(cli, prompt, agent, model, extra, effort, private), cwd=self.cwd,
+                                    env=env, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, start_new_session=True)
+        except BaseException:
+            shutil.rmtree(private, ignore_errors=True)
+            raise
+        proc.tr_private = private
+        return proc
 
     def start_pi(self, cli, prompt, agent, model, extra, effort):
         """The role text is the body of the role file of `agents/` with the principles after it, as Claude Code has them."""
@@ -1967,6 +2007,7 @@ class Sessions:
         if not getattr(proc, "tr_out", None):
             self.wait([proc])
         out, err = proc.tr_out
+        shutil.rmtree(getattr(proc, "tr_private", ""), ignore_errors=True)
         end = datetime.datetime.fromtimestamp(getattr(proc, "tr_end", time.time())).isoformat(timespec="seconds")
         provider = getattr(proc, "tr_provider", "claude")
         cut = getattr(proc, "tr_cut", False)
@@ -6230,7 +6271,7 @@ class QaSessions(Sessions):
         super().__init__(folder, project, control, [{}], c)
         self.env.update(AGENTIC_RUN_QA_DIR=folder, AGENTIC_RUN_QA_CONTROL=control, AGENTIC_RUN_QA_ACTIONS=str(actions))
 
-    def claude_command(self, cli, prompt, agent, model, extra, effort):
+    def claude_command(self, cli, prompt, agent, model, extra, effort, private):
         settings = session_settings(self.cfgs, self.c)
         settings["hooks"]["PreToolUse"] = [{"matcher": ".*", "hooks": [{"type": "command", "command": GUARD}]}]
         cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode", "dontAsk", "--restricted",
@@ -6323,6 +6364,8 @@ def end_running_sessions():
     """Ends every session the script started and did not see end, and gives each session without its line in
     `sessions.jsonl` one that says the script ended it and that what it used is not reported."""
     end_sessions(list(Sessions.running))
+    for proc in Sessions.running | Sessions.unrecorded:
+        shutil.rmtree(getattr(proc, "tr_private", ""), ignore_errors=True)
     Sessions.running.clear()
     for proc in sorted(Sessions.unrecorded, key=lambda proc: proc.tr_start):
         append_record(os.path.join(proc.tr_run, "sessions.jsonl"), {
