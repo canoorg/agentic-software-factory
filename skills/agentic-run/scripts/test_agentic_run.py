@@ -3818,7 +3818,7 @@ class Guard(unittest.TestCase):
                 ("python3 %s deepseek" % reader, 2),
                 ("cd %s && python3 -m provider_key deepseek" % HERE, 2),
                 ("python3 -c 'import provider_key; print(provider_key.read_token(\"X\"))'", 2),
-                ("cat %s" % reader, 0), ("sed -n 1,5p %s" % reader, 0), ("python3 -c \"exec(open('provider_key.py').read())\"", 2),
+                ("cat %s" % reader, 0), ("head -5 %s" % reader, 0), ("sed -n 1,5p %s" % reader, 2), ("python3 -c \"exec(open('provider_key.py').read())\"", 2),
                 ("grep -n DEEPSEEK_API_KEY README.md", 0),
                 ("python3 -m unittest test_provider_key", 0),
                 ("git commit -m 'security find-generic-password is refused'", 0)):

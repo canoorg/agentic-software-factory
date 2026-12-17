@@ -1776,16 +1776,36 @@ def result_of(out):
     return dict(results[-1], answered=sorted(answered))
 
 
-def project_settings_written(cwd, main):
-    """True when `.claude/settings.json` of the worktree is not the one of the main branch. The local settings file is
-    never loaded (SETTING_SOURCES)."""
-    path = os.path.join(cwd, ".claude", "settings.json")
-    with contextlib.suppress(OSError):
+PROJECT_SETTINGS = os.path.join(".claude", "settings.json")
+ROUTING_VARIABLE = re.compile(r"ANTHROPIC_|CLAUDE_CODE_")
+
+
+def project_settings_problem(cwd, main_sha):
+    """Why `.claude/settings.json` of the worktree keeps a Claude session from starting, '' when nothing does: it is not
+    the one of the main branch as the run found it, or it sets an Anthropic or Claude Code variable, an apiKeyHelper or a
+    hook. The local settings file is never loaded (SETTING_SOURCES)."""
+    path = os.path.join(cwd, PROJECT_SETTINGS)
+    written = None
+    with contextlib.suppress(FileNotFoundError):
         with open(path, encoding="utf-8") as f:
             written = f.read()
-    shown = subprocess.run(["git", "-C", cwd, "show", "%s:.claude/settings.json" % main], capture_output=True, text=True,
-                           timeout=30)
-    return (written if os.path.isfile(path) else None) != (shown.stdout if shown.returncode == 0 else None)
+    shown = subprocess.run(["git", "-C", cwd, "show", "%s:%s" % (main_sha, PROJECT_SETTINGS)], capture_output=True,
+                           text=True, timeout=30) if main_sha else None
+    if written != (shown.stdout if shown and shown.returncode == 0 else None):
+        return "is not the one of the main branch at %s" % (main_sha or "no commit")[:12]
+    settings = result_of(written or "{}")
+    if not isinstance(settings, dict):
+        return "is no JSON object"
+    env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    routing = sorted(k for k in env if ROUTING_VARIABLE.match(k)) + [k for k in ("apiKeyHelper", "hooks") if k in settings]
+    return "sets %s" % ", ".join(routing) if routing else ""
+
+
+def main_commit(cwd, main):
+    """The commit of the main branch itself, refs/heads/<main>, which no tag or other ref of the same name stands for."""
+    found = subprocess.run(["git", "-C", cwd, "rev-parse", "--verify", "--quiet", "refs/heads/%s^{commit}" % main],
+                           capture_output=True, text=True, timeout=30)
+    return found.stdout.strip() if found.returncode == 0 else None
 
 
 class Sessions:
@@ -1804,6 +1824,7 @@ class Sessions:
         self.limits = limits or {}
         self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
         self.env = session_environment(os.environ)
+        self.main_sha = main_commit(cwd, c.get("main_branch", "main"))
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)
@@ -1842,10 +1863,10 @@ class Sessions:
         return SESSION_ROLES[agent]
 
     def start_claude(self, cli, prompt, agent, model, extra, effort):
-        if project_settings_written(self.cwd, self.c.get("main_branch", "main")):
-            die("A session does not start: the worktree's .claude/settings.json is not the one of %s, and Claude Code would "
-                "load its env, apiKeyHelper, hooks and permissions (ADR-054); a ticket that changes it is mode: owner"
-                % self.c.get("main_branch", "main"), 4, "project-settings")
+        problem = project_settings_problem(self.cwd, self.main_sha)
+        if problem:
+            die("A session does not start: the worktree's .claude/settings.json %s, and Claude Code would load it with the "
+                "owner's sign-in in reach (ADR-054); a ticket that changes it is mode: owner" % problem, 4, "project-settings")
         role = self.role_of(agent)
         cloudsdk = os.path.join(self.run, "cloudsdk-" + role)
         if os.path.exists(cloudsdk):
