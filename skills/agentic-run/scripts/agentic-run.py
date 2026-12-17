@@ -6361,12 +6361,12 @@ def cmd_models(a):
     c = model_config(load_json(DEFAULTS) or {})
     if "models" not in c:
         die("No 'models' list in %s or %s" % (DEFAULTS, local_path()), 4)
-    with local_held():
-        if a.action in ("on", "off"):
-            switch(c, a.action, a.names)
-        elif a.action == "use":
-            combine(c, a.names, a.size, a.reset)
     if a.action:
+        with local_held():
+            if a.action == "use":
+                combine(c, a.names, a.size, a.reset)
+            else:
+                switch(c, a.action, a.names)
         c = model_config(load_json(DEFAULTS) or {})
     print_models(c)
 

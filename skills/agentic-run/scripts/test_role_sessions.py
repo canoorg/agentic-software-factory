@@ -560,6 +560,7 @@ class Switches(Routes):
         tracked, owner = read(self.defaults), self.local()
         out, err, code = self.models()
         self.assertEqual(code, None, out + err)
+        self.assertFalse(os.path.exists(os.path.join(self.installation, "agentic-run.local.json.lock")))
         lines = out.splitlines()
         for line in ("claude: on, Claude Code", "  ready; sign-in not checked", "  haiku: on",
                      "    roles worker, acceptance, review, qa", "deepseek: on, Claude Code",
