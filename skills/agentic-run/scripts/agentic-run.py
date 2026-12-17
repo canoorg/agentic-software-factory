@@ -156,7 +156,9 @@ QA_BUDGETS = {"milestone": (150, 90), "list": (60, 20)}
 QA_BROWSER = ("npx", "@playwright/mcp@0.0.87")
 QA_LOOPBACK = ("localhost", "127.0.0.1")
 SESSION_POLL_SECONDS = 1
+STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 SESSION_GRACE_SECONDS = 10
+PS_SECONDS = 10
 QA_BROWSER_ARGS = ("--webrtc-ip-handling-policy=disable_non_proxied_udp",)
 QA_AXE = {"version": "4.14.1", "url": "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz",
           "integrity": "sha512-FHfa+lmNjQZfJz1q8wKqIDwC6DExcHt/pkjNQb09a3NPjCKg2rhu5qb2S4r76ASyFNNtuFooJpZe37OgudVGtQ=="}
@@ -306,6 +308,14 @@ def legacy_keys(data):
     return [x for v in data for x in legacy_keys(v)] if isinstance(data, list) else []
 
 
+def session_minutes_valid(limits):
+    """A finite number of minutes above 0 for each role and effort, and no other role or effort."""
+    return isinstance(limits, dict) and set(limits) == set(SESSION_ROLES.values()) and all(
+        isinstance(efforts, dict) and set(efforts) == set(EFFORTS) and all(
+            type(minutes) in (int, float) and 0 < minutes < math.inf for minutes in efforts.values())
+        for efforts in limits.values())
+
+
 def load_contract(project):
     """Project contract, with the generic parts filled from ~/.claude/agentic-run.defaults.json.
 
@@ -355,11 +365,9 @@ def load_contract(project):
             re.compile(pattern)
     except (TypeError, re.error) as e:
         die("Contract key 'forbidden' must be a list of regular expressions (%s)" % e, 4)
-    if "session_minutes" in c and not (isinstance(c["session_minutes"], dict) and all(
-            isinstance(c["session_minutes"].get(role), dict) and all(
-                type(c["session_minutes"][role].get(effort)) in (int, float) and c["session_minutes"][role][effort] > 0
-                for effort in EFFORTS) for role in SESSION_ROLES.values())):
-        die("Contract key 'session_minutes' must give a number of minutes above 0 for every role (%s) and effort (%s)" % (
+    if "session_minutes" in c and not session_minutes_valid(c["session_minutes"]):
+        die("Contract key 'session_minutes' must give a finite number of minutes above 0 for each role (%s) and effort (%s) "
+            "and nothing else" % (
             ", ".join(SESSION_ROLES.values()), ", ".join(EFFORTS)), 4)
     if "merge_minutes" in c and (isinstance(c["merge_minutes"], bool) or not isinstance(c["merge_minutes"], (int, float))
                                  or c["merge_minutes"] < 0):
@@ -1750,8 +1758,7 @@ class Sessions:
         ends."""
         def one(proc):
             if not getattr(proc, "tr_out", None):
-                limit = getattr(proc, "tr_limit", None)
-                out, err, proc.tr_cut = run_until(proc, limit) if limit else (*proc.communicate(), False)
+                out, err, proc.tr_cut = run_until(proc, getattr(proc, "tr_limit", None))
                 proc.tr_out = out, err
                 Sessions.running.discard(proc)
             proc.tr_end = time.time()
@@ -3641,22 +3648,23 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
 
 @contextlib.contextmanager
 def stops_held():
-    """SIGTERM, SIGHUP and Ctrl-C take effect after the block: what a push did and what the record says of it stay one step.
-    They are noted, not masked: a program started in the block would inherit the mask. Python raises them in the main
+    """SIGTERM, SIGHUP and Ctrl-C take effect after the block, each one held: what a push did and what the record says of it
+    stay one step. They are noted, not masked: a program started in the block would inherit the mask. One the script
+    ignores (SIGHUP under nohup) stays ignored, also for a program started in the block. Python raises them in the main
     thread only, so any other thread has nothing to hold."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
     held = []
     before = {number: signal.signal(number, lambda caught, _: held.append(caught))
-              for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+              for number in STOPS if signal.getsignal(number) is not signal.SIG_IGN}
     try:
         yield
     finally:
         for number, handler in before.items():
             signal.signal(number, handler)
-        if held:
-            signal.raise_signal(held[0])
+        for number in dict.fromkeys(held):
+            signal.raise_signal(number)
 
 
 def onto_held(clean, start, held, message, env):
@@ -6052,38 +6060,102 @@ def signal_group(pid, number):
     return True
 
 
-def end_session(proc):
-    """Ends the process group of the session: SIGTERM first, which lets the browser close itself (a SIGKILL of the group leaves
-    the browser running), and what still lives after SESSION_GRACE_SECONDS is killed. Only the group this command started."""
+def signal_process(pid, number):
+    """Whether the process took the signal."""
+    try:
+        os.kill(pid, number)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def process_table():
+    """{pid: (parent pid, process group)} of every process `ps` lists; {} with a line on standard error where it lists none."""
+    try:
+        listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="], capture_output=True, text=True,
+                                timeout=PS_SECONDS, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        print("ps lists no processes (%s): only the process groups of the sessions are ended" % e, file=sys.stderr, flush=True)
+        return {}
+    return {int(pid): (int(ppid), int(pgid)) for pid, ppid, pgid in (line.split() for line in listed.splitlines())}
+
+
+def session_processes(leaders, known):
+    """{pid: process group} of the processes of the sessions led by `leaders`: what `known` holds that still runs in the same
+    group, and every descendant of a leader or of one of those, by parent pid, as `ps` lists them now."""
+    table = process_table()
+    found = {pid: pgid for pid, pgid in known.items() if table.get(pid, (0, None))[1] == pgid}
+    below = set(leaders) | set(found)
+    while True:
+        new = {pid: pgid for pid, (ppid, pgid) in table.items() if ppid in below and pid not in found and pid != os.getpid()}
+        if not new:
+            return found
+        found.update(new)
+        below |= set(new)
+
+
+def signal_sessions(leaders, found, number):
+    """Sends the signal to the process group of each leader and to every group a process of `found` leads, else to that
+    process alone, never to the group of the script. Whether any took it."""
+    groups = (set(leaders) | {pgid for pgid in found.values() if pgid in found}) - {os.getpgrp()}
+    took = [g for g in groups if signal_group(g, number)]
+    took += [pid for pid, pgid in found.items() if pgid not in groups and signal_process(pid, number)]
+    return bool(took)
+
+
+def end_sessions(procs):
+    """Ends the sessions whole and together: SIGTERM, which lets a browser close itself, to the process group of each and to
+    the groups of its descendants, found by parent pid (Claude Code runs each shell command in a session of its own); what
+    still lives after SESSION_GRACE_SECONDS gets SIGKILL, its descendants looked up again first. Never the group of the
+    script, never a process outside the sessions; what left their tree before the first look is not found."""
+    leaders, found = [proc.pid for proc in procs], {}
     for number, grace in ((signal.SIGTERM, SESSION_GRACE_SECONDS), (signal.SIGKILL, 0)):
-        if not signal_group(proc.pid, number):
+        found = session_processes(leaders, found)
+        if not signal_sessions(leaders, found, number):
             return
         deadline = time.time() + grace
         while time.time() < deadline:
-            proc.poll()
-            if not signal_group(proc.pid, 0):
+            for proc in procs:
+                proc.poll()
+            if not signal_sessions(leaders, found, 0):
                 return
             time.sleep(0.05)
 
 
 def end_running_sessions():
     """Ends every session the script started and did not see end."""
-    for proc in list(Sessions.running):
-        end_session(proc)
-        Sessions.running.discard(proc)
+    end_sessions(list(Sessions.running))
+    Sessions.running.clear()
+
+
+def rest_of_output(proc):
+    """What the session wrote, read for at most SESSION_GRACE_SECONDS more; then its pipes are closed, as a process outside its
+    tree may hold them open."""
+    try:
+        return proc.communicate(timeout=SESSION_GRACE_SECONDS)
+    except subprocess.TimeoutExpired as e:
+        for pipe in (proc.stdout, proc.stderr):
+            pipe.close()
+        proc.wait()
+        return tuple((data or b"").decode(errors="replace") for data in (e.output, e.stderr))
 
 
 def run_until(proc, minutes):
-    """Wait for the session; at the minute budget end it. Returns (out, err, ended by the budget). The budget runs on the
-    monotonic clock, which stands still while the machine sleeps, as the session does."""
-    deadline = time.monotonic() + minutes * 60
+    """Wait for the session; at the minute budget, if there is one, end it. Returns (out, err, ended by the budget). Once its
+    leader has ended the session is over, also while something it left holds its output open: that is ended too. The budget
+    runs on the monotonic clock, which stands still while the machine sleeps, as the session does."""
+    deadline = time.monotonic() + minutes * 60 if minutes else math.inf
     while True:
         try:
             return (*proc.communicate(timeout=SESSION_POLL_SECONDS), False)
         except subprocess.TimeoutExpired:
+            if proc.poll() is not None:
+                out, err = rest_of_output(proc)
+                end_sessions([proc])
+                return out, err, False
             if time.monotonic() >= deadline:
-                end_session(proc)
-                return (*proc.communicate(), True)
+                end_sessions([proc])
+                return (*rest_of_output(proc), True)
 
 
 def qa_budget(sessions, control, actions, started, ended):
@@ -6181,7 +6253,7 @@ def cmd_qa(a):
         try:
             out, err, over = run_until(proc, minutes)
         finally:
-            end_session(proc)
+            end_sessions([proc])
             Sessions.running.discard(proc)
     proc.tr_out, proc.tr_end = (out, err), time.time()
     message = sessions.finish(proc, "qa", 1)
@@ -6411,6 +6483,17 @@ def end_at_a_stop():
         signal.signal(signal.SIGHUP, stop)
 
 
+@contextlib.contextmanager
+def stops_ignored():
+    """SIGINT, SIGTERM and SIGHUP do nothing in the block: the end of the script ends its sessions and records itself whole."""
+    before = {number: signal.signal(number, signal.SIG_IGN) for number in STOPS}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -6524,13 +6607,14 @@ def main():
         code = 0 if e.code is None else e.code if isinstance(e.code, int) else 1
         raise
     finally:
-        end_running_sessions()
-        project = None if a.cmd in UNRECORDED else os.path.abspath(a.project)
-        if project and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
-            ticket = getattr(a, "ticket", None)
-            append_record(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"), {
-                "time": stamp(), "subcommand": a.cmd, "exit": code,
-                "ticket": ticket if isinstance(ticket, str) and TICKET_ID.fullmatch(ticket) else None})
+        with stops_ignored():
+            end_running_sessions()
+            project = None if a.cmd in UNRECORDED else os.path.abspath(a.project)
+            if project and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
+                ticket = getattr(a, "ticket", None)
+                append_record(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"), {
+                    "time": stamp(), "subcommand": a.cmd, "exit": code,
+                    "ticket": ticket if isinstance(ticket, str) and TICKET_ID.fullmatch(ticket) else None})
 
 
 if __name__ == "__main__":

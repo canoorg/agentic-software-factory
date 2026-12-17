@@ -316,13 +316,13 @@ class PiContainer(unittest.TestCase):
                 {"text": "Review: 0 blocker, 0 major, 0 minor"}]
 
     @classmethod
-    def session(cls, plan_of, name="review", minutes=None):
+    def session(cls, plan_of, name="review", minutes=None, seconds=60):
         at = cls.layout(name)
         for stale in glob.glob(os.path.join(cls.fake, "*.json*")) + glob.glob(os.path.join(cls.fake, "taken")):
             os.remove(stale)
         write(os.path.join(cls.fake, "plan.json"), json.dumps(plan_of(at)))
         session = pi_harness.Session("%s-%s" % (cls.prefix, name), at.run, "review.json", [at.wt, at.common], at.wt,
-                                     "gpt-6.3-astra", "high", ROLE_MARK, "Check ticket T-1, round 1.", 60)
+                                     "gpt-6.3-astra", "high", ROLE_MARK, "Check ticket T-1, round 1.", seconds)
         at.out, at.err, at.cut = ar.run_until(session, minutes) if minutes else (*session.communicate(), False)
         at.code = session.returncode
         at.events = [json.loads(line) for line in session.events.splitlines() if line.strip()]
@@ -477,6 +477,11 @@ class PiContainer(unittest.TestCase):
         at = self.session(lambda at: [{"hang": True}], "limit", minutes=0.2)
         self.assertLess(time.monotonic() - started, 50, "the container did not end at the cut, only at its own limit")
         self.assertEqual((at.cut, at.out), (True, pi_harness.NO_END), at.err)
+        self.assertEqual(self.left(), [])
+
+    def test_a_session_whose_runner_is_gone_ends_at_the_time_limit_of_its_container_and_leaves_nothing(self):
+        at = self.session(lambda at: [{"hang": True}], "backstop", seconds=20)
+        self.assertEqual((at.code, at.out), (124, pi_harness.NO_END), at.err)
         self.assertEqual(self.left(), [])
 
     def test_a_stop_of_the_runner_ends_its_session_and_leaves_nothing(self):

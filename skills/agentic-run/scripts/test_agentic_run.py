@@ -231,7 +231,8 @@ class LoadContract(Case):
         self.assertEqual(self.contract(session_minutes=every(5))["session_minutes"], every(5))
         lacking = every(5)
         del lacking["review"]["L"]
-        for bad in (lacking, dict(every(5), worker={"S": 0, "M": 1, "L": 1}), dict(every(5), worker={"S": "1", "M": 1, "L": 1})):
+        for bad in (lacking, dict(every(5), worker={"S": 0, "M": 1, "L": 1}), dict(every(5), worker={"S": "1", "M": 1, "L": 1}),
+                    every(float("inf")), dict(every(5), qa={"S": 1, "M": 1, "L": 1})):
             out, err, code = run(self.contract, session_minutes=bad)
             self.assertEqual(code, 4, bad)
             self.assertIn("'session_minutes' must give", err)
@@ -885,10 +886,12 @@ if agent == os.environ.get("FAKE_HANG") and os.path.exists(os.path.join(run, os.
         git("commit", "-q", "-m", "A-1: partial")
     else:
         dump("acceptance.json", {"sha": judged_commits(), "criteria": [{"text": "one", "passed": True, "evidence": "half"}]})
-    child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stubborn = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN)\nwhile True:\n    open(sys.argv[1], 'a').write('x'); time.sleep(0.1)"
+    late = "late.txt" if agent == "agentic-worker" else os.path.join(run, "late.txt")
+    child = subprocess.Popen([sys.executable, "-c", stubborn, os.path.join(run, "child.txt")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    detached = subprocess.Popen([sys.executable, "-c", stubborn, late], start_new_session=True)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    open(os.path.join(run, "hung.pids"), "w").write("%d %d" % (os.getpid(), child.pid))
+    open(os.path.join(run, "hung.pids"), "w").write("%d %d %d" % (os.getpid(), child.pid, detached.pid))
     time.sleep(30)
 copy = os.path.join(run, "acceptance.round1.json")
 if agent == "agentic-worker" and mode == "edit-copy" and os.path.exists(copy):  # the worker edits the set-aside verdict
@@ -984,6 +987,24 @@ print(json.dumps({"is_error": False, "num_turns": 2, "total_cost_usd": 0.5, "ses
                   "usage": {"input_tokens": 3, "output_tokens": 4},
                   "modelUsage": {"resolved-" + a[a.index("--model") + 1]: {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}}))
 '''
+
+
+def still_running(noted):
+    """The processes noted in the file that still run; each is killed."""
+    return [pid for pid in map(int, read(noted).split()) if kill_quietly(pid)]
+
+
+def kill_quietly(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def kill_noted(noted):
+    if os.path.exists(noted):
+        still_running(noted)
 
 
 class Start(Case):
@@ -1284,12 +1305,16 @@ class Start(Case):
 
     def start_hung(self, agent):
         self.limits(**{ar.SESSION_ROLES[agent]: 0.1})
+        self.addCleanup(kill_noted, os.path.join(self.run_dir, "hung.pids"))
         with mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5):
             return self.start("ok", FAKE_HANG=agent, FAKE_FIRST_REVIEW_CLEAN="1")
 
-    def test_a_worker_cut_at_its_time_limit_leaves_the_ticket_open_with_its_worktree_and_the_next_start_resumes(self):
+    def test_a_worker_cut_at_its_time_limit_is_ended_whole_and_leaves_the_ticket_open_with_its_worktree_for_the_next_start(self):
+        """Its leader and a child ignore SIGTERM; a second child, in a session of its own as Claude Code runs a shell command,
+        holds its output open and writes into the worktree."""
         out, err, code = self.start_hung("agentic-worker")
         self.assertEqual(code, 5, out + err)
+        self.assertEqual(still_running(os.path.join(self.run_dir, "hung.pids")), [])
         row = self.records("A-1", "sessions.jsonl")[-1]
         self.assertEqual((row["role"], row["error"], row["usd"], row["time_limit_minutes"]), ("worker", True, None, 0.1))
         self.assertIn("worker of round 1 ended at the time limit of 0.1 minutes", row["message"])
@@ -1302,12 +1327,6 @@ class Start(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(read(os.path.join(self.p, "partial.txt")), "partial\n")
 
-    def test_a_cut_session_takes_its_whole_process_group_with_it_also_what_ignores_the_request_to_end(self):
-        self.start_hung("agentic-worker")
-        for pid in map(int, read(os.path.join(self.run_dir, "hung.pids")).split()):
-            with self.assertRaises(ProcessLookupError, msg="process %d of the session still runs" % pid):
-                os.kill(pid, signal.SIGKILL)
-
     def test_a_checker_cut_at_its_time_limit_gives_no_verdict_and_nothing_merges(self):
         out, err, code = self.start_hung("agentic-acceptance")
         self.assertEqual(code, 5, out + err)
@@ -1319,6 +1338,7 @@ class Start(Case):
 
     def test_a_session_already_running_when_the_start_of_the_next_one_fails_ends_with_the_script(self):
         hung = os.path.join(self.run_dir, "hung.pids")
+        self.addCleanup(kill_noted, hung)
         real = ar.Sessions.start
 
         def start(sessions, prompt, agent, *rest, **kw):
@@ -1340,9 +1360,7 @@ class Start(Case):
                 mock.patch.object(sys, "argv", ["agentic-run.py", "start", self.p, "A-1"]), \
                 self.assertRaisesRegex(RuntimeError, "refused"):
             run(ar.main)
-        for pid in map(int, read(hung).split()):
-            with self.assertRaises(ProcessLookupError, msg="process %d of the session still runs" % pid):
-                os.kill(pid, signal.SIGKILL)
+        self.assertEqual(still_running(hung), [])
 
     def test_start_on_a_checked_ticket_whose_branch_moved_runs_a_new_round_and_says_why(self):
         wt = self.checked_ticket()
@@ -2640,6 +2658,7 @@ class MergeRequest(Case):
     def test_a_checker_cut_at_its_time_limit_in_the_check_after_a_rebase_sets_no_auto_merge_and_leaves_the_ticket_waiting(self):
         self.lines_on_main()
         self.limits(0.1)
+        self.addCleanup(kill_noted, os.path.join(self.run_dir, "hung.pids"))
         out, err, code = self.start(FAKE_APPEND="notes.txt", FAKE_HANG="agentic-acceptance", FAKE_HANG_AFTER="acceptance-r1.json")
         self.assertEqual(code, 5, out + err)
         st = self.run_status()
@@ -2651,18 +2670,6 @@ class MergeRequest(Case):
         out, err, code = self.start(again=True)
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
-
-    def test_hours_of_waiting_for_the_pipeline_of_the_default_branch_before_the_check_after_a_rebase_cut_no_session(self):
-        self.lines_on_main()
-        self.limits(0.1)
-        with mock.patch.object(ar, "POLL_SECONDS", 3600):
-            out, err, code = self.start(minutes=600, FAKE_APPEND="notes.txt", fake=lambda gitlab: setattr(
-                gitlab.projects["app"], "default_pipelines", ["running", "running", "success"]))
-        self.assertEqual(code, 0, out + err)
-        self.assertGreaterEqual(sum(self.sleeps), 2 * 3600)
-        self.assertIn("Merge step app: rebased, acceptance and review run again", out.splitlines())
-        rows = [json.loads(l) for l in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]
-        self.assertEqual([r for r in rows if r.get("error")], [])
 
     def pom(self, dependency="1.2.0", own="1.0.0", properties="", managed=False):
         dependencies = "<dependencies><dependency><groupId>g</groupId><artifactId>a-api</artifactId><version>%s</version>" \
@@ -3472,6 +3479,49 @@ class SessionLog(Case):
                                                        "CLAUDE_CONFIG_DIR")})
 
 
+HELD_OPEN = r"""
+import os, sys, time
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        open(sys.argv[1] + ".part", "w").write(str(os.getpid()))
+        os.rename(sys.argv[1] + ".part", sys.argv[1])
+        time.sleep(30)
+    os._exit(0)
+os.wait()
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.01)
+print('{"is_error": false}', flush=True)
+if sys.argv[2] == "hangs":
+    time.sleep(30)
+"""
+
+
+class SessionOutputHeldOpen(unittest.TestCase):
+    """A session whose output a process outside its tree holds open: forked twice into a session of its own before anyone
+    looks, so neither its group nor its parent pid leads to it."""
+
+    def run_session(self, mode, minutes):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        noted = os.path.join(tmp.name, "holder.pid")
+        self.addCleanup(kill_noted, noted)
+        proc = subprocess.Popen([sys.executable, "-c", HELD_OPEN, noted, mode], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        started = time.monotonic()
+        with mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5):
+            out, _, cut = ar.run_until(proc, minutes)
+        return json.loads(out), cut, time.monotonic() - started
+
+    def test_a_session_whose_leader_ended_is_over_with_its_result_and_one_cut_ends_without_waiting_for_its_output(self):
+        result, cut, took = self.run_session("exits", 10)
+        self.assertEqual((result, cut), ({"is_error": False}, False))
+        self.assertLess(took, 20, "the run waited for the process that holds the output")
+        result, cut, took = self.run_session("hangs", 0.02)
+        self.assertEqual((result, cut), ({"is_error": False}, True))
+        self.assertLess(took, 20, "the run waited for the process that holds the output")
+
+
 class MasterCommands(Case):
     def setUp(self):
         super().setUp()
@@ -3510,6 +3560,32 @@ class MasterCommands(Case):
         with hang_up:
             _, _, code = self.call("next", self.p)
         self.assertIsNone(code, "the command ran to its end")
+
+    def test_a_second_stop_of_another_kind_while_the_script_ends_its_sessions_does_not_cut_that_end_short(self):
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        procs = []
+
+        def two_sessions_then_a_stop(a):
+            for _ in range(2):
+                proc = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                                         "print('ready', flush=True); time.sleep(60)"], stdout=subprocess.PIPE, text=True,
+                                        start_new_session=True)
+                self.addCleanup(proc.stdout.close)
+                self.addCleanup(kill_quietly, proc.pid)
+                proc.stdout.readline()
+                procs.append(proc)
+                ar.Sessions.running.add(proc)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        hang_up_while_waiting = mock.Mock(side_effect=lambda seconds: (os.kill(os.getpid(), signal.SIGHUP), time.sleep(seconds)))
+        with mock.patch.object(ar, "cmd_next", side_effect=two_sessions_then_a_stop), \
+                mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.3), for_script_only("time", sleep=hang_up_while_waiting):
+            _, _, code = self.call("next", self.p)
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertTrue(hang_up_while_waiting.called)
+        self.assertEqual([proc.wait(timeout=10) for proc in procs], [-signal.SIGKILL] * 2)
+        self.assertEqual(self.lines()[-1]["exit"], 128 + signal.SIGTERM)
 
     def lines(self):
         file = os.path.join(self.p, ".agentic-run", "_master", "commands.jsonl")

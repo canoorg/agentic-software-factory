@@ -1,7 +1,8 @@
 {
   "tools": [
     "git",
-    "jq"
+    "jq",
+    "ps"
   ],
   "services": [],
   "main_branch": "main",
