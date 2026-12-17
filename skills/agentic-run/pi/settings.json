@@ -1,0 +1,5 @@
+{
+  "defaultProjectTrust": "never",
+  "quietStartup": true,
+  "retry": {"enabled": false, "provider": {"maxRetries": 0}}
+}
