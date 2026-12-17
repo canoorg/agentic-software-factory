@@ -1317,6 +1317,33 @@ class Start(Case):
         self.assertEqual((st["status"], st["judged"]), ("open", {}))
         self.assertFalse(os.path.exists(os.path.join(self.p, "built.txt")))
 
+    def test_a_session_already_running_when_the_start_of_the_next_one_fails_ends_with_the_script(self):
+        hung = os.path.join(self.run_dir, "hung.pids")
+        real = ar.Sessions.start
+
+        def start(sessions, prompt, agent, *rest, **kw):
+            if agent == "agentic-reviewer":
+                deadline = time.monotonic() + 30
+                while not os.path.exists(hung):
+                    self.assertLess(time.monotonic(), deadline, "the acceptance session did not start")
+                    time.sleep(0.05)
+                raise RuntimeError("docker network create: refused")
+            return real(sessions, prompt, agent, *rest, **kw)
+
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        env = {"PATH": self.path_env, "FAKE_RUN": self.run_dir, "FAKE_MODE": "ok", "FAKE_PUSH": WRAPPER,
+               "FAKE_HANG": "agentic-acceptance"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(ar, "capacity", return_value=dict(CAP)), \
+                mock.patch.object(ar, "SESSION_ENV_PREFIXES", FAKE_SESSION_VARIABLES), \
+                mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5), mock.patch.object(ar.Sessions, "start", start), \
+                mock.patch.object(sys, "argv", ["agentic-run.py", "start", self.p, "A-1"]), \
+                self.assertRaisesRegex(RuntimeError, "refused"):
+            run(ar.main)
+        for pid in map(int, read(hung).split()):
+            with self.assertRaises(ProcessLookupError, msg="process %d of the session still runs" % pid):
+                os.kill(pid, signal.SIGKILL)
+
     def test_start_on_a_checked_ticket_whose_branch_moved_runs_a_new_round_and_says_why(self):
         wt = self.checked_ticket()
         judged = git(wt, "rev-parse", "HEAD")
@@ -3469,6 +3496,20 @@ class MasterCommands(Case):
             _, _, code = self.call("next", self.p)
         self.assertEqual(code, 128 + signal.SIGTERM)
         self.assertEqual(self.lines()[-1]["exit"], 128 + signal.SIGTERM)
+
+    def test_a_command_ends_at_the_end_of_its_terminal_unless_it_was_started_ignoring_it(self):
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        caught = []
+        signal.signal(signal.SIGHUP, lambda *_: caught.append("hangup"))
+        hang_up = mock.patch.object(ar, "cmd_next", side_effect=lambda a: os.kill(os.getpid(), signal.SIGHUP))
+        with hang_up:
+            _, _, code = self.call("next", self.p)
+        self.assertEqual((code, caught), (128 + signal.SIGHUP, []))
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        with hang_up:
+            _, _, code = self.call("next", self.p)
+        self.assertIsNone(code, "the command ran to its end")
 
     def lines(self):
         file = os.path.join(self.p, ".agentic-run", "_master", "commands.jsonl")

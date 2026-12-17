@@ -1678,7 +1678,10 @@ def result_of(out):
 
 class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used. Each session runs in a process group of
-    its own, which its end at the time limit or a stop of the script ends whole."""
+    its own, which its time limit ends whole. Every session the script started and has not seen end is in `running`, which
+    the end of the script ends, however it ends."""
+
+    running = set()
 
     def __init__(self, cwd, project, run, cfgs, c, recheck=False, reads=(), limits=None):
         """Each session stands alone: nothing in its environment ties it to the calling session. `reads` are the paths a
@@ -1709,6 +1712,7 @@ class Sessions:
         provider, cli = session_provider(self.c, self.role_of(agent), model)
         start = self.start_pi if provider == "pi" else self.start_claude
         proc = start(cli, prompt, agent, model, extra, effort)
+        Sessions.running.add(proc)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
         proc.tr_limit = self.limits.get(self.role_of(agent))
         proc.tr_provider = provider
@@ -1743,25 +1747,21 @@ class Sessions:
     @staticmethod
     def wait(procs):
         """Wait for sessions that run in parallel, each ended at its time limit; each one's end is stamped when it really
-        ends. A stop of the script ends them."""
+        ends."""
         def one(proc):
             if not getattr(proc, "tr_out", None):
                 limit = getattr(proc, "tr_limit", None)
                 out, err, proc.tr_cut = run_until(proc, limit) if limit else (*proc.communicate(), False)
                 proc.tr_out = out, err
+                Sessions.running.discard(proc)
             proc.tr_end = time.time()
             if getattr(proc, "tr_file", None):
                 proc.tr_verdict = read_verdict(proc.tr_file)
         threads = [threading.Thread(target=one, args=(proc,)) for proc in procs]
         for th in threads:
             th.start()
-        try:
-            for th in threads:
-                th.join()
-        except BaseException:
-            for proc in procs:
-                end_session(proc)
-            raise
+        for th in threads:
+            th.join()
 
     def pause(self, minutes):
         """The wait on a usage limit, as the line of the session that hit it."""
@@ -3641,14 +3641,15 @@ def onto_default_branch(project, c, t, run, repo, wt_of, rounds):
 
 @contextlib.contextmanager
 def stops_held():
-    """SIGTERM and Ctrl-C take effect after the block: what a push did and what the record says of it stay one step. They
-    are noted, not masked: a program started in the block would inherit the mask. Python raises them in the main thread
-    only, so any other thread has nothing to hold."""
+    """SIGTERM, SIGHUP and Ctrl-C take effect after the block: what a push did and what the record says of it stay one step.
+    They are noted, not masked: a program started in the block would inherit the mask. Python raises them in the main
+    thread only, so any other thread has nothing to hold."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
     held = []
-    before = {number: signal.signal(number, lambda caught, _: held.append(caught)) for number in (signal.SIGTERM, signal.SIGINT)}
+    before = {number: signal.signal(number, lambda caught, _: held.append(caught))
+              for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
         yield
     finally:
@@ -6065,6 +6066,13 @@ def end_session(proc):
             time.sleep(0.05)
 
 
+def end_running_sessions():
+    """Ends every session the script started and did not see end."""
+    for proc in list(Sessions.running):
+        end_session(proc)
+        Sessions.running.discard(proc)
+
+
 def run_until(proc, minutes):
     """Wait for the session; at the minute budget end it. Returns (out, err, ended by the budget). The budget runs on the
     monotonic clock, which stands still while the machine sleeps, as the session does."""
@@ -6174,6 +6182,7 @@ def cmd_qa(a):
             out, err, over = run_until(proc, minutes)
         finally:
             end_session(proc)
+            Sessions.running.discard(proc)
     proc.tr_out, proc.tr_end = (out, err), time.time()
     message = sessions.finish(proc, "qa", 1)
     if over:
@@ -6391,12 +6400,15 @@ UNRECORDED = ("admit", "view")
 
 
 def end_at_a_stop():
-    """SIGTERM ends the script like an error does, so a merge step takes its auto-merge back; a second one is ignored
-    while it does."""
+    """SIGTERM and SIGHUP, the end of the terminal, end the script like an error does, so a merge step takes its auto-merge
+    back and the sessions, each in a session of its own that the terminal no longer reaches, end with it; a second one is
+    ignored while it does. A SIGHUP the script was started ignoring (nohup) stays ignored."""
     def stop(number, _):
         signal.signal(number, signal.SIG_IGN)
         sys.exit(128 + number)
     signal.signal(signal.SIGTERM, stop)
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, stop)
 
 
 def main():
@@ -6512,6 +6524,7 @@ def main():
         code = 0 if e.code is None else e.code if isinstance(e.code, int) else 1
         raise
     finally:
+        end_running_sessions()
         project = None if a.cmd in UNRECORDED else os.path.abspath(a.project)
         if project and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
             ticket = getattr(a, "ticket", None)
