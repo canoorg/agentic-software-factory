@@ -795,7 +795,6 @@ class Small(Case):
         now = datetime.datetime(2026, 11, 11, 14, 0)
         self.assertEqual(ar.limit_wait("usage limit reached, resets 3pm", now), 3600 + 120)
         self.assertEqual(ar.limit_wait("limit resets 1:30 am", now), int(11.5 * 3600) + 120)
-        self.assertEqual(ar.limit_wait("You have hit your ChatGPT usage limit (plus plan). Try again in ~120 min.", now), 7320)
         self.assertEqual(ar.limit_wait("API error", now), 0)
 
     def test_leftovers_and_decisions(self):

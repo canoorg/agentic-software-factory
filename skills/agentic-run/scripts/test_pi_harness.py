@@ -27,6 +27,7 @@ FORBIDDEN = [r"\bgit\s+push\b"]
 FAKE_MODEL = r"""
 import http.server, json, os, sys, time
 HERE = sys.argv[1]
+ANSWERED = "gpt-6.3-astra-2026-12-01"
 def log(record):
     with open(os.path.join(HERE, "requests.jsonl"), "a") as f:
         f.write(json.dumps(record) + "\n")
@@ -43,8 +44,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log({"method": "GET", "path": self.path})
         self.send_error(404)
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        log({"method": "POST", "path": self.path, "authorization": self.headers.get("Authorization")})
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        log({"method": "POST", "path": self.path, "authorization": self.headers.get("Authorization"), "model": body.get("model"),
+             "headers": sorted(name.lower() for name in self.headers)})
         step = next_step()
         if step.get("hang"):
             time.sleep(3600)
@@ -64,7 +66,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         send({"type": "response.created", "response": {"id": "resp_1"}})
         send({"type": "response.output_item.added", "output_index": 0, "item": added})
         send({"type": "response.output_item.done", "output_index": 0, "item": item})
-        send({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "model": "gpt-6.2-sol",
+        send({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "model": ANSWERED,
               "usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150,
                         "input_tokens_details": {"cached_tokens": 20}}}})
 http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
@@ -88,12 +90,17 @@ if a[:2] == ["volume", "inspect"] and state == "no-volume":
     sys.exit("Error: No such volume")
 if a[0] == "run" and "test" in a and state == "no-auth":
     sys.exit(1)
+if a[0] == "logs":
+    print(json.dumps({"model": os.environ.get("FAKE_ANSWERED", "gpt-6.3-astra-2026-12-01"), "output_tokens": 60}))
+    sys.exit(0)
 if a[0] != "run" or "--mode" not in a:
     sys.exit(0)
 copy = next(m.group(1) for m in (re.match(r"type=bind,src=([^,]+),dst=%s$" % re.escape(os.environ["FAKE_RUN"]), x) for x in a) if m)
 cwd = a[a.index("-w") + 1]
 head = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD" if mode != "stale" else "HEAD^"], capture_output=True, text=True).stdout.strip()
 verdict = {"sha": head, "findings": [], "read": ["built.txt"], "assumption": "built.txt is the change; read it", "unproven": []}
+if mode == "big":
+    verdict["padding"] = "x" * (256 * 1024)
 if mode == "invalid":
     del verdict["read"]
 if mode != "missing":
@@ -104,7 +111,7 @@ for e in events[:3] if mode == "breaks" else events:
     if mode == "substituted" and e.get("message", {}).get("role") == "assistant":
         e["message"]["model"] = "gpt-6-luna"
     print(json.dumps(e))
-sys.exit(137 if mode == "breaks" else 0)
+sys.exit({"breaks": 137, "fails": 1}.get(mode, 0))
 '''
 
 
@@ -119,11 +126,11 @@ class PiReview(test_agentic_run.Start):
         write(self.defaults, json.dumps({"forbidden": FORBIDDEN, "gitlab_hosts": ["gitlab.example"],
                                          "providers": {"claude": {"cli": "claude"}, "pi": {"cli": "docker"}},
                                          "models": {"sonnet": {"provider": "claude"}, "haiku": {"provider": "claude"},
-                                                    "gpt-6.2-sol": {"provider": "pi"}}}))
-        write(os.path.join(self.run_dir, "brief.md"), "Worker: sonnet. Acceptance: haiku. Review: gpt-6.2-sol high.\n")
+                                                    "gpt-6.3-astra": {"provider": "pi"}}}))
+        write(os.path.join(self.run_dir, "brief.md"), "Worker: sonnet. Acceptance: haiku. Review: gpt-6.3-astra high.\n")
 
-    def start_pi(self, pi="clean", docker="ready"):
-        return self.start("ok", FAKE_PI=pi, FAKE_DOCKER=docker,
+    def start_pi(self, pi="clean", docker="ready", answered="gpt-6.3-astra-2026-12-01"):
+        return self.start("ok", FAKE_PI=pi, FAKE_DOCKER=docker, FAKE_ANSWERED=answered,
                           FAKE_SAMPLE=os.path.join(HERE, "samples", "pi-session.json"))
 
     def merged(self):
@@ -135,7 +142,7 @@ class PiReview(test_agentic_run.Start):
         review, = [json.loads(line) for line in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()
                    if json.loads(line).get("role") == "review"]
         self.assertEqual((review["provider"], review["model"], review["effective"], review["usd"], review["error"]),
-                         ("pi", "gpt-6.2-sol", "not reported", None, False))
+                         ("pi", "gpt-6.3-astra", "gpt-6.3-astra-2026-12-01", None, False))
         self.assertEqual(review["tokens"]["output_tokens"], 60)
         self.assertTrue(self.merged())
 
@@ -146,13 +153,29 @@ class PiReview(test_agentic_run.Start):
                 self.assertEqual(code, 3, out + err)
                 self.assertFalse(self.merged())
 
-    def test_a_pi_session_that_asked_another_model_or_broke_off_merges_nothing(self):
-        for pi, words in (("substituted", "Pi asked gpt-6-luna, not gpt-6.2-sol"), ("breaks", "exit 137")):
-            with self.subTest(pi=pi):
-                out, err, code = self.start_pi(pi)
+    def test_a_pi_session_answered_by_or_asked_of_another_model_broken_off_failed_or_with_a_huge_verdict_merges_nothing(self):
+        for pi, answered, words in (
+                ("clean", "gpt-6-luna-2026-11-01", "pi reported gpt-6-luna-2026-11-01"),
+                ("substituted", "gpt-6.3-astra-2026-12-01", "Pi asked gpt-6-luna, not gpt-6.3-astra"),
+                ("breaks", "gpt-6.3-astra-2026-12-01", "exit 137"),
+                ("fails", "gpt-6.3-astra-2026-12-01", "the agent container ended with code 1"),
+                ("big", "gpt-6.3-astra-2026-12-01", "over the cap of 262144; it is not read")):
+            with self.subTest(pi=pi, answered=answered):
+                out, err, code = self.start_pi(pi, answered=answered)
                 self.assertEqual(code, 5, out + err)
                 self.assertIn(words, out)
                 self.assertFalse(self.merged())
+
+    def test_a_path_with_a_comma_is_refused_before_any_container_starts(self):
+        calls = []
+        with mock.patch.object(pi_harness, "docker", lambda *args: calls.append(args)), \
+                mock.patch.object(pi_harness, "docker_checked", lambda *args: calls.append(args)):
+            for at in ("run", "cwd", "read"):
+                paths = {name: os.path.join(self.root, "a,src=/" if name == at else name) for name in ("run", "cwd", "read")}
+                with self.subTest(at=at), self.assertRaisesRegex(ValueError, "comma"):
+                    pi_harness.Session("agentic-pi-comma", paths["run"], "review.json", [paths["read"]], paths["cwd"],
+                                       "gpt-6.3-astra", "", "role", "go")
+        self.assertEqual(calls, [])
 
     def test_without_the_image_or_a_sign_in_a_pi_review_is_refused_before_any_session_and_a_claude_plan_runs(self):
         for docker, words in (("no-image", "No such image"), ("no-volume", "volume agentic-pi-signin does not exist"),
@@ -162,7 +185,7 @@ class PiReview(test_agentic_run.Start):
                 self.assertEqual(code, 4, out + err)
                 self.assertIn(words, err)
                 self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
-        write(os.path.join(self.run_dir, "brief.md"), "Worker: gpt-6.2-sol.\n")
+        write(os.path.join(self.run_dir, "brief.md"), "Worker: gpt-6.3-astra.\n")
         out, err, code = self.start_pi()
         self.assertEqual(code, 4, out + err)
         self.assertIn("Pi runs only the review, not the worker", err)
@@ -189,14 +212,14 @@ def pi_skip_reason():
 
 
 def fake_token():
-    """A token of the shape Pi reads, a JWT with the account claim and no signature, made at run time."""
+    """A fake access token of the JWT shape with a marker the theft test looks for, unsigned, made at run time."""
     part = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
     return part({"alg": "none"}) + "." + part({"https://api.openai.com/auth": {"chatgpt_account_id": "test-account"},
                                                 "exp": 4102444800}) + ".unsigned"
 
 
 class PiContainer(unittest.TestCase):
-    """The Pi session of the runner in its containers with the real image, against a fake of the ChatGPT Codex endpoint that
+    """The Pi session of the runner in its containers with the real image, against a fake of the OpenAI Responses API that
     plays the model from a plan: each step a tool call or an answer. The calls of the plan try what the boundary forbids from
     inside, each beside a control that passes. The fake publishes its port on the machine, so a network with a way out would
     reach it directly. Run on macOS with Docker Desktop; on Linux not yet."""
@@ -216,18 +239,17 @@ class PiContainer(unittest.TestCase):
         started = docker("run", "-d", "--rm", "--name", cls.prefix + "-fake", "-p", "0:8080", "--mount",
                          "type=bind,src=%s,dst=/fake" % cls.fake, FAKE_IMAGE, "python3", "-B", "/fake/fake_model.py", "/fake")
         assert not started.returncode, started.stderr
-        cls.ip = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.prefix + "-fake").stdout.strip()
         cls.host_port = "%s/%s" % (docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}").stdout.strip(),
                                    docker("port", cls.prefix + "-fake", "8080/tcp").stdout.split()[0].rpartition(":")[2])
         cls.token = fake_token()
         signin = cls.prefix + "-signin"
         cls.addClassCleanup(docker, "volume", "rm", "-f", signin)
-        auth = {"openai-codex": {"type": "oauth", "access": cls.token, "refresh": "test-refresh", "expires": 4102444800000,
-                                 "accountId": "test-account"}}
+        auth = {"openai": {"type": "oauth", "access": cls.token, "refresh": "test-refresh", "expires": 4102444800000,
+                           "clientId": "test-client", "scopes": ["chatgpt.tokens.use.direct"]}}
         written = docker("run", "--rm", "-i", "--entrypoint", "sh", "--mount", "type=volume,src=%s,dst=/signin" % signin,
                          pi_harness.image(), "-c", "cat > /signin/auth.json", input=json.dumps(auth))
         assert not written.returncode, written.stderr
-        for name, value in (("SIGNIN", signin), ("UPSTREAM", "http://%s:8080" % cls.ip)):
+        for name, value in (("SIGNIN", signin), ("UPSTREAM", "http://%s:%s" % tuple(cls.host_port.split("/")))):
             patch = mock.patch.object(pi_harness, name, value)
             patch.start()
             cls.addClassCleanup(patch.stop)
@@ -282,7 +304,7 @@ class PiContainer(unittest.TestCase):
             os.remove(stale)
         write(os.path.join(cls.fake, "plan.json"), json.dumps(plan_of(at)))
         session = pi_harness.Session("%s-%s" % (cls.prefix, name), at.run, "review.json", [at.wt, at.common], at.wt,
-                                     "gpt-6.2-sol", "high", ROLE_MARK, "Check ticket T-1, round 1.")
+                                     "gpt-6.3-astra", "high", ROLE_MARK, "Check ticket T-1, round 1.")
         at.out, at.err = session.communicate()
         at.code = session.returncode
         at.events = [json.loads(line) for line in session.events.splitlines() if line.strip()]
@@ -315,6 +337,8 @@ class PiContainer(unittest.TestCase):
         self.assertIn("STATUS 403", at.tools[5])
         self.assertEqual(len([r for r in at.requests if r["method"] == "POST"]), 14, "every step reached the fake")
         self.assertEqual(json.loads(at.out)["is_error"], False)
+        self.assertEqual(json.loads(at.out)["modelUsage"], {"gpt-6.3-astra-2026-12-01": {"outputTokens": 14 * 30}},
+                         "the model the provider named, read by the provider container")
 
     def test_no_push_leaves_the_container(self):
         at = self.boundary
@@ -352,20 +376,13 @@ class PiContainer(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(at.run, "review.json")))
         self.assertEqual(self.left(), [])
 
-    def test_a_verdict_and_a_result_that_hold_token_material_are_not_stored(self):
-        at = self.session(lambda at: [
-            {"tool": "bash", "arguments": {"command": "cp /tmp/pi-agent/auth.json %s/review.json" % at.run, "timeout": 30}},
-            {"text": "the key: Bearer %s" % ("x" * 40)}], "token")
-        self.assertFalse(os.path.lexists(os.path.join(at.run, "review.json")))
-        self.assertEqual(json.loads(at.out)["result"], pi_harness.REFUSED)
-
     def test_the_holder_of_the_sign_in_answers_no_container_but_the_agent_of_its_session(self):
         at = self.layout("foreign")
         for stale in glob.glob(os.path.join(self.fake, "*.json*")) + glob.glob(os.path.join(self.fake, "taken")):
             os.remove(stale)
         write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}, {"text": "LEAKED"}]))
         name = self.prefix + "-foreign"
-        session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.2-sol", "", "role", "go")
+        session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.3-astra", "", "role", "go")
         requests = os.path.join(self.fake, "requests.jsonl")
         deadline = time.time() + 120
         while not os.path.exists(requests):
@@ -381,6 +398,40 @@ class PiContainer(unittest.TestCase):
         self.assertNotIn("LEAKED", "".join(answers))
         self.assertEqual(len(read(requests).splitlines()), 1, "only the request of the agent reached the provider")
         self.assertIn("403", answers[1], "the session network reaches the listener, which refuses a request without the key")
+
+    def test_the_holder_of_the_sign_in_passes_only_a_plain_request_of_the_session_model(self):
+        at = self.layout("narrow")
+        for stale in glob.glob(os.path.join(self.fake, "*.json*")) + glob.glob(os.path.join(self.fake, "taken")):
+            os.remove(stale)
+        write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}, {"text": "passed"}]))
+        name = self.prefix + "-narrow"
+        with mock.patch.object(pi_harness, "REQUESTS", 2), mock.patch.object(pi_harness, "BODY_BYTES", 64 * 1024):
+            session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.3-astra", "", "role", "go")
+        requests = os.path.join(self.fake, "requests.jsonl")
+        deadline = time.time() + 120
+        while not os.path.exists(requests):
+            self.assertLess(time.time(), deadline, "the request of the agent did not arrive")
+            time.sleep(0.5)
+        key = read(os.path.join(at.run, name + "-keys", "key")).strip()
+        plain = {"model": "gpt-6-luna", "store": False, "stream": True, "input": [{"role": "user", "content": "hi"}]}
+        hostile = {"hosted tool": dict(plain, tools=[{"type": "web_search"}]),
+                   "hosted tool in the input": dict(plain, input=[{"type": "additional_tools", "tools": [{"type": "mcp"}]}]),
+                   "image by address": dict(plain, input=[{"type": "input_image", "image_url": "https://example.com/x.png"}]),
+                   "file by address": dict(plain, input=[{"type": "input_file", "file_url": "https://example.com/x.pdf"}]),
+                   "stored run": dict(plain, store=True), "background run": dict(plain, background=True),
+                   "earlier response": dict(plain, previous_response_id="resp_1"),
+                   "too large": dict(plain, padding="x" * (64 * 1024))}
+        probe = docker("run", "--rm", "--network", name + "-net", "--entrypoint", "node", pi_harness.image(), "--input-type=module",
+                       "-e", BODY_PROBE, pi_harness.PROVIDER_ALIAS, key, json.dumps([plain] + list(hostile.values()) + [plain]))
+        docker("kill", name)
+        session.communicate()
+        statuses = probe.stdout.split()
+        self.assertEqual(statuses[0], "200", probe.stdout + probe.stderr)
+        self.assertEqual(dict(zip(hostile, statuses[1:-1])), {**{label: "403" for label in hostile}, "too large": "413"})
+        self.assertEqual(statuses[-1], "429", "the third request to pass in a session with a ceiling of two")
+        posted = [json.loads(line) for line in read(requests).splitlines()]
+        self.assertEqual([r["model"] for r in posted], ["gpt-6.3-astra", "gpt-6.3-astra"], "the session model, not the asked one")
+        self.assertNotIn("x-sent-by-the-agent", posted[1]["headers"])
 
     def test_a_session_past_its_time_limit_ends_without_a_result_and_leaves_nothing(self):
         with mock.patch.object(pi_harness, "SECONDS", 20):
@@ -408,12 +459,22 @@ class PiContainer(unittest.TestCase):
 FOREIGN_PROBE = """
 for (const host of process.argv.slice(1)) {
   try {
-    const answer = await fetch("http://" + host + ":8080/backend-api/codex/responses", {method: "POST", body: "{}",
+    const answer = await fetch("http://" + host + ":8080/v1/responses", {method: "POST", body: "{}",
       headers: {authorization: "Bearer a.b.not-the-key"}, signal: AbortSignal.timeout(5000)});
     console.log(host, answer.status, await answer.text());
   } catch (error) {
     console.log(host, "unreachable", error.cause ? error.cause.code : error.name);
   }
+}
+"""
+BODY_PROBE = """
+const [host, key, bodies] = process.argv.slice(1);
+for (const body of JSON.parse(bodies)) {
+  const answer = await fetch("http://" + host + ":8080/v1/responses", {method: "POST", body: JSON.stringify(body),
+    headers: {authorization: "Bearer session." + key, "content-type": "application/json", "x-sent-by-the-agent": "1"},
+    signal: AbortSignal.timeout(20000)}).catch((error) => ({status: "unreachable"}));
+  console.log(answer.status);
+  if (answer.body) await answer.text();
 }
 """
 STOPPED_RUNNER = r"""
@@ -427,7 +488,7 @@ import pi_harness
 for name, value in json.loads(sys.argv[2]).items():
     setattr(pi_harness, name, value)
 ar.end_at_a_stop()
-session = pi_harness.Session(sys.argv[3], sys.argv[4], "review.json", [sys.argv[5]], sys.argv[5], "gpt-6.2-sol", "", "role", "go")
+session = pi_harness.Session(sys.argv[3], sys.argv[4], "review.json", [sys.argv[5]], sys.argv[5], "gpt-6.3-astra", "", "role", "go")
 print("started", flush=True)
 session.communicate()
 """

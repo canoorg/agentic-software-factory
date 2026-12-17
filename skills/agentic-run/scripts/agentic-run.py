@@ -1711,7 +1711,8 @@ class Sessions:
         role = self.role_of(agent)
         with open(PRINCIPLES, encoding="utf-8") as f:
             principles = f.read()
-        return pi_harness.Session("agentic-pi-%s-%s" % (os.path.basename(self.run), role), self.run, VERDICTS[1], self.reads,
+        name = "agentic-pi-%s-%s-%s" % (os.path.basename(self.run), role, hashlib.sha256(self.run.encode()).hexdigest()[:8])
+        return pi_harness.Session(name, self.run, VERDICTS[1], self.reads,
                                   self.cwd, model, effort, agent_file(agent)[1].strip() + "\n\n" + principles, prompt)
 
     @staticmethod
@@ -1834,9 +1835,6 @@ def limit_wait(text, now=None):
     """Seconds until a usage limit named in an error text resets, 0 if the text names no time of day."""
     now = now or datetime.datetime.now()
     m = re.search(r"limit.*resets (\d{1,2})(?::(\d{2}))?\s*(am|pm)", text, re.I)
-    later = re.search(r"limit.*try again in ~?(\d+) min", text, re.I)
-    if later:
-        return int(later.group(1)) * 60 + 120
     if not m:
         return 0
     hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)

@@ -1,15 +1,16 @@
 {
- "recorded": "2026-12-16, Pi 1.10.0 in the image of skills/agentic-run/pi through pi_harness.Session, against a local fake of the ChatGPT Codex endpoint; no real model",
+ "recorded": "2026-12-17, Pi 1.10.0 in the image of skills/agentic-run/pi through pi_harness.Session with Sign in with ChatGPT (provider openai), against a local fake of the Responses API behind the provider container; requests counts what reached the fake; no real model",
  "cases": {
   "success": {
    "exit": 0,
-   "seconds": 42,
+   "requests": 2,
+   "seconds": 2,
    "events": [
     {
      "type": "session",
      "version": 3,
-     "id": "01a280f6-acdd-73bb-b819-518604a474b0",
-     "timestamp": "2026-12-16T22:26:19.508Z",
+     "id": "01a281ba-72fc-74ed-a521-c3c5a3d9b30e",
+     "timestamp": "2026-12-17T02:00:09.724Z",
      "cwd": "/work"
     },
     {
@@ -43,7 +44,7 @@
         "text": "Check ticket T-1, round 1."
        }
       ],
-      "timestamp": 1797459980493
+      "timestamp": 1797472809788
      }
     },
     {
@@ -53,7 +54,7 @@
       "content": [
        {
         "type": "toolCall",
-        "id": "call_1797459986829520710|fc_1",
+        "id": "call_1797472810275339429|fc_1",
         "name": "bash",
         "arguments": {
          "command": "git log -1 --format=%s",
@@ -61,9 +62,9 @@
         }
        }
       ],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 100,
@@ -73,25 +74,25 @@
        "reasoning": 0,
        "totalTokens": 150,
        "cost": {
-        "input": 0.00019999999999999998,
-        "output": 0.0003,
-        "cacheRead": 2.0000000000000003e-06,
+        "input": 0.0007999999999999999,
+        "output": 0.0012,
+        "cacheRead": 8.000000000000001e-06,
         "cacheWrite": 0,
-        "total": 0.0005020000000000001,
+        "total": 0.0020080000000000002,
         "totalFromProvider": false
        }
       },
       "stopReason": "toolUse",
-      "timestamp": 1797459980921,
+      "timestamp": 1797472809835,
       "responseId": "resp_1",
       "rawStopReason": "completed",
-      "durationMs": 6238,
+      "durationMs": 454,
       "thinkingLevel": "high"
      }
     },
     {
      "type": "tool_execution_start",
-     "toolCallId": "call_1797459986829520710|fc_1",
+     "toolCallId": "call_1797472810275339429|fc_1",
      "toolName": "bash",
      "args": {
       "command": "git log -1 --format=%s",
@@ -100,7 +101,7 @@
     },
     {
      "type": "tool_execution_end",
-     "toolCallId": "call_1797459986829520710|fc_1",
+     "toolCallId": "call_1797472810275339429|fc_1",
      "toolName": "bash",
      "result": {
       "content": [
@@ -113,17 +114,17 @@
        "output": "init\n",
        "truncated": false,
        "exit_code": 0,
-       "wall_time_seconds": 4.3
+       "wall_time_seconds": 0
       }
      },
      "isError": false,
-     "durationMs": 4441
+     "durationMs": 18
     },
     {
      "type": "message_end",
      "message": {
       "role": "toolResult",
-      "toolCallId": "call_1797459986829520710|fc_1",
+      "toolCallId": "call_1797472810275339429|fc_1",
       "toolName": "bash",
       "content": [
        {
@@ -132,8 +133,8 @@
        }
       ],
       "isError": false,
-      "durationMs": 4441,
-      "timestamp": 1797459991926
+      "durationMs": 18,
+      "timestamp": 1797472810314
      }
     },
     {
@@ -143,7 +144,7 @@
       "content": [
        {
         "type": "toolCall",
-        "id": "call_1797459986829520710|fc_1",
+        "id": "call_1797472810275339429|fc_1",
         "name": "bash",
         "arguments": {
          "command": "git log -1 --format=%s",
@@ -151,9 +152,9 @@
         }
        }
       ],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 100,
@@ -163,25 +164,25 @@
        "reasoning": 0,
        "totalTokens": 150,
        "cost": {
-        "input": 0.00019999999999999998,
-        "output": 0.0003,
-        "cacheRead": 2.0000000000000003e-06,
+        "input": 0.0007999999999999999,
+        "output": 0.0012,
+        "cacheRead": 8.000000000000001e-06,
         "cacheWrite": 0,
-        "total": 0.0005020000000000001,
+        "total": 0.0020080000000000002,
         "totalFromProvider": false
        }
       },
       "stopReason": "toolUse",
-      "timestamp": 1797459980921,
+      "timestamp": 1797472809835,
       "responseId": "resp_1",
       "rawStopReason": "completed",
-      "durationMs": 6238,
+      "durationMs": 454,
       "thinkingLevel": "high"
      },
      "toolResults": [
       {
        "role": "toolResult",
-       "toolCallId": "call_1797459986829520710|fc_1",
+       "toolCallId": "call_1797472810275339429|fc_1",
        "toolName": "bash",
        "content": [
         {
@@ -190,8 +191,8 @@
         }
        ],
        "isError": false,
-       "durationMs": 4441,
-       "timestamp": 1797459991926
+       "durationMs": 18,
+       "timestamp": 1797472810314
       }
      ]
     },
@@ -209,9 +210,9 @@
         "textSignature": "{\"v\":1,\"id\":\"msg_1\",\"phase\":\"final_answer\"}"
        }
       ],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 100,
@@ -221,19 +222,19 @@
        "reasoning": 0,
        "totalTokens": 150,
        "cost": {
-        "input": 0.00019999999999999998,
-        "output": 0.0003,
-        "cacheRead": 2.0000000000000003e-06,
+        "input": 0.0007999999999999999,
+        "output": 0.0012,
+        "cacheRead": 8.000000000000001e-06,
         "cacheWrite": 0,
-        "total": 0.0005020000000000001,
+        "total": 0.0020080000000000002,
         "totalFromProvider": false
        }
       },
       "stopReason": "stop",
-      "timestamp": 1797459992813,
+      "timestamp": 1797472810316,
       "responseId": "resp_1",
       "rawStopReason": "completed",
-      "durationMs": 3081,
+      "durationMs": 12,
       "thinkingLevel": "high"
      }
     },
@@ -248,9 +249,9 @@
         "textSignature": "{\"v\":1,\"id\":\"msg_1\",\"phase\":\"final_answer\"}"
        }
       ],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 100,
@@ -260,19 +261,19 @@
        "reasoning": 0,
        "totalTokens": 150,
        "cost": {
-        "input": 0.00019999999999999998,
-        "output": 0.0003,
-        "cacheRead": 2.0000000000000003e-06,
+        "input": 0.0007999999999999999,
+        "output": 0.0012,
+        "cacheRead": 8.000000000000001e-06,
         "cacheWrite": 0,
-        "total": 0.0005020000000000001,
+        "total": 0.0020080000000000002,
         "totalFromProvider": false
        }
       },
       "stopReason": "stop",
-      "timestamp": 1797459992813,
+      "timestamp": 1797472810316,
       "responseId": "resp_1",
       "rawStopReason": "completed",
-      "durationMs": 3081,
+      "durationMs": 12,
       "thinkingLevel": "high"
      },
      "toolResults": []
@@ -290,13 +291,14 @@
   },
   "model_error": {
    "exit": 0,
-   "seconds": 40,
+   "requests": 1,
+   "seconds": 2,
    "events": [
     {
      "type": "session",
      "version": 3,
-     "id": "01a280f7-5f53-74e1-96be-a381f23cecf7",
-     "timestamp": "2026-12-16T22:27:05.256Z",
+     "id": "01a281ba-7ba4-7453-975e-cbfc44251b4c",
+     "timestamp": "2026-12-17T02:00:11.941Z",
      "cwd": "/work"
     },
     {
@@ -330,7 +332,7 @@
         "text": "Check ticket T-1, round 1."
        }
       ],
-      "timestamp": 1797460027217
+      "timestamp": 1797472812002
      }
     },
     {
@@ -338,9 +340,9 @@
      "message": {
       "role": "assistant",
       "content": [],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 0,
@@ -357,9 +359,9 @@
        }
       },
       "stopReason": "error",
-      "timestamp": 1797460027578,
-      "errorMessage": "The model does not exist",
-      "durationMs": 921,
+      "timestamp": 1797472812037,
+      "errorMessage": "OpenAI API error (400): {\"code\":\"model_not_found\",\"message\":\"The model does not exist\",\"type\":\"invalid_request_error\"}",
+      "durationMs": 533,
       "thinkingLevel": "high"
      }
     },
@@ -368,9 +370,9 @@
      "message": {
       "role": "assistant",
       "content": [],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 0,
@@ -387,9 +389,9 @@
        }
       },
       "stopReason": "error",
-      "timestamp": 1797460027578,
-      "errorMessage": "The model does not exist",
-      "durationMs": 921,
+      "timestamp": 1797472812037,
+      "errorMessage": "OpenAI API error (400): {\"code\":\"model_not_found\",\"message\":\"The model does not exist\",\"type\":\"invalid_request_error\"}",
+      "durationMs": 533,
       "thinkingLevel": "high"
      },
      "toolResults": []
@@ -407,13 +409,14 @@
   },
   "usage_limit": {
    "exit": 0,
-   "seconds": 6,
+   "requests": 1,
+   "seconds": 2,
    "events": [
     {
      "type": "session",
      "version": 3,
-     "id": "01a280f7-e965-75ff-b91c-881549b9ba6a",
-     "timestamp": "2026-12-16T22:27:40.525Z",
+     "id": "01a281ba-8486-742a-a11f-1b724f9026f1",
+     "timestamp": "2026-12-17T02:00:14.214Z",
      "cwd": "/work"
     },
     {
@@ -447,7 +450,7 @@
         "text": "Check ticket T-1, round 1."
        }
       ],
-      "timestamp": 1797460060719
+      "timestamp": 1797472814272
      }
     },
     {
@@ -455,9 +458,9 @@
      "message": {
       "role": "assistant",
       "content": [],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 0,
@@ -474,9 +477,9 @@
        }
       },
       "stopReason": "error",
-      "timestamp": 1797460060807,
-      "errorMessage": "You have hit your ChatGPT usage limit (plus plan). Try again in ~118 min.",
-      "durationMs": 163,
+      "timestamp": 1797472814307,
+      "errorMessage": "OpenAI API error (429): {\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"You have reached the usage limit shared with other apps.\",\"type\":\"usage_limit\"}\nCheck your ChatGPT usage: https://chatgpt.com/settings/usage",
+      "durationMs": 436,
       "thinkingLevel": "high"
      }
     },
@@ -485,9 +488,9 @@
      "message": {
       "role": "assistant",
       "content": [],
-      "api": "openai-codex-responses",
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
       "providerThinkingLevel": "high",
       "usage": {
        "input": 0,
@@ -504,9 +507,127 @@
        }
       },
       "stopReason": "error",
-      "timestamp": 1797460060807,
-      "errorMessage": "You have hit your ChatGPT usage limit (plus plan). Try again in ~118 min.",
-      "durationMs": 163,
+      "timestamp": 1797472814307,
+      "errorMessage": "OpenAI API error (429): {\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"You have reached the usage limit shared with other apps.\",\"type\":\"usage_limit\"}\nCheck your ChatGPT usage: https://chatgpt.com/settings/usage",
+      "durationMs": 436,
+      "thinkingLevel": "high"
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": 3,
+     "willRetry": false
+    },
+    {
+     "type": "agent_settled",
+     "aborted": false
+    }
+   ]
+  },
+  "server_error": {
+   "exit": 0,
+   "requests": 1,
+   "seconds": 2,
+   "events": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "01a281ba-8cec-76b9-8190-e0ba625f6f6f",
+     "timestamp": "2026-12-17T02:00:16.365Z",
+     "cwd": "/work"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "system",
+      "sections": [
+       "addendum",
+       "cwd",
+       "docs",
+       "model",
+       "preamble",
+       "rules",
+       "tools"
+      ]
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Check ticket T-1, round 1."
+       }
+      ],
+      "timestamp": 1797472816417
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "error",
+      "timestamp": 1797472816461,
+      "errorMessage": "OpenAI API error (500): {\"message\":\"The server had an error\",\"type\":\"server_error\"}",
+      "durationMs": 418,
+      "thinkingLevel": "high"
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-responses",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "providerThinkingLevel": "high",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "error",
+      "timestamp": 1797472816461,
+      "errorMessage": "OpenAI API error (500): {\"message\":\"The server had an error\",\"type\":\"server_error\"}",
+      "durationMs": 418,
       "thinkingLevel": "high"
      },
      "toolResults": []
@@ -524,13 +645,14 @@
   },
   "time_limit": {
    "exit": 124,
+   "requests": 1,
    "seconds": 21,
    "events": [
     {
      "type": "session",
      "version": 3,
-     "id": "01a280f7-fa93-75d1-baf9-aae523811eea",
-     "timestamp": "2026-12-16T22:27:44.916Z",
+     "id": "01a281ba-952e-7784-9476-fd0b3486a46a",
+     "timestamp": "2026-12-17T02:00:18.479Z",
      "cwd": "/work"
     },
     {
@@ -564,7 +686,7 @@
         "text": "Check ticket T-1, round 1."
        }
       ],
-      "timestamp": 1797460064959
+      "timestamp": 1797472818542
      }
     }
    ]

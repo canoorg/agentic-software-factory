@@ -1,5 +1,5 @@
 {
-  "transport": "sse",
   "defaultProjectTrust": "never",
-  "quietStartup": true
+  "quietStartup": true,
+  "retry": {"enabled": false, "provider": {"maxRetries": 0}}
 }
