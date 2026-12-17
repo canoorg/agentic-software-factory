@@ -1307,6 +1307,18 @@ WRAPPER = os.path.join(HERE, "agentic-push-ticket.py")
 REPO_DEFAULTS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "agentic-run.defaults.json")
 
 
+class GitLabCall(unittest.TestCase):
+    def test_every_call_ends_by_itself_and_carries_the_token_on_standard_input_only(self):
+        for method in ("GET", "PUT"):
+            with mock.patch.object(ar, "read_token", return_value="invented"), mock.patch.object(
+                    ar.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}\n200 ", "")) as curl:
+                ar.gitlab_call("https://gitlab.example/api", method, {})
+            argv = curl.call_args.args[0]
+            self.assertGreater(int(argv[argv.index("--max-time") + 1]), 0)
+            self.assertNotIn("invented", " ".join(argv))
+            self.assertIn("invented", curl.call_args.kwargs["input"])
+
+
 class PushTicket(Case):
     """agentic-push-ticket.py against a local bare repo. The worktree's own remote settings point elsewhere."""
 

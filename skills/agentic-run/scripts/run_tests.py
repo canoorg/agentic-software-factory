@@ -2,17 +2,18 @@
 """Runs every suite of the Factory at once, spread over parallel processes. Run: python3 run_tests.py
 
 A class with setUpClass stays in one process, the tests of every other class are dealt out one by one. The output of a
-process with a failure is printed whole, so every failure is named; the exit is 1 when any process failed."""
+process with a failure is printed whole, so every failure is named; the exit is 1 when any process failed. The last line
+counts the skipped tests and classes."""
 import concurrent.futures
 import os
+import re
 import subprocess
 import sys
 import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ("test_agentic_run", "test_role_sessions", "test_factory_recovery", "test_rotate_token", "test_install",
-          "test_comments")
+SUITES = sorted(name[:-3] for name in os.listdir(HERE) if name.startswith("test_") and name.endswith(".py"))
 
 
 def tests(suite):
@@ -53,8 +54,10 @@ def main():
     failed = [r for r in done if r.returncode]
     for r in failed:
         print(r.stdout + r.stderr)
-    print("%d tests in %d processes, %.0f s, %s" % (sum(map(len, parts)), len(parts), time.monotonic() - started,
-                                                    "FAILED in %d of them" % len(failed) if failed else "OK"))
+    skipped = sum(int(n) for r in done for n in re.findall(r"\bskipped=(\d+)\)", r.stderr))
+    print("%d tests in %d processes, %.0f s, %d skipped, %s" % (
+        sum(map(len, parts)), len(parts), time.monotonic() - started, skipped,
+        "FAILED in %d of them" % len(failed) if failed else "OK"))
     sys.exit(1 if failed else 0)
 
 
