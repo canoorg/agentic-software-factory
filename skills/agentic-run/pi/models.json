@@ -1,0 +1,1 @@
+{"providers": {"openai-codex": {"baseUrl": "http://pi-provider:8080/backend-api"}}}

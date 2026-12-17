@@ -286,8 +286,7 @@
      "type": "agent_settled",
      "aborted": false
     }
-   ],
-   "result": "{\"is_error\": false, \"num_turns\": 2, \"session_id\": \"01a280f6-acdd-73bb-b819-518604a474b0\", \"usage\": {\"input_tokens\": 200, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 40, \"output_tokens\": 60}, \"total_cost_usd\": 0.0010040000000000001, \"modelUsage\": {\"gpt-6.2-sol\": {\"costUSD\": 0.0010040000000000001, \"outputTokens\": 60}}, \"result\": \"Review: 0 blocker, 0 major, 0 minor\"}"
+   ]
   },
   "model_error": {
    "exit": 0,
@@ -404,8 +403,7 @@
      "type": "agent_settled",
      "aborted": false
     }
-   ],
-   "result": "{\"is_error\": true, \"num_turns\": 1, \"session_id\": \"01a280f7-5f53-74e1-96be-a381f23cecf7\", \"usage\": {\"input_tokens\": 0, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"output_tokens\": 0}, \"total_cost_usd\": 0, \"modelUsage\": {\"gpt-6.2-sol\": {\"costUSD\": 0, \"outputTokens\": 0}}, \"result\": \"The model does not exist\"}"
+   ]
   },
   "usage_limit": {
    "exit": 0,
@@ -522,8 +520,7 @@
      "type": "agent_settled",
      "aborted": false
     }
-   ],
-   "result": "{\"is_error\": true, \"num_turns\": 1, \"session_id\": \"01a280f7-e965-75ff-b91c-881549b9ba6a\", \"usage\": {\"input_tokens\": 0, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"output_tokens\": 0}, \"total_cost_usd\": 0, \"modelUsage\": {\"gpt-6.2-sol\": {\"costUSD\": 0, \"outputTokens\": 0}}, \"result\": \"You have hit your ChatGPT usage limit (plus plan). Try again in ~118 min.\"}"
+   ]
   },
   "time_limit": {
    "exit": 124,
@@ -570,8 +567,7 @@
       "timestamp": 1797460064959
      }
     }
-   ],
-   "result": "the Pi session ended without its end event (agent_settled)"
+   ]
   }
  }
 }

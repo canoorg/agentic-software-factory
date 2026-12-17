@@ -8,8 +8,10 @@ WORKDIR /opt/pi
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund --omit=dev \
  && ln -s /opt/pi/node_modules/.bin/pi /usr/local/bin/pi
-COPY settings.json /opt/pi-agent/settings.json
-RUN ln -s /signin/auth.json /opt/pi-agent/auth.json && mkdir -m 1777 /signin
+COPY settings.json models.json /opt/pi-agent/
+COPY provider_proxy.mjs /opt/pi/provider_proxy.mjs
+RUN node -e 'const p = (d) => Buffer.from(JSON.stringify(d)).toString("base64url"); require("fs").writeFileSync("/opt/pi-agent/auth.json", JSON.stringify({"openai-codex": {type: "oauth", access: p({alg: "none"}) + "." + p({"https://api.openai.com/auth": {chatgpt_account_id: "placeholder"}, exp: 4102444800}) + ".placeholder", refresh: "placeholder", expires: 4102444800000, accountId: "placeholder"}}))' \
+ && mkdir -m 700 /signin && chown node:node /signin
 ENV PI_CODING_AGENT_DIR=/tmp/pi-agent PI_OFFLINE=1 HOME=/tmp
 USER node
 WORKDIR /tmp

