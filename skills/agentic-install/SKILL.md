@@ -19,12 +19,12 @@ Where to clone from: a stranger clones the public mirror `https://github.com/can
 Before you change anything, put these to the user as one numbered list, each with what it is for and what happens without it, and wait for the answers. You do none of them yourself.
 
 1. **Install the missing tools** of step 1 (you name the command, he runs it).
-2. **Decide on every file that exists and differs** (step 2): keep his, take the repo's, or merge; and whether an own `CLAUDE.md` gets the line `@PRINCIPLES.md`.
+2. **Decide on every file that exists and differs** (step 2): keep his or take the repo's. His own `CLAUDE.md` and `.gitignore` are kept aside without a question (step 2 says where).
 3. **Say which other tools he uses** (Antigravity), so that only their links are made (step 3).
 4. **Log in to Claude Code**; you never see a login or a code.
 5. **Create the GitLab token** in his own account and type it into the Keychain or the Secret Service himself, in his own terminal (step 4); only when his projects use GitLab.
 6. **Install the plugins and skills the areas name** (step 4), or say which areas he does not use.
-7. **Say whether the weekly token rotation runs** (step 4), and whether the line `@RTK.md` stays.
+7. **Say whether the weekly token rotation runs** (step 4).
 8. **Say what the setup may do on his machine by itself:** nothing is installed, deleted or overwritten without his yes; which questions he wants asked each time and which once.
 9. **Say whether the first ticket runs** (step 6): it starts real sessions of the CLI, which use his subscription or cost money.
 
@@ -67,7 +67,11 @@ The scripts and the skills name `~/.claude/...`; the repo must be checked out th
 git clone -q "$URL" ~/.claude
 ```
 
-- **`~/.claude` exists without `.git`**, the usual case: Claude Code made the folder at its first start. The block below takes the history in without touching a working file, restores the whitelist `.gitignore` when there is none (an existing one is listed below instead), so that Claude Code's own files stay untracked, restores every tracked file that is missing, and lists what differs:
+- **`~/.claude` exists without `.git`**, the usual case: Claude Code made the folder at its first start. The block below takes the history in without touching a working file of Claude Code's. Two files of the owner's it sets aside instead of letting them stand in the way, and loses neither:
+  - his own `.gitignore`: the repo's whitelist must always be in force, or `.credentials.json`, `settings.json` and the transcripts would be one `git add -A` from a commit. His lines go to `.git/info/exclude`, which git reads after the whitelist, so they can hide more files but never open one the whitelist closes.
+  - his own `CLAUDE.md`: it moves to `rules/own-claude-md.md`. Claude Code loads every file of `~/.claude/rules/` in every project, and the whitelist keeps that folder out of the repo, so his rules stay his and no update ever meets a changed `CLAUDE.md`. An `@` import in it now resolves from `rules/`; correct its path there.
+
+  Then it restores every tracked file that is missing and lists what is left:
 
 ```sh adopt
 T=$(mktemp -d)
@@ -75,12 +79,20 @@ git clone -q --no-checkout "$URL" "$T/setup"
 mv "$T/setup/.git" ~/.claude/.git
 rm -rf "$T"
 git -C ~/.claude reset -q
-[ -e ~/.claude/.gitignore ] || git -C ~/.claude checkout -- .gitignore
+if [ -e ~/.claude/.gitignore ] && ! git -C ~/.claude diff --quiet -- .gitignore; then
+  mkdir -p ~/.claude/.git/info && cat ~/.claude/.gitignore >> ~/.claude/.git/info/exclude
+fi
+git -C ~/.claude checkout -- .gitignore
+if [ -e ~/.claude/CLAUDE.md ] && ! git -C ~/.claude diff --quiet -- CLAUDE.md; then
+  [ ! -e ~/.claude/rules/own-claude-md.md ] || { echo "rules/own-claude-md.md exists; move it away first" >&2; exit 1; }
+  mkdir -p ~/.claude/rules && cp ~/.claude/CLAUDE.md ~/.claude/rules/own-claude-md.md
+  git -C ~/.claude checkout -- CLAUDE.md
+fi
 git -C ~/.claude ls-files --deleted | while read -r file; do git -C ~/.claude checkout -- "$file"; done
 git -C ~/.claude status --short
 ```
 
-  Every line it prints is a tracked file of the owner's that differs (` M`). For each show `git -C ~/.claude diff -- <file>` and ask: the repo's version (`git -C ~/.claude checkout -- <file>`) or the local one (keep, the file stays modified). For `CLAUDE.md` offer a third choice: keep the owner's own file and add the line `@PRINCIPLES.md` to it; without that line the global rules are not loaded.
+  What it prints: ` M` is another tracked file of the owner's that differs; show `git -C ~/.claude diff -- <file>` and ask whether the repo's version (`git -C ~/.claude checkout -- <file>`) or his stays (then every update stops at that file until he decides). `??` is a file of his own in a folder the repo tracks, such as an agent of his: it stays as it is and is never added. Say where his `.gitignore` lines and his `CLAUDE.md` went.
 - **`~/.claude` is another Git repo:** stop and ask.
 
 Afterwards `<clone>` is no longer needed; say so, delete nothing.
@@ -97,7 +109,7 @@ A link shares only the principles, for interactive chats; ticket sessions do not
 
 Not in the repo, never copied from another machine. Name each to the owner with its state:
 
-- **Claude Code's own state:** `projects/` (transcripts and memory), `sessions/`, `history.jsonl`, `file-history/`, `plugins/`, `cache/`, `state/` (logs of the scripts), `scheduled-tasks/` (the watchdog), `.claude.json`. Claude Code and the scripts create them; nothing to do.
+- **Claude Code's own state:** `projects/` (transcripts and memory), `sessions/`, `history.jsonl`, `file-history/`, `plugins/`, `cache/`, `state/` (logs of the scripts), `scheduled-tasks/` (the watchdog), and `~/.claude.json` in the home beside the folder. Claude Code and the scripts create them; nothing to do.
 - **`settings.json`:** Claude Code's settings (plugins, hooks, status line). Not in the repo; Claude Code writes it on first use. The workflow reads only its `enabledPlugins` and works without the file.
 - **Plugins and skills the areas name:** `checklists` in `~/.claude/agentic-run.defaults.json` lists plugins (`<name>@<marketplace>`) and skills per area. Plugins are installed with Claude Code's `/plugin` command. The skills outside the `agentic-*` set (for example `impeccable`) are not in the repo; the README section "Sources and licences of what others made" names where each comes from, and the owner installs them from there, or removes them from `checklists`. A missing one only means a ticket session runs without it. Report which are missing: `ls ~/.claude/skills` and `claude plugin list`.
 - **GitLab token of the sessions:** an entry whose name stands in `~/.claude/skills/agentic-run/scripts/gitlab_token.py`: the Keychain on macOS, the Secret Service on Linux. Check that it exists without reading it:
@@ -119,7 +131,7 @@ esac
 ```
 
   The pipeline gate needs it. A store that is missing, locked or refuses is a failure and never falls back to a variable or a file. A project whose repos have `"pipeline": false` and no `push_url` runs without it, and so does the proof below.
-- **`rtk` (optional):** `CLAUDE.md` imports `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so, and offer to delete the line `@RTK.md` from `~/.claude/CLAUDE.md` (the file then stays modified).
+- **`rtk` (optional):** `CLAUDE.md` imports `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so. The line stays: a change of the tracked `CLAUDE.md` would stop every update; rules of his own belong in `~/.claude/rules/`.
 - **Token rotation (optional, only on the owner's word):** `rotate_token.py` renews the token through GitLab every Sunday at 03:17 and at each login (README, section "GitLab token"). A launchd job on macOS, a systemd user timer on Linux, the same command at the same times. A file placed for launchd or systemd runs from the next login on, so placing is switching on: the block does both in one step, and nothing is placed without the owner's yes.
 
 ```sh schedule
@@ -184,7 +196,7 @@ The version of an installation is the commit of `~/.claude`; quote it with the h
 printf 'setup %s on %s %s, %s, %s\n' "$(git -C ~/.claude rev-parse HEAD)" "$(uname -s)" "$(uname -r)" "$(python3 --version)" "$(git --version)"
 ```
 
-Nothing updates the installation by itself. An update is: fetch, read what comes, fast-forward, prove. Fetch and list what comes:
+Nothing updates the installation by itself. An update is: fetch, read what comes, fast-forward, prove. A Mac that loaded the former pull job still runs it against a script that is gone: `launchctl bootout "gui/$(id -u)/agentic-software-factory.pull-setup"` and `rm ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist` end it. Fetch and list what comes:
 
 ```sh review-update
 git -C ~/.claude fetch -q
