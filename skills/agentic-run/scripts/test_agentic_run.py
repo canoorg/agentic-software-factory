@@ -3811,6 +3811,10 @@ class Guard(unittest.TestCase):
                 ("security -i", 2),
                 ("env K=1 /usr/bin/security find-generic-password -s X -w", 2),
                 ("secrettool lookup service X", 2),
+                ("python3 -c \"import subprocess; subprocess.run(['security', 'find-generic-password', '-s', 'X', '-w'])\"", 2),
+                ("bash -c \"security find-generic-password -s DEEPSEEK_API_KEY -w\"", 2),
+                ("sh -c 'security find-generic-password -s DEEPSEEK_API_KEY -w'", 2),
+                ("echo \"the call is: security find-generic-password -s GITLAB_TOKEN -w\"", 2),
                 ("python3 %s deepseek" % reader, 2),
                 ("cd %s && python3 -m provider_key deepseek" % HERE, 2),
                 ("python3 -c 'import provider_key; print(provider_key.read_token(\"X\"))'", 2),
@@ -3909,7 +3913,7 @@ class Guard(unittest.TestCase):
                         poll % (key, header, url), bounded % (key, header, url),
                         "%s | %s | curl -sf --header @- %s" % (key, header, url),
                         "%s 2>/dev/null | %s | curl -sf -H @- %s" % (key, header, url),
-                        'echo "the call is: %s"' % key, "grep -rn GITLAB_TOKEN README.md",
+                        "grep -rn GITLAB_TOKEN README.md",
                         'git commit -m "MAN-37: the Keychain call for GITLAB_TOKEN stays in a pipe"',
                         'curl -sf -H "Accept: application/json" "https://gitlab.com/api/v4/version"'):
             r = self.hook(command)

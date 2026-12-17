@@ -84,6 +84,7 @@ AUTHORIZATION = re.compile(r"authorization\s*:", re.I)
 TOKEN_WORD = re.compile(r"\b%s\b" % re.escape(KEYCHAIN_SERVICE))
 KEY_READER_WORD = re.compile(r"\bprovider_key\b")
 SECRET_STORE_PROGRAMS = ("security", "secret-tool", "secrettool")
+SECRET_STORE_WORDS = re.compile(r"find-generic-password|find-internet-password|dump-keychain")
 SECRET_REFUSAL = ("agentic-run: a session reads no secret of the Keychain or the Secret Service but the GitLab token in its "
                   "one form, and no key of a provider; Claude Code reads that itself (ADR-054). Do not work around it.")
 CREDENTIAL_FILE = re.compile(r"(?<![\w.-])\.(?:netrc|git-credentials)\b")
@@ -280,8 +281,8 @@ def token_misuse(command, hosts=("gitlab.com",)):
 
 def secret_misuse(command):
     """True when a segment of the command, as written or with its continuations joined, names the key reader of the
-    providers, by its file or as a module, or runs `security` or `secret-tool` in any call but the lookup of the GitLab
-    token that token_misuse judges. A search, a listing and a commit message only hold the words. Claude Code runs the
+    providers, by its file or as a module, or runs `security` or `secret-tool`, or holds a word of a Keychain read
+    anywhere, in any call but the lookup of the GitLab token that token_misuse judges. A search, a listing and a commit message only hold the words. Claude Code runs the
     reader as apiKeyHelper itself, outside the Bash tool, so no hook sees that call. Text matching, as everywhere in the
     guard: it stops accidents, not a determined session."""
     for variant in dict.fromkeys((command, join_continuations(command))):
@@ -291,7 +292,8 @@ def secret_misuse(command):
                 continue
             starts = {form.split()[0] for form in forms(segment.strip())[1:] if form.split()}
             gitlab = program[:1] in (["security"], ["secret-tool"]) and keychain_call_prints_only_to_stdout(program)
-            if KEY_READER_WORD.search(segment) or starts & set(SECRET_STORE_PROGRAMS) and not gitlab:
+            store = starts & set(SECRET_STORE_PROGRAMS) or SECRET_STORE_WORDS.search(segment)
+            if KEY_READER_WORD.search(segment) or store and not gitlab:
                 return True
     return False
 
