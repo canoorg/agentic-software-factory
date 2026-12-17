@@ -192,7 +192,7 @@ class PiReview(test_agentic_run.Start):
                 paths = {name: os.path.join(self.root, "a,src=/" if name == at else name) for name in ("run", "cwd", "read")}
                 with self.subTest(at=at), self.assertRaisesRegex(ValueError, "comma"):
                     pi_harness.Session("agentic-pi-comma", paths["run"], "review.json", [paths["read"]], paths["cwd"],
-                                       "gpt-6.3-astra", "", "role", "go")
+                                       "gpt-6.3-astra", "", "role", "go", pi_harness.SECONDS)
         self.assertEqual(calls, [])
 
     def test_without_the_image_or_a_sign_in_a_pi_review_is_refused_before_any_session_and_a_claude_plan_runs(self):
@@ -316,14 +316,14 @@ class PiContainer(unittest.TestCase):
                 {"text": "Review: 0 blocker, 0 major, 0 minor"}]
 
     @classmethod
-    def session(cls, plan_of, name="review"):
+    def session(cls, plan_of, name="review", minutes=None):
         at = cls.layout(name)
         for stale in glob.glob(os.path.join(cls.fake, "*.json*")) + glob.glob(os.path.join(cls.fake, "taken")):
             os.remove(stale)
         write(os.path.join(cls.fake, "plan.json"), json.dumps(plan_of(at)))
         session = pi_harness.Session("%s-%s" % (cls.prefix, name), at.run, "review.json", [at.wt, at.common], at.wt,
-                                     "gpt-6.3-astra", "high", ROLE_MARK, "Check ticket T-1, round 1.")
-        at.out, at.err = session.communicate()
+                                     "gpt-6.3-astra", "high", ROLE_MARK, "Check ticket T-1, round 1.", 60)
+        at.out, at.err, at.cut = ar.run_until(session, minutes) if minutes else (*session.communicate(), False)
         at.code = session.returncode
         at.events = [json.loads(line) for line in session.events.splitlines() if line.strip()]
         at.tools = [json.dumps(e["result"]) for e in at.events if e["type"] == "tool_execution_end"]
@@ -406,7 +406,7 @@ class PiContainer(unittest.TestCase):
             os.remove(stale)
         write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}, {"text": "LEAKED"}]))
         name = self.prefix + "-foreign"
-        session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.3-astra", "", "role", "go")
+        session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.3-astra", "", "role", "go", pi_harness.SECONDS)
         requests = os.path.join(self.fake, "requests.jsonl")
         deadline = time.time() + 120
         while not os.path.exists(requests):
@@ -430,7 +430,7 @@ class PiContainer(unittest.TestCase):
         write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}, {"text": "passed"}, {"text": "bare", "bare": True}]))
         name = self.prefix + "-narrow"
         with mock.patch.object(pi_harness, "REQUESTS", 4), mock.patch.object(pi_harness, "BODY_BYTES", 64 * 1024):
-            session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.3-astra", "", "role", "go")
+            session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.3-astra", "", "role", "go", pi_harness.SECONDS)
         requests = os.path.join(self.fake, "requests.jsonl")
         deadline = time.time() + 120
         while not os.path.exists(requests):
@@ -472,10 +472,11 @@ class PiContainer(unittest.TestCase):
                          "an answer without its model is logged as such, and the log is read after the container broke")
         self.assertEqual(self.left(), [])
 
-    def test_a_session_past_its_time_limit_ends_without_a_result_and_leaves_nothing(self):
-        with mock.patch.object(pi_harness, "SECONDS", 20):
-            at = self.session(lambda at: [{"hang": True}], "limit")
-        self.assertEqual((at.code, at.out), (124, pi_harness.NO_END), at.err)
+    def test_a_session_cut_at_its_time_limit_ends_without_a_result_and_leaves_nothing(self):
+        started = time.monotonic()
+        at = self.session(lambda at: [{"hang": True}], "limit", minutes=0.2)
+        self.assertLess(time.monotonic() - started, 50, "the container did not end at the cut, only at its own limit")
+        self.assertEqual((at.cut, at.out), (True, pi_harness.NO_END), at.err)
         self.assertEqual(self.left(), [])
 
     def test_a_stop_of_the_runner_ends_its_session_and_leaves_nothing(self):
@@ -530,7 +531,7 @@ import pi_harness
 for name, value in json.loads(sys.argv[2]).items():
     setattr(pi_harness, name, value)
 ar.end_at_a_stop()
-session = pi_harness.Session(sys.argv[3], sys.argv[4], "review.json", [sys.argv[5]], sys.argv[5], "gpt-6.3-astra", "", "role", "go")
+session = pi_harness.Session(sys.argv[3], sys.argv[4], "review.json", [sys.argv[5]], sys.argv[5], "gpt-6.3-astra", "", "role", "go", pi_harness.SECONDS)
 print("started", flush=True)
 session.communicate()
 """

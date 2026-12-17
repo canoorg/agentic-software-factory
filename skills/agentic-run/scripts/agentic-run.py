@@ -155,8 +155,8 @@ QA_STORIES = os.path.join("docs", "stories.md")
 QA_BUDGETS = {"milestone": (150, 90), "list": (60, 20)}
 QA_BROWSER = ("npx", "@playwright/mcp@0.0.87")
 QA_LOOPBACK = ("localhost", "127.0.0.1")
-QA_POLL_SECONDS = 1
-QA_GRACE_SECONDS = 10
+SESSION_POLL_SECONDS = 1
+SESSION_GRACE_SECONDS = 10
 QA_BROWSER_ARGS = ("--webrtc-ip-handling-policy=disable_non_proxied_udp",)
 QA_AXE = {"version": "4.14.1", "url": "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz",
           "integrity": "sha512-FHfa+lmNjQZfJz1q8wKqIDwC6DExcHt/pkjNQb09a3NPjCKg2rhu5qb2S4r76ASyFNNtuFooJpZe37OgudVGtQ=="}
@@ -344,7 +344,7 @@ def load_contract(project):
     services.update({x.get("name"): x for x in c.get("services", [])})
     c["services"] = list(services.values())
     for key in ("main_branch", "permissions", "forbidden", "parallel", "lanes", "proof_setup", "resume", "resource_commands",
-                "preflight", "budget_usd", "overrun_factor"):
+                "preflight", "budget_usd", "overrun_factor", "session_minutes"):
         if key not in c and key in d:
             c[key] = d[key]
     c.setdefault("parallel", {"software": "auto", "platform": 1, "gib_per_lane": 2, "max": 4})
@@ -355,6 +355,12 @@ def load_contract(project):
             re.compile(pattern)
     except (TypeError, re.error) as e:
         die("Contract key 'forbidden' must be a list of regular expressions (%s)" % e, 4)
+    if "session_minutes" in c and not (isinstance(c["session_minutes"], dict) and all(
+            isinstance(c["session_minutes"].get(role), dict) and all(
+                type(c["session_minutes"][role].get(effort)) in (int, float) and c["session_minutes"][role][effort] > 0
+                for effort in EFFORTS) for role in SESSION_ROLES.values())):
+        die("Contract key 'session_minutes' must give a number of minutes above 0 for every role (%s) and effort (%s)" % (
+            ", ".join(SESSION_ROLES.values()), ", ".join(EFFORTS)), 4)
     if "merge_minutes" in c and (isinstance(c["merge_minutes"], bool) or not isinstance(c["merge_minutes"], (int, float))
                                  or c["merge_minutes"] < 0):
         die("Contract key 'merge_minutes' must be a number of minutes", 4)
@@ -1008,10 +1014,17 @@ def brief_choice(project, tid):
     return out
 
 
+def effort_of(t):
+    return t.get("effort") if t.get("effort") in EFFORTS else "M"
+
+
+def session_limits(c, t):
+    """{role: minutes} a session of the ticket may run, as `session_minutes` gives them for its effort; {} without the key."""
+    return {role: efforts[effort_of(t)] for role, efforts in c.get("session_minutes", {}).items()}
+
+
 def session_choices(t, c, override=None, project=None):
-    effort = t.get("effort", "M")
-    if effort not in EFFORTS:
-        effort = "M"
+    effort = effort_of(t)
     own = brief_choice(project, t["id"]) if project else {}
     configured = c.get("model_defaults")
     if configured is not None:
@@ -1655,15 +1668,23 @@ def names_model(requested, reported):
     return re.search(r"(?:^|-)%s(?:-|$)" % re.escape(requested), reported) is not None
 
 
+def result_of(out):
+    """The result object a session printed, None where it printed no JSON."""
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
 class Sessions:
-    """Starts provider sessions for one ticket and keeps a log of what each one used."""
+    """Starts provider sessions for one ticket and keeps a log of what each one used. Each session runs in a process group of
+    its own, which its end at the time limit or a stop of the script ends whole."""
 
-    own_group = False
-
-    def __init__(self, cwd, project, run, cfgs, c, recheck=False, reads=()):
+    def __init__(self, cwd, project, run, cfgs, c, recheck=False, reads=(), limits=None):
         """Each session stands alone: nothing in its environment ties it to the calling session. `reads` are the paths a
-        session in a container reads."""
+        session in a container reads, `limits` the minutes a session of a role may run ({role: minutes})."""
         self.cwd, self.run, self.total, self.limited, self.recheck, self.reads = cwd, run, {}, None, recheck, reads
+        self.limits = limits or {}
         self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
         self.env = session_environment(os.environ)
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
@@ -1689,6 +1710,7 @@ class Sessions:
         start = self.start_pi if provider == "pi" else self.start_claude
         proc = start(cli, prompt, agent, model, extra, effort)
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
+        proc.tr_limit = self.limits.get(self.role_of(agent))
         proc.tr_provider = provider
         return proc
 
@@ -1705,7 +1727,7 @@ class Sessions:
                    CLOUDSDK_CONFIG=cloudsdk, ENABLE_CLAUDEAI_MCP_SERVERS="false")
         cmd = self.claude_command(cli, prompt, agent, model, extra, effort)
         return subprocess.Popen(cmd, cwd=self.cwd, env=env, text=True, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=self.own_group)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 
     def start_pi(self, cli, prompt, agent, model, extra, effort):
         """The role text is the body of the role file of `agents/` with the principles after it, as Claude Code has them."""
@@ -1713,23 +1735,33 @@ class Sessions:
         with open(PRINCIPLES, encoding="utf-8") as f:
             principles = f.read()
         name = "agentic-pi-%s-%s-%s" % (os.path.basename(self.run), role, hashlib.sha256(self.run.encode()).hexdigest()[:8])
+        limit = self.limits.get(role)
         return pi_harness.Session(name, self.run, VERDICTS[1], self.reads,
-                                  self.cwd, model, effort, agent_file(agent)[1].strip() + "\n\n" + principles, prompt)
+                                  self.cwd, model, effort, agent_file(agent)[1].strip() + "\n\n" + principles, prompt,
+                                  round(limit * 60) + pi_harness.DOCKER_SECONDS if limit else pi_harness.SECONDS)
 
     @staticmethod
     def wait(procs):
-        """Wait for sessions that run in parallel; each one's end is stamped when it really ends."""
+        """Wait for sessions that run in parallel, each ended at its time limit; each one's end is stamped when it really
+        ends. A stop of the script ends them."""
         def one(proc):
             if not getattr(proc, "tr_out", None):
-                proc.tr_out = proc.communicate()
+                limit = getattr(proc, "tr_limit", None)
+                out, err, proc.tr_cut = run_until(proc, limit) if limit else (*proc.communicate(), False)
+                proc.tr_out = out, err
             proc.tr_end = time.time()
             if getattr(proc, "tr_file", None):
                 proc.tr_verdict = read_verdict(proc.tr_file)
         threads = [threading.Thread(target=one, args=(proc,)) for proc in procs]
         for th in threads:
             th.start()
-        for th in threads:
-            th.join()
+        try:
+            for th in threads:
+                th.join()
+        except BaseException:
+            for proc in procs:
+                end_session(proc)
+            raise
 
     def pause(self, minutes):
         """The wait on a usage limit, as the line of the session that hit it."""
@@ -1738,13 +1770,16 @@ class Sessions:
                       {"role": role, "round": round_no, "start": stamp(), "pause_minutes": minutes})
 
     def finish(self, proc, role, round_no, more=None):
-        """Log a session that ended. `more` adds fields to its line: the cause of a worker round, the findings of a review."""
-        out, err = getattr(proc, "tr_out", None) or proc.communicate()
+        """Log a session that ended. `more` adds fields to its line: the cause of a worker round, the findings of a review.
+        A session cut at its time limit has no result, whatever it printed."""
+        if not getattr(proc, "tr_out", None):
+            self.wait([proc])
+        out, err = proc.tr_out
         end = datetime.datetime.fromtimestamp(getattr(proc, "tr_end", time.time())).isoformat(timespec="seconds")
         provider = getattr(proc, "tr_provider", "claude")
-        try:
-            sess = json.loads(out)
-        except ValueError:
+        cut = getattr(proc, "tr_cut", False)
+        sess = None if cut else result_of(out)
+        if sess is None:
             sess = {"is_error": True, "result": self.died(proc, role, round_no, out, err)}
             self.total["unreported_cost"] = True
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
@@ -1768,6 +1803,8 @@ class Sessions:
                  "message": " ".join(str(sess.get("result", "")).split())[:300] if sess.get("is_error") else "",
                  "tokens": {k: use.get(k) for k in TOKEN_KEYS}}
         entry.update(more or {})
+        if cut:
+            entry["time_limit_minutes"] = proc.tr_limit
         if role == "worker" and getattr(proc, "tr_substituted", False):
             entry["before"] = proc.tr_before
         if role == "review" and getattr(proc, "tr_file", None):
@@ -1787,12 +1824,14 @@ class Sessions:
         """Keeps how a session ended that returned no result, with the end of its output, and says it in one line after
         what it wrote last."""
         how = "killed by signal %d" % -proc.returncode if proc.returncode < 0 else "exit %d" % proc.returncode
+        ended = "ended at the time limit of %g minutes" % proc.tr_limit if getattr(proc, "tr_cut", False) else \
+            "ended without a result"
         name = "died-%s-r%d%s.txt" % (role, round_no, "-recheck" if self.recheck else "")
         with open(os.path.join(self.run, name), "w", encoding="utf-8") as f:
             f.write("%s\n\nstandard output:\n%s\n\nstandard error:\n%s\n" % (how, *(
                 "\n".join(text.splitlines()[-DIED_LINES:]) for text in (out, err))))
-        return " ".join(filter(None, [(err or out).strip()[-150:], "%s of round %d ended without a result, %s; its last output "
-                                      "is in %s" % (role, round_no, how, name)]))
+        return " ".join(filter(None, [(err or out).strip()[-150:], "%s of round %d %s, %s; its last output is in %s" % (
+                                          role, round_no, ended, how, name)]))
 
     def check(self, prompt, round_no, kept, checkers, wt_repos, wanted):
         """One check of the heads of the worktrees: an acceptance and a review session where no kept verdict of this
@@ -2633,7 +2672,7 @@ def start_ticket(a, ctx):
         add_lines(os.path.join(run, "brief.md"), restart)
     ptr = pointers(project, c, t, wt_repos, main)
     sessions = Sessions(wt_of[repos[0][0]], project, run, cfgs, c,
-                        reads=checker_reads(project, c, t, [wt_of[name] for name, _, _ in repos]))
+                        reads=checker_reads(project, c, t, [wt_of[name] for name, _, _ in repos]), limits=session_limits(c, t))
     sid = str(uuid.uuid4())
     started = time.time()
     res, problems, findings, crit, failed, round_no, aborted = {}, ["not run"], [], [], [], 0, ""
@@ -3772,7 +3811,7 @@ def recheck(project, c, t, run, wt_of, rounds):
     refuse_unlisted(c, zip(("acceptance", "review"), [model for model, _ in checkers]))
     wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in ticket_repos(t, c, project)]
     sessions = Sessions(wt_repos[0][2], project, run, [cfg for _, cfg, _ in wt_repos], c, recheck=True,
-                        reads=checker_reads(project, c, t, [path for _, _, path in wt_repos]))
+                        reads=checker_reads(project, c, t, [path for _, _, path in wt_repos]), limits=session_limits(c, t))
     round_no = int(rounds) if str(rounds).isdigit() else 1
     ptr = pointers(project, c, t, wt_repos, "origin/" + c.get("main_branch", "main"))
     started = time.time()
@@ -5983,10 +6022,7 @@ class QaSessions(Sessions):
     and no tool but the ones of QA_TOOLS: the command line names them (`--tools`, `--allowedTools`, `--disallowedTools`) and
     denies the rest whatever permission mode the contract names (`dontAsk`), and the guard, hooked to every tool, refuses any
     other again. The run of the session (its records, its settings, the browser's configuration) lies in the control folder,
-    which no tool of the session writes. It runs in a process group of its own, so that the end of the pass takes the browser
-    with it."""
-
-    own_group = True
+    which no tool of the session writes. Its process group ends with the pass and takes the browser with it."""
 
     def role_of(self, agent):
         return "qa"
@@ -6017,8 +6053,8 @@ def signal_group(pid, number):
 
 def end_session(proc):
     """Ends the process group of the session: SIGTERM first, which lets the browser close itself (a SIGKILL of the group leaves
-    the browser running), and what still lives after QA_GRACE_SECONDS is killed. Only the group this command started."""
-    for number, grace in ((signal.SIGTERM, QA_GRACE_SECONDS), (signal.SIGKILL, 0)):
+    the browser running), and what still lives after SESSION_GRACE_SECONDS is killed. Only the group this command started."""
+    for number, grace in ((signal.SIGTERM, SESSION_GRACE_SECONDS), (signal.SIGKILL, 0)):
         if not signal_group(proc.pid, number):
             return
         deadline = time.time() + grace
@@ -6030,13 +6066,14 @@ def end_session(proc):
 
 
 def run_until(proc, minutes):
-    """Wait for the session; at the minute budget end it. Returns (out, err, ended by the budget)."""
-    deadline = time.time() + minutes * 60
+    """Wait for the session; at the minute budget end it. Returns (out, err, ended by the budget). The budget runs on the
+    monotonic clock, which stands still while the machine sleeps, as the session does."""
+    deadline = time.monotonic() + minutes * 60
     while True:
         try:
-            return (*proc.communicate(timeout=QA_POLL_SECONDS), False)
+            return (*proc.communicate(timeout=SESSION_POLL_SECONDS), False)
         except subprocess.TimeoutExpired:
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 end_session(proc)
                 return (*proc.communicate(), True)
 

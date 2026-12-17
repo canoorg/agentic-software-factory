@@ -100,10 +100,12 @@ class Session(subprocess.Popen):
     """The attached agent container of one session. Its end takes the provider container, the networks and then the copy of
     the run folder with it, moves the verdict the session wrote into the run folder if it is a plain file under the cap,
     and turns the events into the result Claude Code prints. The provider container outlives its process, so its log of
-    the models is read even after it broke. A stop of the runner ends the session as well; after a crash of the runner the
-    time limit of each container ends it, and the next session of the name removes what is left."""
+    the models is read even after it broke. The docker client runs in a process group of its own, which the runner ends at
+    the time limit of the session; the end then removes the containers. A stop of the runner ends the session as well; after
+    a crash of the runner the time limit of each container, `seconds`, which the runner sets past the session's own, ends
+    it, and the next session of the name removes what is left."""
 
-    def __init__(self, name, run, verdict, reads, cwd, model, effort, role_text, prompt):
+    def __init__(self, name, run, verdict, reads, cwd, model, effort, role_text, prompt, seconds):
         commas = [path for path in [run, cwd, *reads] if "," in path]
         if commas:
             raise ValueError("a path with a comma cannot be mounted, as docker reads it as a new option: %s" % commas[0])
@@ -125,20 +127,21 @@ class Session(subprocess.Popen):
         docker_checked("create", "--name", self.provider, "--network", self.egress, *LOCKED, *PROVIDER_LIMITS,
                        "--user", IMAGE_USER, *tmpfs(IMAGE_USER), "--mount", "type=volume,src=%s,dst=/signin" % SIGNIN,
                        *bind(os.path.join(self.keys, "key"), "/session-key", "readonly"), "--entrypoint", "node", image(),
-                       "/opt/pi/provider_proxy.mjs", UPSTREAM, PROVIDER_ALIAS, str(SECONDS + DOCKER_SECONDS), model, str(REQUESTS),
+                       "/opt/pi/provider_proxy.mjs", UPSTREAM, PROVIDER_ALIAS, str(seconds + DOCKER_SECONDS), model, str(REQUESTS),
                        str(BODY_BYTES))
         docker_checked("network", "connect", "--alias", PROVIDER_ALIAS, self.network, self.provider)
         docker_checked("start", self.provider)
         user = "%d:%d" % (os.getuid(), os.getgid())
         argv = ["docker", "run", "--rm", "--name", name, "--network", self.network, *LOCKED, *LIMITS, "--user", user,
-                *tmpfs(user), "-e", "AGENTIC_PI_SECONDS=%d" % SECONDS,
+                *tmpfs(user), "-e", "AGENTIC_PI_SECONDS=%d" % seconds,
                 *bind(os.path.join(self.keys, "auth.json"), "/opt/pi-agent/auth.json", "readonly")]
         for path in reads:
             argv += bind(path, path, "readonly")
         argv += bind(self.copy, run) + ["-w", cwd, image(), "-p", "--mode", "json", *SWITCHED_OFF,
                                                          "--tools", TOOLS, "--provider", PROVIDER, "--model", model]
         argv += (["--thinking", effort] if effort else []) + ["--append-system-prompt", role_text, "--", prompt]
-        super().__init__(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        super().__init__(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
 
     def communicate(self, input=None, timeout=None):
         out, err = super().communicate(input, timeout)

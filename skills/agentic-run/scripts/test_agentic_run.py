@@ -224,6 +224,18 @@ class LoadContract(Case):
         write(self.defaults, json.dumps({"forbidden": ["default-a"]}))
         self.assertEqual(self.contract()["forbidden"], ["default-a"])
 
+    def test_the_session_limits_of_a_project_win_over_the_defaults_and_a_role_or_effort_without_one_is_refused(self):
+        every = lambda minutes: {role: {effort: minutes for effort in ar.EFFORTS} for role in ar.SESSION_ROLES.values()}
+        write(self.defaults, json.dumps({"session_minutes": every(60)}))
+        self.assertEqual(self.contract()["session_minutes"], every(60))
+        self.assertEqual(self.contract(session_minutes=every(5))["session_minutes"], every(5))
+        lacking = every(5)
+        del lacking["review"]["L"]
+        for bad in (lacking, dict(every(5), worker={"S": 0, "M": 1, "L": 1}), dict(every(5), worker={"S": "1", "M": 1, "L": 1})):
+            out, err, code = run(self.contract, session_minutes=bad)
+            self.assertEqual(code, 4, bad)
+            self.assertIn("'session_minutes' must give", err)
+
 
 class Next(Case):
     def setUp(self):
@@ -865,6 +877,19 @@ if agent != "agentic-worker" and os.environ.get("FAKE_LATER_CHECK_ABORTS") and o
     print(json.dumps({"is_error": True, "num_turns": 1, "total_cost_usd": 0.25, "session_id": "s", "modelUsage": {},
                       "usage": {"input_tokens": 0, "output_tokens": 0}, "result": os.environ["FAKE_LATER_CHECK_ABORTS"]}))
     sys.exit(0)
+if agent == os.environ.get("FAKE_HANG") and os.path.exists(os.path.join(run, os.environ.get("FAKE_HANG_AFTER", ""))):
+    import signal, time
+    if agent == "agentic-worker":
+        open("partial.txt", "w").write("partial\n")
+        git("add", "partial.txt")
+        git("commit", "-q", "-m", "A-1: partial")
+    else:
+        dump("acceptance.json", {"sha": judged_commits(), "criteria": [{"text": "one", "passed": True, "evidence": "half"}]})
+    child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(os.path.join(run, "hung.pids"), "w").write("%d %d" % (os.getpid(), child.pid))
+    time.sleep(30)
 copy = os.path.join(run, "acceptance.round1.json")
 if agent == "agentic-worker" and mode == "edit-copy" and os.path.exists(copy):  # the worker edits the set-aside verdict
     dump("acceptance.round1.json", dict(json.load(open(copy)), edited=True))
@@ -1250,6 +1275,47 @@ class Start(Case):
 
     def session_count(self):
         return len(read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines())
+
+    def limits(self, **minutes):
+        """Every role of every effort gets 10 minutes, the roles named get theirs; committed, as a start reads it."""
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, session_minutes={
+            role: {effort: minutes.get(role, 10) for effort in ar.EFFORTS} for role in ar.SESSION_ROLES.values()})
+        commit_all(self.p, "session limits")
+
+    def start_hung(self, agent):
+        self.limits(**{ar.SESSION_ROLES[agent]: 0.1})
+        with mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5):
+            return self.start("ok", FAKE_HANG=agent, FAKE_FIRST_REVIEW_CLEAN="1")
+
+    def test_a_worker_cut_at_its_time_limit_leaves_the_ticket_open_with_its_worktree_and_the_next_start_resumes(self):
+        out, err, code = self.start_hung("agentic-worker")
+        self.assertEqual(code, 5, out + err)
+        row = self.records("A-1", "sessions.jsonl")[-1]
+        self.assertEqual((row["role"], row["error"], row["usd"], row["time_limit_minutes"]), ("worker", True, None, 0.1))
+        self.assertIn("worker of round 1 ended at the time limit of 0.1 minutes", row["message"])
+        st = json.loads(read(os.path.join(self.run_dir, "status.json")))
+        self.assertEqual((st["status"], st["unreported_cost"]), ("open", True))
+        wt = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
+        self.assertEqual(git(wt, "log", "-1", "--format=%s"), "A-1: partial")
+        self.limits()
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(read(os.path.join(self.p, "partial.txt")), "partial\n")
+
+    def test_a_cut_session_takes_its_whole_process_group_with_it_also_what_ignores_the_request_to_end(self):
+        self.start_hung("agentic-worker")
+        for pid in map(int, read(os.path.join(self.run_dir, "hung.pids")).split()):
+            with self.assertRaises(ProcessLookupError, msg="process %d of the session still runs" % pid):
+                os.kill(pid, signal.SIGKILL)
+
+    def test_a_checker_cut_at_its_time_limit_gives_no_verdict_and_nothing_merges(self):
+        out, err, code = self.start_hung("agentic-acceptance")
+        self.assertEqual(code, 5, out + err)
+        self.assertIn("acceptance of round 1 ended at the time limit of 0.1 minutes", out)
+        self.assertEqual(json.loads(read(os.path.join(self.run_dir, "acceptance.json")))["criteria"][0]["evidence"], "half")
+        st = json.loads(read(os.path.join(self.run_dir, "status.json")))
+        self.assertEqual((st["status"], st["judged"]), ("open", {}))
+        self.assertFalse(os.path.exists(os.path.join(self.p, "built.txt")))
 
     def test_start_on_a_checked_ticket_whose_branch_moved_runs_a_new_round_and_says_why(self):
         wt = self.checked_ticket()
@@ -2538,6 +2604,38 @@ class MergeRequest(Case):
         out, err, code = self.start(again=True)
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+
+    def limits(self, minutes):
+        defaults = json.loads(read(self.defaults))
+        defaults["session_minutes"] = {role: {effort: minutes for effort in ar.EFFORTS} for role in ar.SESSION_ROLES.values()}
+        write(self.defaults, json.dumps(defaults))
+
+    def test_a_checker_cut_at_its_time_limit_in_the_check_after_a_rebase_sets_no_auto_merge_and_leaves_the_ticket_waiting(self):
+        self.lines_on_main()
+        self.limits(0.1)
+        out, err, code = self.start(FAKE_APPEND="notes.txt", FAKE_HANG="agentic-acceptance", FAKE_HANG_AFTER="acceptance-r1.json")
+        self.assertEqual(code, 5, out + err)
+        st = self.run_status()
+        self.assertEqual(st["status"], "waiting-for-merge")
+        self.assertIn("ended at the time limit of 0.1 minutes", st["note"])
+        self.assertEqual(self.calls_of("PUT"), [])
+        self.assertEqual(self.reviewed(), st["merges"]["app"]["reviewed"])
+        self.limits(10)
+        out, err, code = self.start(again=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.run_status()["status"], "waiting-for-pipeline")
+
+    def test_hours_of_waiting_for_the_pipeline_of_the_default_branch_before_the_check_after_a_rebase_cut_no_session(self):
+        self.lines_on_main()
+        self.limits(0.1)
+        with mock.patch.object(ar, "POLL_SECONDS", 3600):
+            out, err, code = self.start(minutes=600, FAKE_APPEND="notes.txt", fake=lambda gitlab: setattr(
+                gitlab.projects["app"], "default_pipelines", ["running", "running", "success"]))
+        self.assertEqual(code, 0, out + err)
+        self.assertGreaterEqual(sum(self.sleeps), 2 * 3600)
+        self.assertIn("Merge step app: rebased, acceptance and review run again", out.splitlines())
+        rows = [json.loads(l) for l in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]
+        self.assertEqual([r for r in rows if r.get("error")], [])
 
     def pom(self, dependency="1.2.0", own="1.0.0", properties="", managed=False):
         dependencies = "<dependencies><dependency><groupId>g</groupId><artifactId>a-api</artifactId><version>%s</version>" \
@@ -4083,7 +4181,7 @@ class QaCase(Case):
         caller = {"PATH": self.path_env, "FAKE_QA": mode, "FAKE_QA_VERDICT": json.dumps(verdict or agent_verdict())}
         caller.update(fake)
         with mock.patch.dict(os.environ, caller), mock.patch.object(ar, "SESSION_ENV_PREFIXES", FAKE_SESSION_VARIABLES), \
-                mock.patch.object(ar, "QA_POLL_SECONDS", 0.05), mock.patch.object(ar, "download", return_value=axe_tarball()), \
+                mock.patch.object(ar, "SESSION_POLL_SECONDS", 0.05), mock.patch.object(ar, "download", return_value=axe_tarball()), \
                 mock.patch.object(ar, "QA_AXE", dict(ar.QA_AXE, integrity=sri(axe_tarball()))):
             return run(ar.cmd_qa, self.args(scope, **over))
 
@@ -4422,7 +4520,7 @@ class QaSupervisor(QaCase):
 
     def test_what_ignores_the_request_is_killed_after_the_grace(self):
         started = time.time()
-        with mock.patch.object(ar, "QA_GRACE_SECONDS", 0.5):
+        with mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5):
             out, err, code = self.qa("term-ignored", minutes=0.03)
         self.assertGreaterEqual(time.time() - started, 0.5)
         self.assertLess(time.time() - started, 20)

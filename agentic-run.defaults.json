@@ -117,6 +117,23 @@
     "L": 12
   },
   "overrun_factor": 2,
+  "session_minutes": {
+    "worker": {
+      "S": 180,
+      "M": 810,
+      "L": 810
+    },
+    "acceptance": {
+      "S": 90,
+      "M": 150,
+      "L": 150
+    },
+    "review": {
+      "S": 60,
+      "M": 60,
+      "L": 60
+    }
+  },
   "forbidden": [
     "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)git\\b(?:\\s+-[cC]\\s+\\S+|\\s+--\\S+)*\\s+push\\b",
     "(?:^\\s*|[|;&(`\\n]\\s*|\\brtk\\s+(?:proxy\\s+)?|\\bsudo\\s+)gcloud\\b",
