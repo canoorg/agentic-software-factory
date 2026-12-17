@@ -16,7 +16,7 @@ The author's choices, needed only by projects that use them:
 
 - **GitLab** as the source of truth: the pipeline gate reads GitLab's API with a token from the Keychain or the Secret Service. A repo marked `"pipeline": false` in its contract needs neither GitLab nor the token.
 - **`agentic-run.defaults.json`:** `tools` holds only what every project needs (`git`, `jq`) and `services` is empty; a project names its own stack under `tools` and `services` of its contract (`.claude/agentic-run.json`). The `forbidden` guard patterns fit a Kubernetes, Terraform and Google Cloud project; a different stack edits that list in its own copy.
-- **`rtk`**, a token-saving CLI proxy: `CLAUDE.md` imports `RTK.md`. Without `rtk` the text is loaded and changes nothing; delete the line `@RTK.md` if you do not want it.
+- **`rtk`**, a token-saving CLI proxy: `CLAUDE.md` imports `RTK.md`. Without `rtk` the text is loaded and changes nothing; the line stays, since a change of the tracked `CLAUDE.md` would stop every update.
 
 The tests and a secret scan of the whole history (gitleaks, allow file `.gitleaks.toml`, one reason per entry) run by themselves on the GitHub mirror at every push and pull request (`.github/workflows/tests.yml`). GitLab, the source of truth, runs no pipeline for this repo: run the suites of section "Tests" before a push.
 
@@ -172,6 +172,8 @@ A third harness joins the same way: a provider name in `agentic-run.defaults.jso
 
 A machine updates by hand, never by itself: fetch, read what comes, fast-forward, prove. The commands are step 7 of `skills/agentic-install/SKILL.md`, the same on macOS and Linux; a rollback is there too. The update receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `PRINCIPLES.md`, and code that then runs with the user's rights, so read the diff first.
 
+A Mac that loaded the former pull job (`agentic-software-factory.pull-setup`) still runs it against a script that is gone. End it: `launchctl bootout gui/$(id -u)/agentic-software-factory.pull-setup` and `rm ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist`.
+
 ## GitLab token
 
 The token lives in the entry named in `gitlab_token.py` and nowhere else: the Keychain on macOS, the Secret Service on Linux. Every script hands it to `curl` or git on standard input; a missing or failing store is a failure, never a fallback to a variable or a file. Store it yourself, it prompts for the value:
@@ -186,7 +188,7 @@ cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.rotate-gitlab-t
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist
 ```
 
-Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-token`. Linux:
+Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-token`, then `rm ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist`. Linux:
 
 ```
 mkdir -p ~/.config/systemd/user

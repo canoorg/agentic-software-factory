@@ -285,7 +285,10 @@ with open(os.environ["FAKE_LOADED"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 """
 CLAUDE_CODE_FILES = {"settings.json": '{"theme": "dark"}\n', "history.jsonl": '{"display": "hello"}\n',
-                     "projects/-work/session.jsonl": '{"type": "user"}\n', "CLAUDE.md": "My own rules.\n"}
+                     ".credentials.json": '{"login": "made-up"}\n', "projects/-work/session.jsonl": '{"type": "user"}\n',
+                     "agents/my-own.md": "An agent of my own.\n"}
+OWN_RULES = "My own rules.\n"
+OWN_IGNORE = "*.log\n!/settings.json\n!/.credentials.json\n"
 
 
 def blocks(text):
@@ -359,16 +362,16 @@ class AnotherMachine(unittest.TestCase):
 
     def test_the_way_from_a_home_of_claude_code_to_a_first_ticket_an_update_and_a_rollback(self):
         self.assertEqual(sorted(self.doc), sorted(WALKED + tuple(NOT_WALKED)))
-        for name, text in CLAUDE_CODE_FILES.items():
+        for name, text in dict(CLAUDE_CODE_FILES, **{"CLAUDE.md": OWN_RULES, ".gitignore": OWN_IGNORE}).items():
             write(os.path.join(self.home, ".claude", name), text)
         self.assertIn("git has no user.email", self.walk("check", code=1))
         self.identity()
         self.assertIn("Python 3.", self.walk("check"))
 
-        self.assertEqual(self.walk("adopt").strip(), "M CLAUDE.md")
+        self.assertEqual(self.walk("adopt").strip(), "?? agents/my-own.md")
         setup = os.path.join(self.home, ".claude")
         self.assertEqual({name: read(os.path.join(setup, name)) for name in CLAUDE_CODE_FILES}, CLAUDE_CODE_FILES)
-        self.assertEqual(git(setup, "status", "--porcelain"), "M CLAUDE.md")
+        self.assert_own_files_kept_and_closed(setup)
         self.assertEqual(sorted(git(setup, "ls-files").splitlines()), sorted(repo_files()))
         record = [self.walk("version")]
         self.assertIn(self.release, record[-1])
@@ -403,6 +406,7 @@ class AnotherMachine(unittest.TestCase):
             ["agentic-acceptance checker", "2"], ["agentic-reviewer checker", "2"], ["agentic-worker worker", "0"]])
 
         write(os.path.join(self.work, "skills", "agentic-run", "upgrade.txt"), "a later release\n")
+        write(os.path.join(self.work, "CLAUDE.md"), read(os.path.join(self.work, "CLAUDE.md")) + "\nA later rule.\n")
         git(self.work, "add", "-A")
         git(self.work, "commit", "-q", "-m", "later release")
         git(self.work, "push", "-q", self.bare, "main")
@@ -416,7 +420,7 @@ class AnotherMachine(unittest.TestCase):
         self.walk("rollback")
         record.append(self.walk("version"))
         self.assertEqual(self.head(), self.release)
-        self.assertEqual(git(setup, "status", "--porcelain"), "M CLAUDE.md")
+        self.assert_own_files_kept_and_closed(setup)
         self.walk("return")
         self.assertEqual((self.head(), git(setup, "symbolic-ref", "--short", "HEAD")), (later, "main"))
 
@@ -448,6 +452,13 @@ class AnotherMachine(unittest.TestCase):
         self.assertIn("TICKET EX-1: DONE (done)", r.stdout, r.stderr)
         self.assertEqual(git(self.example, "worktree", "list", "--porcelain").count("worktree "), 1)
         self.assert_no_process_left()
+
+    def assert_own_files_kept_and_closed(self, setup):
+        self.assertEqual({name: read(os.path.join(setup, name)) for name in CLAUDE_CODE_FILES}, CLAUDE_CODE_FILES)
+        self.assertEqual(read(os.path.join(setup, "rules", "own-claude-md.md")), OWN_RULES)
+        self.assertEqual(read(os.path.join(setup, ".gitignore")), read(os.path.join(REPO, ".gitignore")))
+        self.assertIn(OWN_IGNORE, read(os.path.join(setup, ".git", "info", "exclude")))
+        self.assertEqual(git(setup, "status", "--porcelain"), "?? agents/my-own.md")
 
     def assert_nothing_of_this_machine(self):
         owner = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True).stdout.strip()

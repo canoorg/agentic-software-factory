@@ -75,6 +75,7 @@ FAKE_OSASCRIPT = RECORD
 
 class Rotation(unittest.TestCase):
     store_program, store_read, notifier = "security", ["find-generic-password", "-s", "GITLAB_TOKEN", "-w"], "osascript"
+    store_name = "Keychain"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -170,7 +171,7 @@ class Rotation(unittest.TestCase):
                     os.remove(path)
             r = self.rotate(FAKE_GITLAB=answer)
             self.assertEqual(self.keychain_value(), OLD, answer)
-            self.assert_reported(r, "GitLab token rotation failed", "unchanged")
+            self.assert_reported(r, "GitLab token rotation failed", "unchanged", "of the %s" % self.store_name)
             [curl] = self.calls_of("curl")
             self.assertIn("--max-time", curl)
             self.assertEqual(self.calls_of(self.store_program), [self.store_read])
@@ -178,7 +179,7 @@ class Rotation(unittest.TestCase):
     def test_a_refused_keychain_write_after_the_rotation_reports_a_lost_token(self):
         r = self.rotate(FAKE_KEYCHAIN_REFUSES="1")
         self.assertEqual(self.keychain_value(), OLD)
-        self.assert_reported(r, "token is lost", "owner must make a new one")
+        self.assert_reported(r, "token is lost", "owner must make a new one", "the %s refused" % self.store_name)
 
     def test_a_missing_keychain_entry_is_reported_without_a_gitlab_call(self):
         os.remove(self.keychain)
@@ -235,6 +236,7 @@ class RotationOnLinux(Rotation):
     """The same behaviour where the Secret Service holds the token and `security` and `osascript` do not exist."""
 
     store_program, store_read, notifier = "secret-tool", ["lookup", "service", "GITLAB_TOKEN"], "notify-send"
+    store_name = "Secret Service"
 
     def setUp(self):
         super().setUp()

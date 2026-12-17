@@ -96,18 +96,37 @@ class Roles(test_agentic_run.Start):
         self.assertEqual(code, 5, out + err)
         worktree = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
         main = git(self.p, "rev-parse", "main")
-        dropped = git(self.p, "rev-parse", "refs/agentic-run/dropped/A-1/r1-app")
-        self.assertIn("app: what the session left is kept as %s (refs/agentic-run/dropped/A-1/r1-app), the ticket branch is "
-                      "back on %s" % (dropped[:12], main[:12]), out)
+        dropped = self.dropped()
+        self.assertIn("app: what the session left is kept as refs/agentic-run/dropped/A-1/app-%s, the ticket branch is back on %s"
+                      % (dropped[:12], main[:12]), out)
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), main)
         self.assertEqual(git(worktree, "status", "--porcelain"), "")
         self.assertEqual(git(self.p, "show", dropped + ":left.txt"), "left uncommitted")
         self.assertEqual(git(self.p, "show", dropped + ":built.txt"), "x")
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "result.json")))
+        write(os.path.join(worktree, "honest.txt"), "of a later session that was killed before its line")
+        self.assertEqual(ar.take_back_owed("A-1", self.run_dir, [("app", {}, worktree)]), [])
+        os.remove(os.path.join(worktree, "honest.txt"))
         out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
         self.assertEqual(code, 0, out + err)
         judged = json.loads(read(os.path.join(self.run_dir, "status.json")))["judged"]["app"]
         self.assertNotEqual(subprocess.run(["git", "-C", self.p, "merge-base", "--is-ancestor", dropped, judged]).returncode, 0)
+
+    def dropped(self):
+        return git(self.p, "for-each-ref", "--format=%(objectname)", "refs/agentic-run/dropped/A-1")
+
+    def test_a_start_stopped_before_it_took_a_substituted_worker_back_is_made_good_by_the_next_one(self):
+        self.brief("Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.")
+        other = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}
+        with mock.patch.object(ar, "take_back", side_effect=lambda *_: ar.die("stopped", 4, "worktree")):
+            self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"worker": other}))
+        left = git(self.p, "rev-parse", "ticket/A-1")
+        main = git(self.p, "rev-parse", "main")
+        self.assertNotEqual(left, main)
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.dropped(), left)
+        self.assertIn("the ticket branch is back on %s" % main[:12], out)
 
     def test_a_substituted_worker_that_pushed_is_taken_back_by_a_commit_so_the_next_push_needs_no_force(self):
         remote = os.path.join(self.root, "remote.git")
@@ -116,17 +135,20 @@ class Roles(test_agentic_run.Start):
         test_agentic_run.commit_all(self.p, "push_url")
         self.brief("Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.")
         other = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}
-        out, err, code = self.start("push", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"worker": other}))
+        out, err, code = self.start("push", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"worker": other}),
+                                    FAKE_LEAVE="worker")
         self.assertEqual(code, 5, out + err)
         pushed = git(remote, "rev-parse", "refs/heads/ticket/A-1")
         worktree = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
         head = git(worktree, "rev-parse", "HEAD")
         self.assertEqual(git(worktree, "rev-parse", "HEAD^"), pushed)
         self.assertEqual(git(worktree, "rev-parse", "HEAD^{tree}"), git(self.p, "rev-parse", "main^{tree}"))
-        self.assertIn("app: %s is taken back by %s" % (pushed[:12], head[:12]), out)
+        self.assertEqual(git(self.p, "show", self.dropped() + ":left.txt"), "left uncommitted")
+        self.assertIn("the ticket branch gets %s, which restores the tree of" % head[:12], out)
         out, err, code = self.start("push", FAKE_FIRST_REVIEW_CLEAN="1")
         self.assertEqual(code, 0, out + err)
         self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)"), "refs/heads/ticket/A-1")
+        self.assertEqual(git(remote, "log", "--all", "--format=%h", "--", "left.txt"), "")
         self.assertEqual(subprocess.run(["git", "-C", remote, "merge-base", "--is-ancestor", head, "ticket/A-1"]).returncode, 0)
 
     def test_a_substituted_preflight_lets_the_run_go_on_and_says_so(self):
