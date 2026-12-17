@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -362,11 +363,12 @@ class Routes(test_agentic_run.Start):
         self.assertIn("no key in the entry DEEPSEEK_API_KEY", err)
         self.assertEqual((self.rows("sessions.jsonl"), self.deepseek.seen), ([], []))
         self.keys(CANARIES)
-        closed = StandIn(self)
-        closed.server_close()
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            closed = "http://127.0.0.1:%d" % unused.getsockname()[1]
         for status, answers_as, address, said in (
                 (401, None, self.deepseek.address, "API Error: 401"), (429, None, self.deepseek.address, "API Error: 429"),
-                (200, None, closed.address, "API Error: Connection refused"),
+                (200, None, closed, "API Error: Connection refused"),
                 (200, "deepseek-v4-pro", self.deepseek.address, "model substituted: the brief names deepseek-flash for the "
                                                                 "worker, deepseek reported deepseek-v4-pro")):
             with self.subTest(said=said):
