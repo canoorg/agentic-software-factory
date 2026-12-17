@@ -86,9 +86,9 @@ KEY_READER_WORD = re.compile(r"\bprovider_key\b")
 FILE_READERS = (["cat"], ["head"], ["tail"], ["wc"])
 SECRET_STORE_PROGRAMS = ("security", "secret-tool", "secrettool")
 SECRET_STORE_WORDS = re.compile(r"find-generic-password|find-internet-password|dump-keychain")
-OWNER_SWITCH = re.compile(r"\bmodels\s+(?:on|off|use)\b|\bagentic-run\.local\.json\b")
-SWITCH_REFUSAL = ("agentic-run: a session changes no switch or combination of the owner: no `models on|off|use` and no "
-                  "write to agentic-run.local.json. Do not work around it.")
+OWNER_SWITCH = re.compile(r"\bagentic-run\.local\.json\b")
+SWITCH_REFUSAL = ("agentic-run: a session does not touch the owner's switches and combination in agentic-run.local.json. "
+                  "Do not work around it.")
 SECRET_REFUSAL = ("agentic-run: a session reads no secret of the Keychain or the Secret Service but the GitLab token in its "
                   "one form, and no key of a provider; Claude Code reads that itself (ADR-054). Do not work around it.")
 CREDENTIAL_FILE = re.compile(r"(?<![\w.-])\.(?:netrc|git-credentials)\b")
@@ -303,8 +303,8 @@ def secret_misuse(command):
 
 
 def switch_misuse(command):
-    """True when a segment of the command, not a search, a listing or a commit message, switches a provider or model
-    (`models on|off|use`) or names the owner's local file. Text matching: it stops accidents."""
+    """True when a segment of the command, not a search, a listing or a commit message, names the owner's local file. Text
+    matching: it stops accidents; `ar models on|off|use` refuses a session by itself."""
     return any(OWNER_SWITCH.search(segment) and not mentions_only(program_of(segment))
                for variant in dict.fromkeys((command, join_continuations(command)))
                for segment in TOKEN_SPLIT.split(variant)[0::2])

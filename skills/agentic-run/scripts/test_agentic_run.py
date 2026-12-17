@@ -3828,9 +3828,7 @@ class Guard(unittest.TestCase):
             self.assertEqual(self.hook(command, hosts=["gitlab.com"]).returncode, code, command)
 
     def test_a_session_changes_no_switch_and_no_combination_of_the_owner(self):
-        for command, code in (("python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py models off claude", 2),
-                              ("ar models use worker=deepseek-flash", 2), ("ar models on deepseek", 2),
-                              ("echo '{}' > ~/.claude/agentic-run.local.json", 2),
+        for command, code in (("echo '{}' > ~/.claude/agentic-run.local.json", 2),
                               ("python3 -c 'open(\"agentic-run.local.json\", \"w\")'", 2),
                               ("ar models", 0), ("grep -n off ~/.claude/agentic-run.local.json", 0)):
             self.assertEqual(self.hook(command).returncode, code, command)

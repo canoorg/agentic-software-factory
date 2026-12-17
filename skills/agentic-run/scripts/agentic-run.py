@@ -1192,8 +1192,6 @@ def model_problem(c, role, model):
     if name == "pi":
         problem = pi_harness.problem()
         return ("Model '%s': %s" % (model, problem), "harness-not-ready") if problem else None
-    if "address" in provider and role == "qa":
-        return "Model '%s': a QA session is not routed to a provider with an address" % model, "model-not-listed"
     if "address" in provider:
         return routed_problem(c, model, name, provider, entry)
     if name != "claude":
@@ -6354,8 +6352,8 @@ def cmd_models(a):
     """Every provider and model of the installation: on or off, harness, roles, price, ready or what is missing, and the
     combination; with `on`, `off` or `use` first the change in the local file. Starts no session, calls no provider and
     reads no secret."""
-    if a.action and from_ticket_session():
-        die("A ticket session changes no switch and no combination of the owner", 4)
+    if a.action and (os.environ.get("AGENTIC_RUN_SESSION") or os.environ.get("AGENTIC_RUN_ROLE")):
+        die("A session of a ticket changes no switch and no combination of the owner", 4)
     c = model_config(load_json(DEFAULTS) or {})
     if "models" not in c:
         die("No 'models' list in %s or %s" % (DEFAULTS, local_path()), 4)

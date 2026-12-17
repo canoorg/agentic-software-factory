@@ -546,7 +546,8 @@ class Switches(Routes):
 
     def models(self, action=None, *names, size=None, reset=False):
         with mock.patch.dict(os.environ, PATH=self.path_env):
-            os.environ.pop("AGENTIC_RUN_ID", None)
+            for name in ("AGENTIC_RUN_SESSION", "AGENTIC_RUN_ROLE"):
+                os.environ.pop(name, None)
             return run(ar.cmd_models, argparse.Namespace(action=action, names=list(names), size=size, reset=reset))
 
     def local(self):
@@ -579,10 +580,11 @@ class Switches(Routes):
                          ["  deepseek-flash: off", "  deepseek-pro: on"])
         self.assertEqual(self.local(), dict(owner, off=["deepseek-flash"]))
         self.assertEqual(read(self.defaults), tracked)
-        with mock.patch.dict(os.environ, AGENTIC_RUN_ID="A-1"):
-            _, err, code = run(ar.cmd_models, argparse.Namespace(action="on", names=["deepseek-flash"], size=None,
-                                                                 reset=False))
-        self.assertEqual((code, self.local()["off"]), (4, ["deepseek-flash"]), err)
+        for name in ("AGENTIC_RUN_SESSION", "AGENTIC_RUN_ROLE"):
+            with mock.patch.dict(os.environ, {name: "worker"}):
+                _, err, code = run(ar.cmd_models, argparse.Namespace(action="on", names=["deepseek-flash"], size=None,
+                                                                     reset=False))
+            self.assertEqual((code, self.local()["off"]), (4, ["deepseek-flash"]), err)
         write(os.path.join(self.installation, "agentic-run.local.json"), "{")
         for command in (self.models, lambda: self.start("ok")):
             out, err, code = command()
