@@ -15,6 +15,10 @@
       "cli": "docker",
       "session": "docker run <agent container of pi_harness> -p --mode json --provider openai --model <model> [--thinking <level>] -- <task>"
     },
+    "agy": {
+      "cli": "agy",
+      "session": "agy -p <task> --output-format stream-json --no-server --model <model> --settings <read the paths given, write the verdict, no command> [--effort <level>]"
+    },
     "deepseek": {
       "cli": "claude",
       "address": "https://api.deepseek.com/anthropic",
@@ -47,6 +51,11 @@
       "provider": "pi",
       "cost": 4,
       "for": "review on another model family than the worker: Pi in containers with Sign in with ChatGPT; the ID is in Pi 1.10.0, not tried against OpenAI"
+    },
+    "gemini-4-neon": {
+      "provider": "agy",
+      "cost": 4,
+      "for": "review on another model family than the worker, on the owner's Google account (ADR-055); the ID is from the models page of Antigravity, unconfirmed: check it with agy models after signing in"
     },
     "deepseek-flash": {
       "provider": "deepseek",

@@ -91,6 +91,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from guard import QA_BUILTIN_TOOLS, QA_REFUSED_TOOLS, QA_TOOLS, blocked, reads_owner_credential  # noqa: E402
 from gitlab_token import KEYCHAIN_SERVICE, entry_exists, read_token  # noqa: E402
 from provider_key import key_problem  # noqa: E402
+import agy_harness  # noqa: E402
+import prove_agy  # noqa: E402
 import pi_harness  # noqa: E402
 
 HOME = os.path.expanduser("~")
@@ -366,7 +368,7 @@ def model_config(d):
     for key in ("providers", "models"):
         if key in local:
             config[key] = dict(config.get(key, {}), **local[key])
-    return dict(config, off=local.get("off", []), use=local.get("use", {}))
+    return dict(config, off=local.get("off", []), use=local.get("use", {}), proved=local.get("proved", {}))
 
 
 def legacy_keys(data):
@@ -1063,7 +1065,16 @@ MODEL_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CLAUDE_EFFORT_REFUSAL = "Claude Code takes no effort level '%s'; it takes " + ", ".join(CLAUDE_EFFORTS)
 PI_EFFORT_REFUSAL = "Pi takes no effort level '%s'; it takes " + ", ".join(pi_harness.EFFORTS)
+AGY_EFFORT_REFUSAL = "agy takes no effort level '%s'; it takes " + ", ".join(agy_harness.EFFORTS)
+HARNESS_EFFORTS = {"pi": (pi_harness.EFFORTS, PI_EFFORT_REFUSAL), "agy": (agy_harness.EFFORTS, AGY_EFFORT_REFUSAL)}
+REVIEW_ONLY = {"pi": "Pi runs only the review, not the %s (ADR-051)",
+               "agy": "agy runs only the review, not the %s (ADR-055)"}
 BRIEF_VALUE = re.compile(r"([a-z0-9]+(?:[.-][a-z0-9]+)*)\b[ \t]*(%s)?\b" % "|".join(MODEL_EFFORTS), re.I)
+
+
+def efforts_of(c, model):
+    """The effort levels the harness of the model takes, and the refusal of another one."""
+    return HARNESS_EFFORTS.get(c.get("models", {}).get(model, {}).get("provider"), (CLAUDE_EFFORTS, CLAUDE_EFFORT_REFUSAL))
 
 
 def brief_roles(project, tid):
@@ -1170,14 +1181,14 @@ def role_problem(c, role, model):
         return "Model '%s' is off%s: ar models on %s" % (
             model, " with its provider %s" % name if switched == name else "", switched), "model-off"
     if role not in playable_roles(c, model):
-        return "Model '%s': %s" % (model, "Pi runs only the review, not the %s (ADR-051)" % role if name == "pi" else
+        return "Model '%s': %s" % (model, REVIEW_ONLY[name] % role if name in REVIEW_ONLY else
                                    "a QA session is not routed to a provider with an address"), "model-not-listed"
     return None
 
 
 def playable_roles(c, model):
     name = c["models"][model]["provider"]
-    if name == "pi":
+    if name in REVIEW_ONLY:
         return ("review",)
     return ROLES[:3] if "address" in c["providers"][name] else ROLES
 
@@ -1193,14 +1204,19 @@ def model_problem(c, role, model):
     cli = provider.get("cli", "")
     if not isinstance(cli, str) or not shutil.which(cli):
         return "Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, cli, name), "model-not-listed"
-    if name == "pi":
-        problem = pi_harness.problem()
+    if name in ("pi", "agy"):
+        problem = pi_harness.problem() if name == "pi" else agy_problem(c, cli)
         return ("Model '%s': %s" % (model, problem), "harness-not-ready") if problem else None
     if "address" in provider:
         return routed_problem(c, model, name, provider, entry)
     if name != "claude":
         return "Model '%s': the script has no session launch for provider '%s'" % (model, name), "model-not-listed"
     return None
+
+
+def agy_problem(c, cli):
+    """Why agy starts no session here: '' when the installed binary is the one `ar models prove agy` proved."""
+    return agy_harness.problem(os.path.abspath(shutil.which(cli)), c.get("proved", {}).get("agy"))
 
 
 def routed_problem(c, model, name, provider, entry):
@@ -2000,7 +2016,7 @@ class Sessions:
         """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one. `role` and
         `round_no` name its line in `sessions.jsonl`."""
         provider, cli = session_provider(self.c, self.role_of(agent), model)
-        start = self.start_pi if provider == "pi" else self.start_claude
+        start = {"pi": self.start_pi, "agy": self.start_agy}.get(provider, self.start_claude)
         proc = start(cli, prompt, agent, model, extra, effort)
         Sessions.running.add(proc)
         Sessions.unrecorded.add(proc)
@@ -2042,6 +2058,19 @@ class Sessions:
         return pi_harness.Session(name, self.run, VERDICTS[1], self.reads,
                                   self.cwd, model, effort, agent_file(agent)[1].strip() + "\n\n" + principles, prompt,
                                   round(limit * 60) + pi_harness.DOCKER_SECONDS if limit else pi_harness.SECONDS)
+
+    def start_agy(self, cli, prompt, agent, model, extra, effort):
+        """Like Pi's, with the diff, the commits and the stat from the bases of the check written for it, as an agy
+        review runs no command."""
+        role = self.role_of(agent)
+        with open(PRINCIPLES, encoding="utf-8") as f:
+            principles = f.read()
+        limit = self.limits.get(role)
+        return agy_harness.Session(cli, self.run, VERDICTS[1], self.reads, model, effort,
+                                   agent_file(agent)[1].strip() + "\n\n" + principles,
+                                   prompt + "\n\n" + agy_harness.write_material(self.run, self.bases),
+                                   round(limit * 60) if limit else agy_harness.SECONDS,
+                                   dict(self.env, AGENTIC_RUN_ROLE="checker", AGENTIC_RUN_SESSION=role))
 
     @staticmethod
     def wait(procs):
@@ -2137,11 +2166,12 @@ class Sessions:
         return " ".join(filter(None, [(err or out).strip()[-150:], "%s of round %d %s, %s; its last output is in %s" % (
                                           role, round_no, ended, how, name)]))
 
-    def check(self, prompt, round_no, kept, checkers, wt_repos, wanted):
+    def check(self, prompt, round_no, kept, checkers, wt_repos, wanted, bases):
         """One check of the heads of the worktrees: an acceptance and a review session where no kept verdict of this
         process still holds for them, each with its (model, effort) from `checkers`, then the gate on the verdicts as
-        read the moment each session ended. Returns the problems, findings, criteria and failed criteria of the gate,
-        and why a session aborted ('' when none did)."""
+        read the moment each session ended. `bases` are the (name, worktree, base commit) the prompt names. Returns the
+        problems, findings, criteria and failed criteria of the gate, and why a session aborted ('' when none did)."""
+        self.bases = bases
         wt_of = {name: path for name, _, path in wt_repos}
         procs = []
         for name, agent, (model, effort), role in zip(VERDICTS, AGENTS[1:], checkers, ("acceptance", "review")):
@@ -2812,11 +2842,13 @@ def pointers(project, c, t, wt_repos, base_ref):
     """What every task of a session of the ticket names: ticket, run folder, worktrees with their base commit (the merge
     base of `base_ref` and the head) and the checklists of the diff from it, check, proof, push and pipeline."""
     main, branch = c.get("main_branch", "main"), ticket_branch(t["id"])
-    lines = ["- %s: %s, base commit %s, check command: %s" % (
-        name, wt, git(wt, "merge-base", base_ref, "HEAD")[:12], cfg.get("check", "none")) for name, cfg, wt in wt_repos]
+    bases = [(name, wt, git(wt, "merge-base", base_ref, "HEAD")) for name, _, wt in wt_repos]
+    lines = ["- %s: %s, base commit %s, check command: %s" % (name, wt, base[:12], cfg.get("check", "none"))
+             for (name, wt, base), (_, cfg, _) in zip(bases, wt_repos)]
     pushes = ["`%s %s`" % (PUSH, wt) for _, cfg, wt in wt_repos if cfg.get("push_url") and not requests_merge(cfg)]
     merge_pushes = ["`%s %s`" % (PUSH, wt) for _, cfg, wt in wt_repos if cfg.get("push_url") and requests_merge(cfg)]
     return dict(id=t["id"], ticket=t["path"], run=os.path.join(project, ".agentic-run", t["id"]), branch=branch, skill=SKILL,
+                bases=bases,
                 repos="\n".join(lines), max=MAX_ROUNDS, rules=os.path.join(project, c["rules"]) if c.get("rules") else "none",
                 checklists=areas(wt_repos, base_ref),
                 check=t.get("check", "").strip() or "none in the header; every criterion still needs evidence",
@@ -2872,7 +2904,7 @@ def run_refusals(project, c, t, model):
             yield "%s; the %s comes from %s" % (message, role, source), cause, named
     for chosen, effort, _ in choices:
         on_pi = c.get("models", {}).get(chosen, {}).get("provider") == "pi"
-        efforts, refusal = (pi_harness.EFFORTS, PI_EFFORT_REFUSAL) if on_pi else (CLAUDE_EFFORTS, CLAUDE_EFFORT_REFUSAL)
+        efforts, refusal = efforts_of(c, chosen)
         if effort and effort not in efforts:
             yield "Brief of %s, %s: %s" % (t["id"], chosen, refusal % effort), "brief", []
         mounted = ([run] + [worktree_path(project, t["id"], name) for name, _, _ in repos] + [path for _, _, path in repos]
@@ -3044,7 +3076,7 @@ def start_ticket(a, ctx):
         while True:
             ptr["checklists"] = areas(wt_repos, main)
             problems, findings, crit, failed, aborted = sessions.check(CHECK.format(round=round_no, **ptr), round_no, kept,
-                                                                       checkers, wt_repos, wanted)
+                                                                       checkers, wt_repos, wanted, ptr["bases"])
             if aborted:
                 break
             cause = round_cause(problems, findings, failed)
@@ -4127,7 +4159,7 @@ def recheck(project, c, t, run, wt_of, rounds):
     ptr = pointers(project, c, t, wt_repos, "origin/" + c.get("main_branch", "main"))
     started = time.time()
     problems, _, _, _, aborted = sessions.check(
-        CHECK.format(round=round_no, **ptr), round_no, {}, checkers, wt_repos, len(acceptance_items(t)))
+        CHECK.format(round=round_no, **ptr), round_no, {}, checkers, wt_repos, len(acceptance_items(t)), ptr["bases"])
     st = load_json(os.path.join(run, "status.json")) or {}
     spent, counted = counted_cost(st, session_rows(run))
     unreported = st.get("unreported_cost") or sessions.total.get("unreported_cost")
@@ -6361,12 +6393,15 @@ def cmd_models(a):
     c = model_config(load_json(DEFAULTS) or {})
     if "models" not in c:
         die("No 'models' list in %s or %s" % (DEFAULTS, local_path()), 4)
-    if a.action:
+    if a.action == "prove":
+        prove(c, a.names)
+    elif a.action:
         with local_held():
             if a.action == "use":
                 combine(c, a.names, a.size, a.reset)
             else:
                 switch(c, a.action, a.names)
+    if a.action:
         c = model_config(load_json(DEFAULTS) or {})
     print_models(c)
 
@@ -6396,7 +6431,7 @@ def combine(c, words, size, reset):
             problem = role_problem(c, role, model)
             if problem:
                 die("%s; the combination is unchanged" % problem[0], 4, problem[1])
-            efforts = pi_harness.EFFORTS if c["models"][model]["provider"] == "pi" else CLAUDE_EFFORTS
+            efforts = efforts_of(c, model)[0]
             if level and level not in efforts:
                 die("Model '%s' takes no effort level '%s'; it takes %s" % (model, level, ", ".join(efforts)), 4)
             picks[role] = [model, level]
@@ -6406,12 +6441,29 @@ def combine(c, words, size, reset):
     write_local(dict(local, use=use) if use else {k: v for k, v in local.items() if k != "use"})
 
 
+def prove(c, names):
+    """Runs the proof of prove_agy.py against the installed agy and, when every check passes, writes the version and the
+    SHA-256 of its binary as proved into the local file."""
+    cli = shutil.which(c.get("providers", {}).get("agy", {}).get("cli", ""))
+    if names != ["agy"] or not cli:
+        die("ar models prove takes agy, installed and listed under 'providers'", 4)
+    if not agy_harness.PROVABLE:
+        die(agy_harness.problem(cli, None), 4, "harness-not-ready")
+    version, digest = agy_harness.identity(cli)
+    failed = prove_agy.prove(cli)
+    if failed:
+        die("agy %s (sha256 %s) is not proved:\n%s" % (version, digest[:12], "\n".join(failed)), 1, "harness-not-ready")
+    with local_held():
+        local = local_choices()
+        write_local(dict(local, proved=dict(local.get("proved", {}), agy={"version": version, "sha256": digest})))
+
+
 def print_models(c):
     """Short lines, for the width of a phone."""
     off = c.get("off", [])
     for name, provider in sorted(c.get("providers", {}).items()):
         print("%s: %s, %s" % (name, "off" if name in off else "on",
-                              "Pi in Docker" if name == "pi" else "Claude Code"))
+                              {"pi": "Pi in Docker", "agy": "Antigravity CLI"}.get(name, "Claude Code")))
         if "address" in provider:
             print("  " + str(provider["address"]))
         print("  " + provider_state(c, name, provider))
@@ -6422,7 +6474,7 @@ def print_models(c):
             price = entry.get("usd_per_million_tokens")
             print("    " + ("USD/Mtok in %(input)g out %(output)g, cache %(cache_read)g" % price if isinstance(price, dict)
                             and set(price) == set(PRICED_TOKENS) else "price as %s reports it" % name if name == "claude"
-                            else "price not reported" if name == "pi" else "no price: refused"))
+                            else "price not reported" if name in REVIEW_ONLY else "no price: refused"))
     for scope, roles in sorted(c.get("use", {}).items()):
         print("Combination, %s:" % ("all sizes" if scope == "all" else "size %s (first)" % scope))
         for role, (model, level) in roles.items():
@@ -6438,6 +6490,10 @@ def provider_state(c, name, provider):
         return "missing: CLI %s" % cli
     if name == "pi":
         return "missing: " + pi_harness.problem() if pi_harness.problem() else "ready"
+    if name == "agy":
+        problem = agy_problem(c, cli)
+        return "missing: " + problem if problem else (
+            "ready, agy %s proved; sign-in and model IDs not checked (agy models)" % c["proved"]["agy"]["version"])
     if "address" not in provider:
         return "ready; sign-in not checked"
     problem = key_problem(c["providers"], name)
@@ -7008,7 +7064,7 @@ def main():
     q.add_argument("--minutes", type=float, help="ceiling of minutes (90 for milestone, 20 for a list)")
     q.set_defaults(fn=cmd_qa)
     mo = sub.add_parser("models")
-    mo.add_argument("action", nargs="?", choices=("on", "off", "use"))
+    mo.add_argument("action", nargs="?", choices=("on", "off", "use", "prove"))
     mo.add_argument("names", nargs="*", help="providers or models for on and off; role=model[:effort level] for use")
     mo.add_argument("--size", choices=EFFORTS, help="the combination of one size only")
     mo.add_argument("--reset", action="store_true", help="use: back to the defaults")

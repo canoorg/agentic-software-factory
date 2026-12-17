@@ -15,6 +15,8 @@ from unittest import mock
 
 import agy_harness
 import prove_agy
+import test_agentic_run
+from test_agentic_run import ar, git, read, write
 
 MODEL = "gemini-4-neon"
 ROLE = "ROLE TEXT of the reviewer"
@@ -181,15 +183,16 @@ class Fake(unittest.TestCase):
     def test_only_the_binary_proved_on_this_machine_may_start(self):
         version, digest = agy_harness.identity(self.cli)
         proved = {"version": version, "sha256": digest}
-        with mock.patch.object(sys, "platform", "darwin"):
+        with mock.patch.object(agy_harness, "PROVABLE", True):
             self.assertEqual(agy_harness.problem(self.cli, proved), "")
             with mock.patch.dict(os.environ, FAKE_VERSION="1.6.1"):
-                self.assertIn("agy 1.6.1 (sha256 %s) is installed, 1.6.0 (sha256 %s) is proved; prove it: python3 "
-                              % (digest[:12], digest[:12]), agy_harness.problem(self.cli, proved))
+                self.assertEqual(agy_harness.problem(self.cli, proved),
+                                 "agy 1.6.1 (sha256 %s) is installed, 1.6.0 (sha256 %s) is proved; prove it: ar models "
+                                 "prove agy" % (digest[:12], digest[:12]))
             Path(self.cli).write_text(Path(self.cli).read_text() + "\n")
             self.assertIn("is proved; prove it", agy_harness.problem(self.cli, proved))
             self.assertIn("none is proved", agy_harness.problem(self.cli, None))
-        with mock.patch.object(sys, "platform", "linux"):
+        with mock.patch.object(agy_harness, "PROVABLE", False), mock.patch.object(sys, "platform", "linux"):
             self.assertEqual(agy_harness.problem(self.cli, proved),
                              "agy is not proved on linux yet: its proof needs macOS and sandbox-exec")
 
@@ -201,6 +204,98 @@ class Proof(unittest.TestCase):
 
     def test_the_installed_agy_passes_its_proof(self):
         self.assertEqual(prove_agy.prove(prove_agy.installed()), [])
+
+FAKE_AGY = r'''
+import json, os, subprocess, sys
+a, mode = sys.argv[1:], os.environ.get("FAKE_AGY", "clean")
+if a == ["--version"]:
+    print(os.environ.get("FAKE_AGY_VERSION", "1.6.0"))
+    sys.exit(0)
+allowed = json.loads(a[a.index("--settings") + 1])["permissions"]["allow"]
+verdict = next(rule[len("write_file("):-1] for rule in allowed if rule.startswith("write_file("))
+worktree = next(rule[len("read_file("):-1] for rule in allowed if "/.agentic-run/wt/" in rule)
+with open(os.path.join(os.environ["FAKE_RUN"], "agy.jsonl"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+head = subprocess.run(["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+if mode != "missing":
+    with open(verdict, "w") as f:
+        json.dump({"sha": head, "findings": [], "read": ["built.txt"], "assumption": "built.txt is the change; read it",
+                   "unproven": []}, f)
+steps = ["read_file"] + (["swarm"] if mode == "swarm" else []) + ["write_file"]
+print(json.dumps({"event": "init", "init": {"model": a[a.index("--model") + 1], "permission_mode": "request-review"}}))
+for tool in steps:
+    print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": tool, "state": "DONE"}}))
+print(json.dumps({"event": "result", "result": {
+    "conversation_id": "c-1", "status": "ERROR" if mode == "limit" else "SUCCESS", "num_turns": 3, "response": "done",
+    "error": "Error 429, Status: RESOURCE_EXHAUSTED" if mode == "limit" else None,
+    "usage": {"input_tokens": 900, "output_tokens": 40, "thinking_tokens": 10, "cache_read_tokens": 100}}}))
+sys.exit(3 if mode == "limit" else 0)
+'''
+
+
+class AgyReview(test_agentic_run.Start):
+    """Whole tickets whose worker and acceptance run on Claude and whose review runs on agy, with a fake agy that reads
+    the worktree from its settings, writes the verdict the settings let it write and prints the events of stream-json."""
+
+    def setUp(self):
+        super().setUp()
+        agy = write(os.path.join(self.root, "bin", "agy"), "#!" + sys.executable + FAKE_AGY)
+        os.chmod(agy, 0o755)
+        write(self.defaults, json.dumps({"forbidden": [], "gitlab_hosts": ["gitlab.example"],
+                                         "providers": {"claude": {"cli": "claude"}, "agy": {"cli": "agy"}},
+                                         "models": {"sonnet": {"provider": "claude"}, "haiku": {"provider": "claude"},
+                                                    "gemini-4-neon": {"provider": "agy"}}}))
+        version, digest = agy_harness.identity(agy)
+        write(os.path.join(os.path.dirname(self.defaults), ar.LOCAL),
+              json.dumps({"proved": {"agy": {"version": version, "sha256": digest}}}))
+        write(os.path.join(self.run_dir, "brief.md"), "Worker: sonnet. Acceptance: haiku. Review: gemini-4-neon high.\n")
+        patch = mock.patch.object(agy_harness, "PROVABLE", True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def merged(self):
+        return git(self.p, "log", "--format=%s", "main", "--", "built.txt") != ""
+
+    def rows(self):
+        return [json.loads(line) for line in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]
+
+    def test_an_agy_review_is_judged_like_any_and_its_row_says_what_agy_does_not_report(self):
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+        review, = [row for row in self.rows() if row["role"] == "review"]
+        self.assertEqual((review["provider"], review["model"], review["effective"], review["usd"], review["error"]),
+                         ("agy", "gemini-4-neon", "not reported", None, False))
+        self.assertEqual((review["tokens"]["input_tokens"], review["tokens"]["output_tokens"]), (900, 40))
+        self.assertEqual([row["provider"] for row in self.rows()], ["claude", "claude", "agy"])
+        argv, = [json.loads(line) for line in read(os.path.join(self.run_dir, "agy.jsonl")).splitlines()]
+        prompt = argv[argv.index("-p") + 1]
+        base = next(line.split("base commit ")[1][:12] for line in prompt.splitlines() if "base commit" in line)
+        self.assertIn(os.path.join(self.run_dir, agy_harness.MATERIAL), prompt)
+        self.assertIn("+x", read(os.path.join(self.run_dir, agy_harness.MATERIAL, "app.diff")))
+        self.assertEqual(git(self.p, "merge-base", base, "main"), git(self.p, "rev-parse", base))
+
+    def test_no_verdict_a_usage_limit_or_a_tool_it_may_not_use_merges_nothing(self):
+        for mode, code, words in (("missing", 5, "agy wrote no verdict"), ("limit", 5, "usage limit of the Google account"),
+                                  ("swarm", 5, "agy used swarm, which an agy review may not")):
+            with self.subTest(mode), mock.patch.object(ar, "MAX_ROUNDS", 1):
+                out, err, got = self.start("ok", FAKE_AGY=mode)
+                self.assertEqual(got, code, out + err)
+                self.assertIn(words, out)
+                self.assertFalse(self.merged())
+
+    def test_an_agy_other_than_the_one_proved_is_refused_before_any_session(self):
+        out, err, code = self.start("ok", FAKE_AGY_VERSION="1.6.1")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("agy 1.6.1", err)
+        self.assertIn("is proved; prove it: ar models prove agy", err)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
+
+
+def load_tests(loader, _tests, _pattern):
+    return unittest.TestSuite(case(name) for case in (Fake, Proof, AgyReview) for name in vars(case)
+                              if name.startswith("test_"))
+
 
 if __name__ == "__main__":
     unittest.main()

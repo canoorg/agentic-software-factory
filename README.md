@@ -22,7 +22,7 @@ The tests and a secret scan of the whole history (gitleaks, allow file `.gitleak
 
 ## Providers
 
-There is one installation, `~/.claude`. Which provider runs a role follows from the model the brief of the ticket names; the models and their providers are listed in `agentic-run.defaults.json` and in `agentic-run.local.json` beside it, and the script launches sessions of the provider `claude` and of a provider with an address (below) for every role, and of `pi` for the review (see "A second harness" below).
+There is one installation, `~/.claude`. Which provider runs a role follows from the model the brief of the ticket names; the models and their providers are listed in `agentic-run.defaults.json` and in `agentic-run.local.json` beside it, and the script launches sessions of the provider `claude` and of a provider with an address (below) for every role, and of `pi` and `agy` for the review (see "A second harness" and "Antigravity" below).
 
 ```text
 Worker: sonnet medium. Acceptance: haiku. Review: opus high.
@@ -204,7 +204,16 @@ Pi (`earendil-works/pi`, MIT, version 1.10.0) runs the review role in containers
 - **Refusals before any session:** no `docker`, no daemon or image, no volume or no `auth.json` in it: exit 4 with the reason; a plan on Claude models alone needs none of them.
 - **Proofs:** `test_pi_harness.py` plays whole tickets with a fake `docker` that replays events recorded from the real image (`samples/pi-session.json`), and, where Docker and the image are there, runs the real containers against a fake of the Responses API: each point of the boundary with a forbidden call and a control from inside the container. Without them those tests are skipped with the reason. Run on macOS with Docker Desktop and on Linux as a plain user.
 
-A third harness joins the same way: a provider name in `agentic-run.defaults.json`, a refusal in `model_problem` for what it lacks, a start beside `start_claude` and `start_pi` that returns a process whose `communicate()` gives the result object above, and its effort list in `run_refusals`.
+A further harness joins the same way: a provider name in `agentic-run.defaults.json`, a refusal in `model_problem` for what it lacks, a start beside `start_claude` and `start_pi` that returns a process whose `communicate()` gives the result object above, and its effort list in `HARNESS_EFFORTS`.
+
+## Antigravity
+
+Antigravity's CLI, `agy`, runs the review role on a Gemini model of the owner's Google account (ADR-055); every other role is refused for it. A model listed with the provider `agy` (`gemini-4-neon`) starts `agy_harness.Session`.
+
+- **Sign in** once, in a terminal: `agy`, then "Continue with Google". Then `agy models` lists the IDs the account may use: `gemini-4-neon` is taken from the models page of Antigravity and not confirmed, so correct or add the entry in `agentic-run.local.json` by what it lists. Then, in `agy`, `/config`: turn "Enable Telemetry" off, which otherwise lets Google use the interactions to improve its models. `ar models` says "sign-in and model IDs not checked": the runner never reads the sign-in, so a session that finds none ends with "agy is not signed in".
+- **Proof:** agy updates itself. A session starts only on the binary `ar models prove agy` proved on this machine, by version and SHA-256; after an update `ar models` names both and the command. The proof runs offline in a few seconds on macOS: it starts the real agy in `sandbox-exec` with no network but a stand-in of the Gemini API on this machine and a made-up key, and checks that the sandbox holds, that planted rules, hooks and MCP servers of a worktree have no effect, that no command runs and no file outside the paths given is read when the hook fails, that a swarm on another model voids the review, that agy's updater does not start, and that no sign-in or browser starts. On Linux agy is not proved yet.
+- **What the role cannot do:** it runs no command. The runner writes the diff of each repo from the base commit of the check, its commits and its stat into `agy-review/` of the run folder; the session reads them and the files of the worktrees, the ticket, the rules and the checklists with agy's own read tool, and writes `review.json`. It starts in an empty folder with a HOME of its own whose `~/.gemini` holds the role text with `PRINCIPLES.md` and a hook; nothing of the worktree or of the owner's `~/.gemini` is loaded. Every other request waits for an answer nobody gives, and agy ends the session there; the hook denies besides what agy grants without asking (files under `/tmp`, subagents, a swarm, timers), and a session that used another tool than reading and writing a file does not count.
+- **Record:** agy names the model only as asked, never the one that answered, so the row says "not reported"; tokens are its own counts, the cost is "not reported". A usage limit ends the session with its reason; nothing retries it.
 
 ## Update
 

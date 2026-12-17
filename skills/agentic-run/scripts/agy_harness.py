@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 
-PROOF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prove_agy.py")
+PROVABLE = sys.platform == "darwin"
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 SECONDS = 3600
 GIT_SECONDS = 120
@@ -44,9 +44,9 @@ def identity(cli):
 
 
 def problem(cli, proved):
-    """Why no agy session can start, '' when nothing keeps it: the binary must be the one prove_agy.py proved on this
-    machine, `proved` ({"version", "sha256"}), as agy updates itself. The proof runs on macOS only."""
-    if sys.platform != "darwin":
+    """Why no agy session can start, '' when nothing keeps it: the binary must be the one `ar models prove agy` proved on
+    this machine, `proved` ({"version", "sha256"}), as agy updates itself. The proof runs on macOS only."""
+    if not PROVABLE:
         return "agy is not proved on %s yet: its proof needs macOS and sandbox-exec" % sys.platform
     try:
         version, digest = identity(cli)
@@ -55,7 +55,7 @@ def problem(cli, proved):
     if {"version": version, "sha256": digest} != proved:
         named = "%s (sha256 %s)" % (proved.get("version"), str(proved.get("sha256"))[:12]) if isinstance(
             proved, dict) else "none"
-        return "agy %s (sha256 %s) is installed, %s is proved; prove it: python3 %s" % (version, digest[:12], named, PROOF)
+        return "agy %s (sha256 %s) is installed, %s is proved; prove it: ar models prove agy" % (version, digest[:12], named)
     return ""
 
 

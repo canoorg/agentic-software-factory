@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
 """The proof of the installed agy (MAN-150): the checks the agy harness stands on, run against the real binary on macOS,
 whose network sandbox-exec closes but for a stand-in of the Gemini API on this machine. agy signs in there with a made-up
 key of the Gemini API; the Keychain and the owner's ~/.gemini are closed to it, and a browser it would open is recorded.
-Run: python3 prove_agy.py"""
+Run: ar models prove agy"""
 import http.server
 import json
 import os
@@ -234,19 +233,3 @@ def prove(agy):
     finally:
         proof.close()
 
-
-def main():
-    agy = installed()
-    if sys.platform != "darwin" or not agy:
-        sys.exit("The proof needs macOS, sandbox-exec and an installed agy")
-    version, digest = agy_harness.identity(agy)
-    failed = prove(agy)
-    for line in failed:
-        print(line)
-    if failed:
-        sys.exit("agy %s (sha256 %s) is not proved" % (version, digest))
-    print(json.dumps({"version": version, "sha256": digest}))
-
-
-if __name__ == "__main__":
-    main()
