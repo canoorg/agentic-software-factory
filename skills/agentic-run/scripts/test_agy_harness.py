@@ -31,7 +31,9 @@ if args == ["--version"]:
     print(os.environ.get("FAKE_VERSION", "1.6.0"))
     sys.exit(0)
 gemini = os.path.join(os.environ["HOME"], ".gemini")
+folder = os.path.dirname(os.environ["HOME"])
 json.dump({"argv": args, "cwd": os.getcwd(), "cwd_files": os.listdir(os.getcwd()), "home": os.environ["HOME"],
+           "folder_mode": os.stat(folder).st_mode & 0o777, "folder_files": sorted(os.listdir(folder)),
            "agents": open(os.path.join(gemini, "AGENTS.md")).read(),
            "hooks": json.load(open(os.path.join(gemini, "config", "hooks.json")))}, open(os.environ["FAKE_LOG"], "w"))
 play = json.loads(os.environ["FAKE_PLAY"])
@@ -208,6 +210,20 @@ class Fake(unittest.TestCase):
         with mock.patch.object(agy_harness, "PROVABLE", False), mock.patch.object(sys, "platform", "linux"):
             self.assertEqual(agy_harness.problem(self.cli, proved),
                              "agy is not proved on linux yet: its proof needs macOS and sandbox-exec")
+
+    def test_a_session_starting_while_another_makes_its_folder_leaves_that_folder_alone(self):
+        real, entered = fcntl.flock, []
+
+        def flock(f, operation):
+            if operation == fcntl.LOCK_EX and not entered:
+                entered.append(True)
+                agy_harness.remove_left()
+            return real(f, operation)
+
+        with mock.patch.object(agy_harness.fcntl, "flock", flock):
+            _, started = self.play({"events": events(), "verdict": os.path.join(self.run_dir, "review.json")})
+        self.assertEqual(entered, [True])
+        self.assertEqual((started["folder_mode"], "lock" in started["folder_files"]), (0o700, True))
 
     def test_a_folder_a_killed_session_left_is_removed_and_one_of_a_running_session_is_not(self):
         with mock.patch.object(tempfile, "tempdir", self.root):

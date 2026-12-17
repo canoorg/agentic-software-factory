@@ -29,6 +29,7 @@ PERMISSION_MODE = "request-review"
 TOOLS = ("read_file", "write_file")
 MATERIAL = "agy-review"
 PREFIX = "agentic-agy-"
+MAKING = "agentic-making-agy-"
 HOOK = [sys.executable, os.path.abspath(__file__), "hook"]
 HOOK_SECONDS = 30
 NO_END = "the agy session ended without its result event"
@@ -139,16 +140,20 @@ def remove_left():
 
 
 class Session(subprocess.Popen):
-    """One agy session in a folder of its own outside every repository, with a HOME of its own there. A check for updates
+    """One agy session in a folder of its own outside every repository, with a HOME of its own there. The folder is made
+    and locked under a name remove_left does not look for and renamed only then, so no other start takes it for left;
+    a kill before the rename leaves an empty folder with an empty lock file under that name. A check for updates
     stamped at its start keeps agy from starting its updater, which would outlive the session and replace the pinned
     version. Its end removes the folder and turns the events of stream-json into the result Claude Code prints."""
 
     def __init__(self, cli, run, verdict, reads, model, effort, role_text, prompt, seconds, env):
         self.verdict, self.model = os.path.join(run, verdict), model
         remove_left()
-        self.folder = tempfile.mkdtemp(prefix=PREFIX)
-        self.lock = open(os.path.join(self.folder, "lock"), "w", encoding="utf-8")
+        making = tempfile.mkdtemp(prefix=MAKING)
+        self.lock = open(os.path.join(making, "lock"), "w", encoding="utf-8")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
+        self.folder = os.path.join(os.path.dirname(making), PREFIX + os.path.basename(making)[len(MAKING):])
+        os.rename(making, self.folder)
         atexit.register(self.remove)
         home, work = os.path.join(self.folder, "home"), os.path.join(self.folder, "work")
         os.makedirs(os.path.join(home, ".gemini", "config"))
