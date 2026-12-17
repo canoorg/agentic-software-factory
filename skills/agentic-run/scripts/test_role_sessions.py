@@ -15,6 +15,19 @@ import test_agentic_run
 from test_agentic_run import ar, git, read, run, write
 
 FORBIDDEN = [r"\bgit\s+push\b"]
+GLOBAL_RULES_TEXT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "AGENTS.md")
+
+
+def loaded(path):
+    """The text Claude Code loads for a memory file: its lines, each line that is only `@<path>` replaced by that file."""
+    out = []
+    for line in Path(path).read_text().splitlines():
+        if line.startswith("@") and " " not in line:
+            target = os.path.join(os.path.dirname(path), line[1:])
+            out.append(loaded(target) if os.path.exists(target) else "")
+        else:
+            out.append(line)
+    return "\n".join(out)
 HOOKED = r'''
 import json, os, subprocess, sys
 args = sys.argv[1:]
@@ -387,6 +400,25 @@ class Routes(test_agentic_run.Start):
                 for name in files:
                     self.assertNotIn(canary.encode(), Path(folder, name).read_bytes(), os.path.join(folder, name))
 
+    def test_a_session_of_every_route_loads_the_global_rules_exactly_once_through_the_users_claude_md(self):
+        home = os.path.join(self.root, "home")
+        os.makedirs(os.path.join(home, ".claude"), exist_ok=True)
+        for name in ("CLAUDE.md", "RTK.md"):
+            shutil.copy(os.path.join(os.path.dirname(GLOBAL_RULES_TEXT), name), os.path.join(home, ".claude", name))
+        write(os.path.join(home, ".claude", "AGENTS.md"), "GLOBAL-RULE-MARKER\n")
+        self.brief("Worker: sonnet. Acceptance: deepseek-flash. Review: coder.")
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", HOME=home)
+        self.assertEqual(code, 0, out + err)
+        launches = self.rows("launches.jsonl")
+        self.assertEqual(sorted(launch["env"]["AGENTIC_RUN_SESSION"] for launch in launches), ["acceptance", "review", "worker"])
+        for launch in launches:
+            args = launch["args"]
+            self.assertEqual(args[args.index("--setting-sources") + 1], "user")
+            memory = loaded(os.path.join(launch["env"]["HOME"], ".claude", "CLAUDE.md"))
+            self.assertEqual(memory.count("GLOBAL-RULE-MARKER"), 1, launch["env"]["AGENTIC_RUN_SESSION"])
+        os.symlink("AGENTS.md", os.path.join(home, ".claude", "PRINCIPLES.md"))
+        self.assertEqual(loaded(os.path.join(home, ".claude", "CLAUDE.md")).count("GLOBAL-RULE-MARKER"), 1)
+
     def test_every_session_loads_the_users_settings_and_the_rules_and_mcp_servers_of_the_main_branch_only(self):
         """Claude Code 2.1.325 loads settings, hooks, agents, skills and rules of the folder it runs in, also written while
         it runs, unless the source `project` and `local` are off; the rules of the project then come from the runner
@@ -632,6 +664,27 @@ class Switches(Routes):
                       "defaults", err)
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
         self.assertIn("a QA session is not routed", ar.role_problem(ar.load_contract(self.p), "qa", "deepseek-flash")[0])
+
+
+class RulesText(test_agentic_run.Start):
+    """The role text of a session that has no CLAUDE.md to load (Pi, agy) holds the global rules once, after the role."""
+
+    def sessions(self):
+        sessions = ar.Sessions(self.p, self.p, self.run_dir, [{"path": "."}], ar.load_contract(self.p))
+        sessions.bases = []
+        return sessions
+
+    def test_the_role_text_of_a_pi_review_holds_the_global_rules_exactly_once(self):
+        with mock.patch.object(ar.pi_harness, "Session") as session:
+            self.sessions().start_pi("pi", "go", "agentic-reviewer", "gpt-6.3-astra", "", "high")
+        text = session.call_args.args[6]
+        self.assertEqual(text.count(Path(GLOBAL_RULES_TEXT).read_text()), 1)
+
+    def test_the_role_text_of_an_agy_review_holds_the_global_rules_exactly_once(self):
+        with mock.patch.object(ar.agy_harness, "Session") as session, mock.patch.object(ar.agy_harness, "write_material", return_value=""):
+            self.sessions().start_agy("agy", "go", "agentic-reviewer", "gemini-4-neon", "", "high")
+        text = session.call_args.args[6]
+        self.assertEqual(text.count(Path(GLOBAL_RULES_TEXT).read_text()), 1)
 
 
 class KeyReader(test_agentic_run.Case):
