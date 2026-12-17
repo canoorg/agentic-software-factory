@@ -19,8 +19,8 @@ Where to clone from: a stranger clones the public mirror `https://github.com/can
 Before you change anything, put these to the user as one numbered list, each with what it is for and what happens without it, and wait for the answers. You do none of them yourself.
 
 1. **Install the missing tools** of step 1 (you name the command, he runs it).
-2. **Decide on every file that exists and differs** (step 2): keep his or take the repo's. His own `CLAUDE.md` and `.gitignore` are kept aside without a question (step 2 says where).
-3. **Say which other tools he uses** (Antigravity), so that only their links are made (step 3).
+2. **Decide on every file that exists and differs** (step 2): keep his or take the repo's. His own `CLAUDE.md`, his own `AGENTS.md` and `.gitignore` are kept aside without a question (step 2 says where).
+3. **Say which other tools he uses** (Codex, Antigravity), so that only their links are made (step 3).
 4. **Log in to Claude Code**; you never see a login or a code.
 5. **Create the GitLab token** in his own account and type it into the Keychain or the Secret Service himself, in his own terminal (step 4); only when his projects use GitLab.
 6. **Install the plugins and skills the areas name** (step 4), or say which areas he does not use.
@@ -67,9 +67,10 @@ The scripts and the skills name `~/.claude/...`; the repo must be checked out th
 git clone -q "$URL" ~/.claude
 ```
 
-- **`~/.claude` exists without `.git`**, the usual case: Claude Code made the folder at its first start. The block below takes the history in without touching a working file of Claude Code's. Two files of the owner's it sets aside instead of letting them stand in the way, and loses neither:
+- **`~/.claude` exists without `.git`**, the usual case: Claude Code made the folder at its first start. The block below takes the history in without touching a working file of Claude Code's. Three files of the owner's it sets aside instead of letting them stand in the way, and loses neither:
   - his own `.gitignore`: the repo's whitelist must always be in force, or `.credentials.json`, `settings.json` and the transcripts would be one `git add -A` from a commit. His lines go to `.git/info/exclude`, which git reads after the whitelist, so they can hide more files but never open one the whitelist closes.
   - his own `CLAUDE.md`: it moves to `rules/own-claude-md.md`. Claude Code loads every file of `~/.claude/rules/` in every project, and the whitelist keeps that folder out of the repo, so his rules stay his and no update ever meets a changed `CLAUDE.md`. An `@` import in it now resolves from `rules/`; correct its path there.
+  - his own `AGENTS.md` at the root of `~/.claude`: it moves to `rules/own-agents-md.md` the same way, so the shared rules file of the repo takes its place.
 
   Then it restores every tracked file that is missing and lists what is left:
 
@@ -88,11 +89,16 @@ if [ -e ~/.claude/CLAUDE.md ] && ! git -C ~/.claude diff --quiet -- CLAUDE.md; t
   mkdir -p ~/.claude/rules && cp ~/.claude/CLAUDE.md ~/.claude/rules/own-claude-md.md
   git -C ~/.claude checkout -- CLAUDE.md
 fi
+if [ -e ~/.claude/AGENTS.md ] && ! git -C ~/.claude diff --quiet -- AGENTS.md; then
+  [ ! -e ~/.claude/rules/own-agents-md.md ] || { echo "rules/own-agents-md.md exists; move it away first" >&2; exit 1; }
+  mkdir -p ~/.claude/rules && cp ~/.claude/AGENTS.md ~/.claude/rules/own-agents-md.md
+  git -C ~/.claude checkout -- AGENTS.md
+fi
 git -C ~/.claude ls-files --deleted | while read -r file; do git -C ~/.claude checkout -- "$file"; done
 git -C ~/.claude status --short
 ```
 
-  What it prints: ` M` is another tracked file of the owner's that differs; show `git -C ~/.claude diff -- <file>` and ask whether the repo's version (`git -C ~/.claude checkout -- <file>`) or his stays (then every update stops at that file until he decides). `??` is a file of his own in a folder the repo tracks, such as an agent of his: it stays as it is and is never added. Say where his `.gitignore` lines and his `CLAUDE.md` went.
+  What it prints: ` M` is another tracked file of the owner's that differs; show `git -C ~/.claude diff -- <file>` and ask whether the repo's version (`git -C ~/.claude checkout -- <file>`) or his stays (then every update stops at that file until he decides). `??` is a file of his own in a folder the repo tracks, such as an agent of his: it stays as it is and is never added. Say where his `.gitignore` lines, his `CLAUDE.md` and his `AGENTS.md` went.
 - **`~/.claude` is another Git repo:** stop and ask.
 
 Afterwards `<clone>` is no longer needed; say so, delete nothing.
@@ -101,9 +107,35 @@ Afterwards `<clone>` is no longer needed; say so, delete nothing.
 
 Only when the owner uses the tool. Each file is outside the repo and holds no secret.
 
-- Antigravity: `~/.gemini/AGENTS.md` holds the one line `@[Principles](~/.claude/PRINCIPLES.md)`. Correct when `cat` shows exactly that; otherwise ask, then `mkdir -p ~/.gemini && printf '%s\n' '@[Principles](~/.claude/PRINCIPLES.md)' > ~/.gemini/AGENTS.md`.
+Both tools read one shared file, `~/.claude/AGENTS.md`. A file of the tool that already holds rules of its own is never overwritten: each block moves it to `AGENTS.md.kept-aside` beside it first and stops when that name is taken.
 
-A link shares only the principles, for interactive chats; ticket sessions do not need it.
+- Codex: `~/.codex/AGENTS.md` is a symbolic link to `~/.claude/AGENTS.md`; Codex knows no import, so a link, not a copy.
+
+```sh codex-link
+mkdir -p ~/.codex
+if [ "$(readlink ~/.codex/AGENTS.md)" != ~/.claude/AGENTS.md ]; then
+  if [ -e ~/.codex/AGENTS.md ] || [ -L ~/.codex/AGENTS.md ]; then
+    [ ! -e ~/.codex/AGENTS.md.kept-aside ] || { echo "~/.codex/AGENTS.md.kept-aside exists; move it away first" >&2; exit 1; }
+    mv ~/.codex/AGENTS.md ~/.codex/AGENTS.md.kept-aside
+  fi
+  ln -s ~/.claude/AGENTS.md ~/.codex/AGENTS.md
+fi
+```
+
+- Antigravity: `~/.gemini/AGENTS.md` holds the one line `@[Principles](~/.claude/AGENTS.md)`.
+
+```sh agy-link
+mkdir -p ~/.gemini
+if [ "$(cat ~/.gemini/AGENTS.md 2>/dev/null)" != '@[Principles](~/.claude/AGENTS.md)' ]; then
+  if [ -e ~/.gemini/AGENTS.md ] || [ -L ~/.gemini/AGENTS.md ]; then
+    [ ! -e ~/.gemini/AGENTS.md.kept-aside ] || { echo "~/.gemini/AGENTS.md.kept-aside exists; move it away first" >&2; exit 1; }
+    mv ~/.gemini/AGENTS.md ~/.gemini/AGENTS.md.kept-aside
+  fi
+  printf '%s\n' '@[Principles](~/.claude/AGENTS.md)' > ~/.gemini/AGENTS.md
+fi
+```
+
+A link shares only the rules, for interactive chats; ticket sessions do not need it.
 
 ## 4. What is machine-local
 
@@ -131,7 +163,7 @@ esac
 ```
 
   The pipeline gate needs it. A store that is missing, locked or refuses is a failure and never falls back to a variable or a file. A project whose repos have `"pipeline": false` and no `push_url` runs without it, and so does the proof below.
-- **`rtk` (optional):** `CLAUDE.md` imports `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so. The line stays: a change of the tracked `CLAUDE.md` would stop every update; rules of his own belong in `~/.claude/rules/`.
+- **`rtk` (optional):** `CLAUDE.md` imports `AGENTS.md` and `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so. The line stays: a change of the tracked `CLAUDE.md` would stop every update; rules of his own belong in `~/.claude/rules/`.
 - **Token rotation (optional, only on the owner's word):** `rotate_token.py` renews the token through GitLab every Sunday at 03:17 and at each login (README, section "GitLab token"). A launchd job on macOS, a systemd user timer on Linux, the same command at the same times. A file placed for launchd or systemd runs from the next login on, so placing is switching on: the block does both in one step, and nothing is placed without the owner's yes.
 
 ```sh schedule
@@ -205,7 +237,13 @@ git -C ~/.claude diff --stat HEAD...@{u}
 
 Read the whole change with `git -C ~/.claude diff HEAD...@{u}`: it is code that runs with the owner's rights. Then fast-forward, keeping the commit before it for a rollback, and run the proof of step 5 again:
 
+An own `AGENTS.md` of his, untracked in the installation being updated, would stop the fast-forward; the block moves it to `rules/own-agents-md.md` first when the update brings the file, and never overwrites that name:
+
 ```sh update
+if [ -e ~/.claude/AGENTS.md ] && ! git -C ~/.claude ls-files --error-unmatch AGENTS.md >/dev/null 2>&1 && git -C ~/.claude cat-file -e @{u}:AGENTS.md; then
+  [ ! -e ~/.claude/rules/own-agents-md.md ] || { echo "rules/own-agents-md.md exists; move it away first" >&2; exit 1; }
+  mkdir -p ~/.claude/rules && mv ~/.claude/AGENTS.md ~/.claude/rules/own-agents-md.md
+fi
 mkdir -p ~/.claude/state
 git -C ~/.claude rev-parse HEAD > ~/.claude/state/setup-before-update
 git -C ~/.claude merge -q --ff-only @{u}
