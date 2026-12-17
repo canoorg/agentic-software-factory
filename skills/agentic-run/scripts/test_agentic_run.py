@@ -3534,7 +3534,11 @@ class SessionOutputHeldOpen(unittest.TestCase):
             signalled.append((pid, number, leader.returncode))
             kill(pid, number)
 
-        with mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5), mock.patch.object(ar.os, "killpg", side_effect=killpg):
+        def listing_that_reuses_the_number(listed=ar.process_table):
+            return listed() | ({} if leader.returncode is None else {leader.pid: (1, leader.pid)})
+
+        with mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5), mock.patch.object(ar.os, "killpg", side_effect=killpg), \
+                mock.patch.object(ar, "process_table", side_effect=listing_that_reuses_the_number):
             ar.end_sessions([leader])
         self.assertIn((leader.pid, signal.SIGTERM, None), signalled)
         self.assertNotIn((leader.pid, signal.SIGKILL, -signal.SIGTERM), signalled)

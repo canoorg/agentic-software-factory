@@ -6124,6 +6124,9 @@ def end_sessions(procs):
                 return
             time.sleep(0.05)
         leaders = [proc.pid for proc in procs if proc.returncode is None]
+        for proc in procs:
+            if proc.returncode is not None:
+                found.pop(proc.pid, None)
 
 
 def end_running_sessions():
