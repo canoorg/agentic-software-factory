@@ -6107,16 +6107,17 @@ def signal_sessions(leaders, found, number):
 def end_sessions(procs):
     """Ends the sessions whole and together: SIGTERM, which lets a browser close itself, to the process group of each and to
     the groups of its descendants, found by parent pid (Claude Code runs each shell command in a session of its own); what
-    still lives after SESSION_GRACE_SECONDS gets SIGKILL, its descendants looked up again first. Never the group of the
-    script, never a process outside the sessions: the number of a leader that was collected may belong to another program
-    by then. What left their tree before the first look is not found."""
+    still lives after SESSION_GRACE_SECONDS gets SIGKILL, its descendants looked up again first, and is waited for as long,
+    so that nothing writes on when the script goes on. Never the group of the script, never a process outside the sessions:
+    the number of a leader that was collected may belong to another program by then. What left their tree before the first
+    look is not found."""
     leaders, found = [proc.pid for proc in procs], {}
-    for number, grace in ((signal.SIGTERM, SESSION_GRACE_SECONDS), (signal.SIGKILL, 0)):
+    for number in (signal.SIGTERM, signal.SIGKILL):
         found = session_processes(leaders, found)
         if not signal_sessions(leaders, found, number):
             return
-        deadline = time.time() + grace
-        while time.time() < deadline:
+        deadline = time.monotonic() + SESSION_GRACE_SECONDS
+        while time.monotonic() < deadline:
             for proc in procs:
                 proc.poll()
             if not signal_sessions(leaders, found, 0):
