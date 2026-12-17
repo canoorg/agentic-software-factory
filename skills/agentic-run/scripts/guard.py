@@ -83,8 +83,7 @@ TOKEN_ARGUMENT = re.compile(r"private[-_]token", re.I)
 AUTHORIZATION = re.compile(r"authorization\s*:", re.I)
 TOKEN_WORD = re.compile(r"\b%s\b" % re.escape(KEYCHAIN_SERVICE))
 KEY_READER_WORD = re.compile(r"\bprovider_key\b")
-SECRET_READ = re.compile(r"\bsecurity\b[\s'\",]*(?:find-generic-password|find-internet-password|dump-keychain|export)\b|"
-                         r"secret-?tool\b[\s'\",]*(?:lookup|search)\b", re.I)
+SECRET_STORE_PROGRAMS = ("security", "secret-tool", "secrettool")
 SECRET_REFUSAL = ("agentic-run: a session reads no secret of the Keychain or the Secret Service but the GitLab token in its "
                   "one form, and no key of a provider; Claude Code reads that itself (ADR-054). Do not work around it.")
 CREDENTIAL_FILE = re.compile(r"(?<![\w.-])\.(?:netrc|git-credentials)\b")
@@ -281,17 +280,18 @@ def token_misuse(command, hosts=("gitlab.com",)):
 
 def secret_misuse(command):
     """True when a segment of the command, as written or with its continuations joined, names the key reader of the
-    providers, by its file or as a module, or reads a secret with `security` or `secret-tool` in any form but the lookup
-    of the GitLab token that token_misuse judges. A search, a listing, a commit message and an echo only hold the
-    words. Claude Code runs the reader as apiKeyHelper itself, outside the Bash tool, so no hook sees that call. Text matching, as
-    everywhere in the guard: it stops accidents, not a determined session."""
+    providers, by its file or as a module, or runs `security` or `secret-tool` in any call but the lookup of the GitLab
+    token that token_misuse judges. A search, a listing and a commit message only hold the words. Claude Code runs the
+    reader as apiKeyHelper itself, outside the Bash tool, so no hook sees that call. Text matching, as everywhere in the
+    guard: it stops accidents, not a determined session."""
     for variant in dict.fromkeys((command, join_continuations(command))):
         for segment in TOKEN_SPLIT.split(variant)[0::2]:
             program = program_of(re.sub(r"\d?>\s*/dev/null", "", segment))
-            if mentions_only(program) or program[:1] in (["echo"], ["printf"]):
+            if mentions_only(program):
                 continue
+            starts = {form.split()[0] for form in forms(segment.strip())[1:] if form.split()}
             gitlab = program[:1] in (["security"], ["secret-tool"]) and keychain_call_prints_only_to_stdout(program)
-            if KEY_READER_WORD.search(segment) or SECRET_READ.search(segment) and not gitlab:
+            if KEY_READER_WORD.search(segment) or starts & set(SECRET_STORE_PROGRAMS) and not gitlab:
                 return True
     return False
 
