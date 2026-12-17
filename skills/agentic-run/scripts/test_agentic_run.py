@@ -1037,7 +1037,8 @@ class Start(Case):
         """The acceptance verdict of an unchanged tree is reused."""
         out, err, code = self.start("ok")
         self.assertEqual(code, 0, err)
-        lines = out.splitlines()
+        roles, *lines = out.splitlines()
+        self.assertEqual(roles, "Roles: worker sonnet (the defaults); acceptance haiku (the defaults); review sonnet (the defaults)")
         self.assertEqual(lines[0], "TICKET A-1: DONE (done)")
         self.assertTrue(lines[1].startswith("Model sonnet, rounds 2 of 10, turns 10, 0 min, $2.50"), lines[1])
         self.assertEqual(lines[2], "Tokens: input 15, cache new 0, cache read 0, output 20")
@@ -1096,7 +1097,7 @@ class Start(Case):
         self.ticket("A-3")
         out, err, code = self.start("ok")
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(out.splitlines()[0], "TICKET A-1: MERGED (waiting-for-pipeline)")
+        self.assertEqual(out.splitlines()[1], "TICKET A-1: MERGED (waiting-for-pipeline)")
         self.assertIn("waiting-for-pipeline", ar.STATUSES)
         self.assertEqual(ar.read_state(self.p, ar.load_contract(self.p))["A-1"][1], "waiting-for-pipeline")
         self.assertNotIn("## Result", read(self.path))
@@ -1369,7 +1370,7 @@ class Start(Case):
         self.assertIn("ended by the script", swept["message"])
         out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(out.splitlines()[0], "TICKET A-1: DONE (done)")
+        self.assertEqual(out.splitlines()[1], "TICKET A-1: DONE (done)")
         self.assertIn("some cost not reported", read(self.path))
 
     def test_start_on_a_checked_ticket_whose_branch_moved_runs_a_new_round_and_says_why(self):
@@ -3825,6 +3826,14 @@ class Guard(unittest.TestCase):
                 ("python3 -m unittest test_provider_key", 0),
                 ("git commit -m 'security find-generic-password is refused'", 0)):
             self.assertEqual(self.hook(command, hosts=["gitlab.com"]).returncode, code, command)
+
+    def test_a_session_changes_no_switch_and_no_combination_of_the_owner(self):
+        for command, code in (("python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py models off claude", 2),
+                              ("ar models use worker=deepseek-flash", 2), ("ar models on deepseek", 2),
+                              ("echo '{}' > ~/.claude/agentic-run.local.json", 2),
+                              ("python3 -c 'open(\"agentic-run.local.json\", \"w\")'", 2),
+                              ("ar models", 0), ("grep -n off ~/.claude/agentic-run.local.json", 0)):
+            self.assertEqual(self.hook(command).returncode, code, command)
 
     def test_hook_refuses_what_it_cannot_check(self):
         env = dict(os.environ, AGENTIC_RUN_FORBIDDEN='["x"]')

@@ -70,7 +70,7 @@ class Recovery(test_agentic_run.Start):
         self.assertEqual(ar.read_state(self.p, ar.load_contract(self.p)).get("A-1"), None)
 
         out, err, code = self.run_ticket(ar, self.q, "B-1")
-        self.assertEqual((code, out.splitlines()[0]), (0, "TICKET B-1: DONE (done)"), out + err)
+        self.assertEqual((code, out.splitlines()[1]), (0, "TICKET B-1: DONE (done)"), out + err)
 
         restarted = load("agentic_run_restarted", "agentic-run.py")
         out, err, code = self.run_ticket(restarted, self.p, "A-1")
@@ -80,7 +80,7 @@ class Recovery(test_agentic_run.Start):
         write(os.path.join(self.p, INPUT), "the input\n")
         commit_all(self.p, "the input is there")
         out, err, code = self.run_ticket(restarted, self.p, "A-1")
-        self.assertEqual((code, out.splitlines()[0]), (0, "TICKET A-1: DONE (done)"), out + err)
+        self.assertEqual((code, out.splitlines()[1]), (0, "TICKET A-1: DONE (done)"), out + err)
         self.assertEqual(self.starts(self.p), [("A-1", "refused", "input"), ("A-1", "refused", "input"),
                                                ("A-1", "started", "passed")])
         sessions = [json.loads(line) for line in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]

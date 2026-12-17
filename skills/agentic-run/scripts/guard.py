@@ -86,6 +86,9 @@ KEY_READER_WORD = re.compile(r"\bprovider_key\b")
 FILE_READERS = (["cat"], ["head"], ["tail"], ["wc"])
 SECRET_STORE_PROGRAMS = ("security", "secret-tool", "secrettool")
 SECRET_STORE_WORDS = re.compile(r"find-generic-password|find-internet-password|dump-keychain")
+OWNER_SWITCH = re.compile(r"\bmodels\s+(?:on|off|use)\b|\bagentic-run\.local\.json\b")
+SWITCH_REFUSAL = ("agentic-run: a session changes no switch or combination of the owner: no `models on|off|use` and no "
+                  "write to agentic-run.local.json. Do not work around it.")
 SECRET_REFUSAL = ("agentic-run: a session reads no secret of the Keychain or the Secret Service but the GitLab token in its "
                   "one form, and no key of a provider; Claude Code reads that itself (ADR-054). Do not work around it.")
 CREDENTIAL_FILE = re.compile(r"(?<![\w.-])\.(?:netrc|git-credentials)\b")
@@ -299,6 +302,14 @@ def secret_misuse(command):
     return False
 
 
+def switch_misuse(command):
+    """True when a segment of the command, not a search, a listing or a commit message, switches a provider or model
+    (`models on|off|use`) or names the owner's local file. Text matching: it stops accidents."""
+    return any(OWNER_SWITCH.search(segment) and not mentions_only(program_of(segment))
+               for variant in dict.fromkeys((command, join_continuations(command)))
+               for segment in TOKEN_SPLIT.split(variant)[0::2])
+
+
 GIT_START = r"(?:^\s*|[|;&(`\n]\s*|\brtk\s+(?:proxy\s+)?|\bsudo\s+)git\b(?:\s+-[cC]\s+\S+|\s+--\S+)*\s+"
 QA_GIT = [GIT_START + r"(?:commit|push|checkout|switch|reset|merge|rebase)\b",
           GIT_START + r"branch\b(?:\s+-[a-zA-Z]*[dDmMcCfu]|\s+--(?:delete|move|copy|force|set-upstream-to|unset-upstream)\b"
@@ -386,6 +397,7 @@ def main():
         hit = blocked(command, json.loads(os.environ.get("AGENTIC_RUN_FORBIDDEN", "[]")))
         misuse = token_misuse(command, json.loads(os.environ.get("AGENTIC_RUN_GITLAB_HOSTS", '["gitlab.com"]')))
         secret_read = secret_misuse(command)
+        switched = switch_misuse(command)
         refusal = qa_refusal(data.get("tool_name", ""), data["tool_input"], command) if os.environ.get("AGENTIC_RUN_SESSION") == "qa" else None
     except Exception as e:
         print("agentic-run: the guard could not check this command (%s: %s). Refused; report blocked if it stays."
@@ -396,6 +408,9 @@ def main():
         sys.exit(2)
     if secret_read:
         print(SECRET_REFUSAL, file=sys.stderr)
+        sys.exit(2)
+    if switched:
+        print(SWITCH_REFUSAL, file=sys.stderr)
         sys.exit(2)
     if hit:
         print("agentic-run: command forbidden (pattern %s). Do not work around it. If the step is needed, "

@@ -163,8 +163,8 @@ class PiReview(test_agentic_run.Start):
         Path(write(str(claude), "#!" + sys.executable + HOOKED)).chmod(0o755)
         out, err, code = self.start_pi()
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(out.splitlines()[0], "TICKET A-1: DONE (done)")
-        self.assertTrue(out.splitlines()[1].endswith(", $1.00 recorded, some cost not reported"), out)
+        self.assertEqual(out.splitlines()[1], "TICKET A-1: DONE (done)")
+        self.assertTrue(out.splitlines()[2].endswith(", $1.00 recorded, some cost not reported"), out)
         sessions = [json.loads(line) for line in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]
         self.assertEqual([(s["role"], s["provider"], s["usd"]) for s in sessions],
                          [("worker", "claude", 0.5), ("acceptance", "claude", 0.5), ("review", "pi", None)])

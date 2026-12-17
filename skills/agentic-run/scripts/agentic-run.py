@@ -89,7 +89,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from guard import QA_BUILTIN_TOOLS, QA_REFUSED_TOOLS, QA_TOOLS, blocked, reads_owner_credential  # noqa: E402
-from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
+from gitlab_token import KEYCHAIN_SERVICE, entry_exists, read_token  # noqa: E402
 from provider_key import key_problem  # noqa: E402
 import pi_harness  # noqa: E402
 
@@ -192,6 +192,8 @@ PRICED_TOKENS = {"input": "inputTokens", "cache_write": "cacheCreationInputToken
                  "output": "outputTokens"}
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 KEY_READER = os.path.join(SKILL, "scripts", "provider_key.py")
+USE_SCOPES = ("all", "S", "M", "L")
+ROLES = ("worker", "acceptance", "review", "qa")
 MODELS_PER_ROLE = {"S": ("sonnet", "haiku", "sonnet"),
           "M": ("sonnet", "sonnet", "opus"),
           "L": ("opus", "sonnet", "opus")}
@@ -315,10 +317,15 @@ DEFAULTS = os.path.join(HOME, ".claude", "agentic-run.defaults.json")
 LOCAL = "agentic-run.local.json"
 
 
+def local_path():
+    return os.path.join(os.path.dirname(DEFAULTS), LOCAL)
+
+
 def local_choices():
-    """The providers and models the owner names on this machine, in the file LOCAL beside the defaults file, which Git
-    ignores; {} without it."""
-    path = os.path.join(os.path.dirname(DEFAULTS), LOCAL)
+    """What the owner sets on this machine, in the file LOCAL beside the defaults file, which Git ignores: his own
+    providers and models, the names he switched off (`off`) and the model per role by size or for `all` sizes (`use`,
+    {scope: {role: [model, effort level]}}); {} without the file."""
+    path = local_path()
     if not os.path.exists(path):
         return {}
     try:
@@ -326,9 +333,36 @@ def local_choices():
             data = json.load(f)
     except (OSError, ValueError) as e:
         die("Local file %s cannot be read: %s" % (path, e), 4)
-    if not isinstance(data, dict) or not all(isinstance(data.get(key, {}), dict) for key in ("providers", "models")):
-        die("Local file %s: 'providers' and 'models' must be JSON objects" % path, 4)
+    if not (isinstance(data, dict) and all(isinstance(data.get(key, {}), dict) for key in ("providers", "models"))
+            and isinstance(data.get("off", []), list) and all(isinstance(name, str) for name in data.get("off", []))
+            and isinstance(data.get("use", {}), dict) and all(
+                scope in USE_SCOPES and isinstance(roles, dict) and all(
+                    role in SESSION_ROLES.values() and isinstance(pick, list) and len(pick) == 2
+                    and all(isinstance(x, str) for x in pick) for role, pick in roles.items())
+                for scope, roles in data.get("use", {}).items())):
+        die("Local file %s: 'providers' and 'models' must be JSON objects, 'off' a list of names and 'use' "
+            "{\"all\" or a size: {role: [model, effort level]}}" % path, 4)
     return data
+
+
+def write_local(data):
+    """The local file written whole: a temporary file beside it, then a rename, so a reader sees the old or the new one."""
+    path = local_path()
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(f.name, path)
+
+
+def model_config(d):
+    """The providers and models of the defaults `d` with those of the local file over them by name, its switches and its
+    combination."""
+    local = local_choices()
+    config = {key: d[key] for key in ("models", "providers", "model_defaults") if key in d}
+    for key in ("providers", "models"):
+        if key in local:
+            config[key] = dict(config.get(key, {}), **local[key])
+    return dict(config, off=local.get("off", []), use=local.get("use", {}))
 
 
 def legacy_keys(data):
@@ -373,15 +407,10 @@ def load_contract(project):
             die("Legacy key '%s' in %s; %s" % (old[0], source, MIGRATE), 4)
         if "allowed" in data:
             die("Key 'allowed' in %s does not exist: the guard has no allow-list" % source, 4)
-    for key in ("models", "providers", "model_defaults"):
+    for key in ("models", "providers", "model_defaults", "off", "use"):
         if key in c:
             die("Key '%s' in %s belongs to the global defaults only: %s" % (key, path, DEFAULTS), 4)
-        if key in d:
-            c[key] = d[key]
-    local = local_choices()
-    for key in ("providers", "models"):
-        if key in local:
-            c[key] = dict(c.get(key, {}), **local[key])
+    c.update(model_config(d))
     for key in ("tickets", "decisions", "repos"):
         if key not in c:
             die("Contract file without field '%s'" % key, 4)
@@ -1068,6 +1097,12 @@ def session_limits(c, t):
 
 
 def session_choices(t, c, override=None, project=None):
+    return tuple((model, level) for model, level, _ in role_choices(t, c, override, project))
+
+
+def role_choices(t, c, override=None, project=None):
+    """Per role (model, effort level, where it comes from): `--model` for the worker, then the brief, then the combination
+    of `ar models use` for the size of the ticket and for all sizes, then the defaults."""
     effort = effort_of(t)
     own = brief_choice(project, t["id"]) if project else {}
     configured = c.get("model_defaults")
@@ -1081,9 +1116,15 @@ def session_choices(t, c, override=None, project=None):
     else:
         defaults = [(model, "") for model in MODELS_PER_ROLE[effort]]
     out = []
-    for role, (default_model, default_level) in zip(SESSION_ROLES.values(), defaults):
-        model, level = own.get(role, (default_model, default_level))
-        out.append((override or model if role == "worker" else model, level or default_level))
+    use = c.get("use", {})
+    for role, default in zip(SESSION_ROLES.values(), defaults):
+        picks = [(override, "", "--model")] if override and role == "worker" else []
+        picks += [own[role] + ("the brief",)] if role in own else []
+        picks += [tuple(use[scope][role]) + ("the combination for %s (ar models use%s %s=<model>, or --reset)" % (
+            "all sizes" if scope == "all" else "size " + scope, "" if scope == "all" else " --size " + scope, role),)
+                  for scope in (effort, "all") if role in use.get(scope, {})]
+        model, level, source = (picks + [tuple(default) + ("the defaults (ar models use %s=<model>)" % role,)])[0]
+        out.append((model, level or default[1], source))
     return tuple(out)
 
 
@@ -1111,20 +1152,43 @@ def unlisted_refusals(c, roles):
             yield problem[0], problem[1], [model]
 
 
-def model_problem(c, role, model):
-    """(message, cause) of the first thing that keeps the script from a session on the model, None when nothing does."""
+def role_problem(c, role, model):
+    """(message, cause) when the model is not listed, is switched off or cannot play the role, whatever this machine has;
+    None otherwise."""
     entry = c["models"].get(model)
     if not entry:
-        return "Model '%s' is not listed under 'models' in %s" % (model, DEFAULTS), "model-not-listed"
+        return "Model '%s' is not listed under 'models' in %s or %s (ar models)" % (model, DEFAULTS, LOCAL), "model-not-listed"
     name = entry.get("provider")
-    provider = c.get("providers", {}).get(name)
-    if not provider:
+    if name not in c.get("providers", {}):
         return "Model '%s': provider '%s' is not listed under 'providers' in %s" % (model, name, DEFAULTS), "model-not-listed"
+    switched = next((n for n in (name, model) if n in c.get("off", [])), None)
+    if switched:
+        return "Model '%s' is off%s: ar models on %s" % (
+            model, " with its provider %s" % name if switched == name else "", switched), "model-off"
+    if role not in playable_roles(c, model):
+        return "Model '%s': %s" % (model, "Pi runs only the review, not the %s (ADR-051)" % role if name == "pi" else
+                                   "a QA session is not routed to a provider with an address"), "model-not-listed"
+    return None
+
+
+def playable_roles(c, model):
+    name = c["models"][model]["provider"]
+    if name == "pi":
+        return ("review",)
+    return ROLES[:3] if "address" in c["providers"][name] else ROLES
+
+
+def model_problem(c, role, model):
+    """(message, cause) of the first thing that keeps the script from a session on the model, None when nothing does."""
+    problem = role_problem(c, role, model)
+    if problem:
+        return problem
+    entry = c["models"][model]
+    name = entry["provider"]
+    provider = c["providers"][name]
     cli = provider.get("cli", "")
     if not isinstance(cli, str) or not shutil.which(cli):
         return "Model '%s': the CLI '%s' of provider '%s' is not installed" % (model, cli, name), "model-not-listed"
-    if name == "pi" and role != "review":
-        return "Model '%s': Pi runs only the review, not the %s (ADR-051)" % (model, role), "model-not-listed"
     if name == "pi":
         problem = pi_harness.problem()
         return ("Model '%s': %s" % (model, problem), "harness-not-ready") if problem else None
@@ -2800,9 +2864,11 @@ def run_refusals(project, c, t, model):
     if unread:
         yield ("Brief of %s: the model of %s cannot be read; use 'Review: <model> <effort>'" % (t["id"], ", ".join(unread)),
                "brief", [])
-    choices = session_choices(t, c, model, project)
-    yield from unlisted_refusals(c, zip(SESSION_ROLES.values(), [chosen for chosen, _ in choices]))
-    for chosen, effort in choices:
+    choices = role_choices(t, c, model, project)
+    for role, (chosen, _, source) in zip(SESSION_ROLES.values(), choices):
+        for message, cause, named in unlisted_refusals(c, ((role, chosen),)):
+            yield "%s; the %s comes from %s" % (message, role, source), cause, named
+    for chosen, effort, _ in choices:
         on_pi = c.get("models", {}).get(chosen, {}).get("provider") == "pi"
         efforts, refusal = (pi_harness.EFFORTS, PI_EFFORT_REFUSAL) if on_pi else (CLAUDE_EFFORTS, CLAUDE_EFFORT_REFUSAL)
         if effort and effort not in efforts:
@@ -2878,7 +2944,10 @@ def start_ticket(a, ctx):
     branch = ticket_branch(t["id"])
     run = os.path.join(project, ".agentic-run", t["id"])
     os.makedirs(run, exist_ok=True)
-    (worker, worker_effort), *checkers = session_choices(t, c, a.model, project)
+    choices = role_choices(t, c, a.model, project)
+    print("Roles: " + "; ".join("%s %s %s(%s)" % (role, model, level + " " if level else "", source.split(" (")[0])
+                                for role, (model, level, source) in zip(SESSION_ROLES.values(), choices)), flush=True)
+    (worker, worker_effort), *checkers = [(model, level) for model, level, _ in choices]
 
     locks = take_locks(project, c, t, a.force)
     release_for_a_round(run, repos)
@@ -6281,6 +6350,99 @@ class QaSessions(Sessions):
         return cmd + (["--effort", effort] if effort else [])
 
 
+def cmd_models(a):
+    """Every provider and model of the installation: on or off, harness, roles, price, ready or what is missing, and the
+    combination; with `on`, `off` or `use` first the change in the local file. Starts no session, calls no provider and
+    reads no secret."""
+    if a.action and from_ticket_session():
+        die("A ticket session changes no switch and no combination of the owner", 4)
+    c = model_config(load_json(DEFAULTS) or {})
+    if "models" not in c:
+        die("No 'models' list in %s or %s" % (DEFAULTS, local_path()), 4)
+    if a.action in ("on", "off"):
+        switch(c, a.action, a.names)
+    elif a.action == "use":
+        combine(c, a.names, a.size, a.reset)
+    if a.action:
+        c = model_config(load_json(DEFAULTS) or {})
+    print_models(c)
+
+
+def switch(c, action, names):
+    unknown = [n for n in names if n not in c["models"] and n not in c.get("providers", {})]
+    if not names or unknown:
+        die("ar models %s takes the names of providers or models that ar models lists%s" % (
+            action, ", not " + ", ".join(unknown) if unknown else ""), 4)
+    local = local_choices()
+    off = [n for n in local.get("off", []) if n not in names] + (list(names) if action == "off" else [])
+    write_local(dict(local, off=off) if off else {k: v for k, v in local.items() if k != "off"})
+
+
+def combine(c, words, size, reset):
+    local = local_choices()
+    use = dict(local.get("use", {}))
+    if reset:
+        use = {k: v for k, v in use.items() if size and k != size}
+    else:
+        picks = {}
+        for word in words:
+            role, _, choice = word.partition("=")
+            model, _, level = choice.partition(":")
+            if role not in SESSION_ROLES.values():
+                die("ar models use takes worker=, acceptance= and review=<model>[:<effort level>], not %s" % word, 4)
+            problem = role_problem(c, role, model)
+            if problem:
+                die("%s; the combination is unchanged" % problem[0], 4, problem[1])
+            efforts = pi_harness.EFFORTS if c["models"][model]["provider"] == "pi" else CLAUDE_EFFORTS
+            if level and level not in efforts:
+                die("Model '%s' takes no effort level '%s'; it takes %s" % (model, level, ", ".join(efforts)), 4)
+            picks[role] = [model, level]
+        if not picks:
+            die("ar models use takes worker=, acceptance= and review=<model>[:<effort level>], or --reset", 4)
+        use[size or "all"] = dict(use.get(size or "all", {}), **picks)
+    write_local(dict(local, use=use) if use else {k: v for k, v in local.items() if k != "use"})
+
+
+def print_models(c):
+    """Short lines, for the width of a phone."""
+    off = c.get("off", [])
+    for name, provider in sorted(c.get("providers", {}).items()):
+        print("%s: %s, %s" % (name, "off" if name in off else "on",
+                              "Pi in Docker" if name == "pi" else "Claude Code"))
+        if "address" in provider:
+            print("  " + str(provider["address"]))
+        print("  " + provider_state(c, name, provider))
+        for model in sorted(m for m, entry in c["models"].items() if entry.get("provider") == name):
+            entry = c["models"][model]
+            print("  %s: %s" % (model, "off" if model in off else "off with %s" % name if name in off else "on"))
+            print("    roles " + ", ".join(playable_roles(c, model)))
+            price = entry.get("usd_per_million_tokens")
+            print("    " + ("USD/Mtok in %(input)g out %(output)g, cache %(cache_read)g" % price if isinstance(price, dict)
+                            and set(price) == set(PRICED_TOKENS) else "price as %s reports it" % name if name == "claude"
+                            else "price not reported" if name == "pi" else "no price: refused"))
+    for scope, roles in sorted(c.get("use", {}).items()):
+        print("Combination, %s:" % ("all sizes" if scope == "all" else "size " + scope))
+        for role, (model, level) in roles.items():
+            problem = role_problem(c, role, model)
+            print("  %s %s%s" % (role, " ".join(filter(None, (model, level))),
+                                 ": refused, %s" % problem[0] if problem else ""))
+
+
+def provider_state(c, name, provider):
+    """Ready, or what this machine lacks for the provider; a key is looked up without its secret."""
+    cli = provider.get("cli", "")
+    if not isinstance(cli, str) or not shutil.which(cli):
+        return "missing: CLI %s" % cli
+    if name == "pi":
+        return "missing: " + pi_harness.problem() if pi_harness.problem() else "ready"
+    if "address" not in provider:
+        return "ready; sign-in not checked"
+    problem = key_problem(c["providers"], name)
+    found = None if problem else entry_exists(provider["key"])
+    return "refused: " + problem if problem else "ready, key %s there" % provider["key"] if found else \
+        "missing: key %s" % provider["key"] if found is False else "key %s not checked" % provider["key"]
+
+
 def signal_group(pid, number):
     """Whether a process of the group took the signal. A group of exited processes nobody has collected yet takes none: macOS
     answers it with EPERM, Linux takes it until they are collected."""
@@ -6717,7 +6879,7 @@ def cmd_view(a):
         return
 
 
-UNRECORDED = ("admit", "view")
+UNRECORDED = ("admit", "view", "models")
 
 
 def end_at_a_stop():
@@ -6842,6 +7004,12 @@ def main():
     q.add_argument("--actions", type=int, help="ceiling of browser actions (150 for milestone, 60 for a list)")
     q.add_argument("--minutes", type=float, help="ceiling of minutes (90 for milestone, 20 for a list)")
     q.set_defaults(fn=cmd_qa)
+    mo = sub.add_parser("models")
+    mo.add_argument("action", nargs="?", choices=("on", "off", "use"))
+    mo.add_argument("names", nargs="*", help="providers or models for on and off; role=model[:effort level] for use")
+    mo.add_argument("--size", choices=EFFORTS, help="the combination of one size only")
+    mo.add_argument("--reset", action="store_true", help="use: back to the defaults")
+    mo.set_defaults(fn=cmd_models)
     v = sub.add_parser("view")
     v.add_argument("projects", nargs="+", metavar="project")
     v.add_argument("--every", type=float, metavar="SECONDS", help="redraw the screen every that many seconds until Ctrl-C")

@@ -26,6 +26,14 @@ def read_token(entry=KEYCHAIN_SERVICE):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def entry_exists(entry):
+    """Whether the Keychain holds the entry, asked without its secret; None on Linux, where secret-tool cannot tell
+    without printing the secret."""
+    if not on_macos():
+        return None
+    return subprocess.run(KEYCHAIN_READ[:3] + [entry], capture_output=True, timeout=30).returncode == 0
+
+
 def write_token(new):
     """True when the store took the token and gives it back."""
     command, given = (["security", "-i"], "add-generic-password -U -a \"%s\" -s %s -w %s\n" % (

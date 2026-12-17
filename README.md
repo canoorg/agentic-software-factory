@@ -59,6 +59,20 @@ Worker: deepseek-v4-pro high. Acceptance: qwen3-coder. Review: opus high.
 
 Every Claude session, on `claude`, DeepSeek or a LiteLLM gateway alike, brings what belongs to the owner's installation and nothing that lies in a worktree. From the installation: the user's CLAUDE.md with what it imports (PRINCIPLES.md, RTK.md), his settings with their env and hooks, his agents and skills, the plugins of the repo's checklist with their skills, agents, hooks and MCP servers, and, for the worker alone, his own MCP servers (`mcpServers` at the top level of `~/.claude.json`, or of `$CLAUDE_CONFIG_DIR/.claude.json`, handed over as that path; the servers listed under a project there stay out). Acceptance, review and every other role that only judges get the servers of the repos and of the checklist plugins, not the owner's: by least privilege, as a session holds every permission. From each repo of the ticket, as its main branch held it when the run started: its CLAUDE.md, AGENTS.md and .claude/CLAUDE.md, its `.mcp.json` and the MCP file its contract names. The runner overrides on purpose: plugins and skills follow the checklists of the ticket's repos, the guard hook is added, the permission mode is the contract's, the claude.ai connectors stay off, the environment comes from an allow-list, and a session on a provider with an address gets the Anthropic keys, headers and cloud switches emptied. The servers of the repos and plugins and the rules reach the session as files of a folder of its own (mode 0700, the files 0600) outside the run folder, removed when the session ends, never on its command line. A name two sources define differently ends the start (exit 4), naming both sources. A server that does not start is left out and the session goes on. The guard sees only Bash: what a session does through an MCP tool is not checked, and what a server returns goes to the provider of that session like any other text it reads. An extra tool for every session goes into `~/.claude.json` (`claude mcp add --scope user`); one for a repo into the `.mcp.json` of that repo, through a ticket; one that comes with a plugin into the checklist's `plugins` in `agentic-run.defaults.json`.
 
+### Switching providers and models
+
+`ar models` lists every provider and model: on or off, the harness, the roles it may play, the price, and whether this machine has what it needs (CLI, image, sign-in volume, key); a key is looked up without its secret on macOS and is "not checked" on Linux, where `secret-tool` cannot tell without printing it. It starts no session and calls no provider.
+
+```text
+ar models off deepseek            # a provider takes its models; on gives each back as it was
+ar models on deepseek-flash
+ar models use worker=deepseek-v4-pro:high acceptance=deepseek-flash review=opus:high
+ar models use --size S acceptance=haiku
+ar models use --reset             # back to the defaults; with --size only that size
+```
+
+The switches and the combination stand in `~/.claude/agentic-run.local.json` (`off`, `use`), beside the owner's own providers and models there, written whole through a temporary file. The model of a role is the brief's, then the combination for the size of the ticket, then the one for all sizes, then the defaults; `ar start` prints the choice and its source as its first line, `Roles: …`. A model that is off, not listed or unable to play the role is refused, by `use` and by `ar start` before any session, with the command that changes it; nothing falls back to another model, `claude` included. Pi plays only the review; a QA session runs on a model of `claude`. A ticket session may not switch: the script refuses `models on|off|use` when it runs in one, and the guard refuses a command that names them or the local file.
+
 | Part | macOS | Linux |
 |---|---|---|
 | GitLab token | Keychain (`security`) | Secret Service (`secret-tool`, package `libsecret-tools`), entry `service GITLAB_TOKEN` |

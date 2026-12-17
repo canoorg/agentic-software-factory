@@ -1,3 +1,4 @@
+import argparse
 import http.server
 import json
 import os
@@ -159,7 +160,7 @@ class Roles(test_agentic_run.Start):
         with mock.patch.object(ar, "MAX_ROUNDS", 1):
             out, err, code = self.start("ok")
         self.assertEqual(code, 3, out + err)
-        self.assertEqual(out.splitlines()[0], "TICKET A-1: NOT PASSED (failed)")
+        self.assertEqual(out.splitlines()[1], "TICKET A-1: NOT PASSED (failed)")
         self.assertIn("- [major] built.txt:1 wrong", out)
         self.assertEqual(git(self.p, "log", "--format=%s", "main", "--", "built.txt"), "")
         self.assertNotIn("## Result", read(self.path))
@@ -262,10 +263,13 @@ sys.exit(1 if failed else 0)
 """
 SECURITY = r"""#!%s
 import json, os, sys
-keys = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys.json")))
+here = os.path.dirname(os.path.abspath(__file__))
+keys = json.load(open(os.path.join(here, "keys.json")))
+with open(os.path.join(here, "security.log"), "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
 if sys.argv[1:4] != ["find-generic-password", "-s", sys.argv[3]] or sys.argv[3] not in keys:
     sys.exit(44)
-print(keys[sys.argv[3]])
+print(keys[sys.argv[3]] if "-w" in sys.argv else 'keychain: "login.keychain-db"\nclass: "genp"')
 """ % sys.executable
 CANARIES = {"DEEPSEEK_API_KEY": "canary-deepseek-5d1e", "LITELLM_API_KEY": "canary-litellm-9b2c"}
 FLASH_PRICE = {"input": 0.30, "cache_write": 0.30, "cache_read": 0.006, "output": 1.20}
@@ -537,6 +541,91 @@ class Routes(test_agentic_run.Start):
                                            "deepseek-flash"))
 
 
+class Switches(Routes):
+    """The owner's switches and combination in the local file, as `ar models` writes them and `ar start` reads them."""
+
+    def models(self, action=None, *names, size=None, reset=False):
+        with mock.patch.dict(os.environ, PATH=self.path_env):
+            os.environ.pop("AGENTIC_RUN_ID", None)
+            return run(ar.cmd_models, argparse.Namespace(action=action, names=list(names), size=size, reset=reset))
+
+    def local(self):
+        return json.loads(read(os.path.join(self.installation, "agentic-run.local.json")))
+
+    def test_ar_models_lists_without_a_secret_and_a_switched_provider_takes_its_models_and_gives_them_back(self):
+        self.providers("https://api.deepseek.com/anthropic", **{
+            "deepseek-pro": {"provider": "deepseek", "usd_per_million_tokens": FLASH_PRICE}})
+        self.keys({"DEEPSEEK_API_KEY": CANARIES["DEEPSEEK_API_KEY"]})
+        tracked, owner = read(self.defaults), self.local()
+        out, err, code = self.models()
+        self.assertEqual(code, None, out + err)
+        lines = out.splitlines()
+        for line in ("claude: on, Claude Code", "  ready; sign-in not checked", "  haiku: on",
+                     "    roles worker, acceptance, review, qa", "deepseek: on, Claude Code",
+                     "  https://api.deepseek.com/anthropic", "  ready, key DEEPSEEK_API_KEY there", "  deepseek-flash: on",
+                     "    roles worker, acceptance, review", "    USD/Mtok in 0.3 out 1.2, cache 0.006",
+                     "  missing: key LITELLM_API_KEY"):
+            self.assertIn(line, lines)
+        self.assertLessEqual(max(map(len, lines)), 48)
+        calls = [json.loads(line) for line in read(os.path.join(self.root, "bin", "security.log")).splitlines()]
+        self.assertEqual(sorted(calls), [["find-generic-password", "-s", "DEEPSEEK_API_KEY"],
+                                         ["find-generic-password", "-s", "LITELLM_API_KEY"]])
+        self.assertNotIn(CANARIES["DEEPSEEK_API_KEY"], out + err)
+        self.models("off", "deepseek-flash")
+        out, err, code = self.models("off", "deepseek")
+        self.assertIn("  deepseek-pro: off with deepseek", out.splitlines())
+        out, err, code = self.models("on", "deepseek")
+        self.assertEqual([line for line in out.splitlines() if line.startswith("  deepseek-")],
+                         ["  deepseek-flash: off", "  deepseek-pro: on"])
+        self.assertEqual(self.local(), dict(owner, off=["deepseek-flash"]))
+        self.assertEqual(read(self.defaults), tracked)
+        with mock.patch.dict(os.environ, AGENTIC_RUN_ID="A-1"):
+            _, err, code = run(ar.cmd_models, argparse.Namespace(action="on", names=["deepseek-flash"], size=None,
+                                                                 reset=False))
+        self.assertEqual((code, self.local()["off"]), (4, ["deepseek-flash"]), err)
+        write(os.path.join(self.installation, "agentic-run.local.json"), "{")
+        for command in (self.models, lambda: self.start("ok")):
+            out, err, code = command()
+            self.assertEqual(code, 4, out + err)
+            self.assertIn("Local file %s cannot be read: Expecting" % os.path.join(self.installation, "agentic-run.local.json"),
+                          err)
+        self.assertEqual(self.rows("sessions.jsonl"), [])
+
+    def test_the_brief_goes_before_the_combination_and_a_model_off_or_unable_is_refused_without_a_fallback(self):
+        self.providers(self.deepseek.address, {"pi": {"cli": "docker"}}, **{"gpt-6.3-astra": {"provider": "pi"}})
+        Path(write(os.path.join(self.root, "bin", "docker"), "#!/bin/sh\nexit 1\n")).chmod(0o755)
+        before = self.local()
+        _, err, code = self.models("use", "worker=gpt-6.3-astra")
+        self.assertEqual(code, 4)
+        self.assertIn("Model 'gpt-6.3-astra': Pi runs only the review, not the worker (ADR-051)", err)
+        self.assertEqual(self.local(), before)
+        self.models("use", "review=coder")
+        self.models("use", "acceptance=deepseek-flash:high", size="S")
+        self.brief("Worker: sonnet.")
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines()[0], "Roles: worker sonnet (the brief); acceptance deepseek-flash high (the "
+                                              "combination for size S); review coder (the combination for all sizes)")
+        self.assertEqual([(s["role"], s["provider"], s["model"]) for s in self.rows("sessions.jsonl")],
+                         [("worker", "claude", "sonnet"), ("acceptance", "deepseek", "deepseek-flash"),
+                          ("review", "litellm", "coder")])
+        out, _, _ = self.models("off", "coder")
+        self.assertIn("  review coder: refused, Model 'coder' is off: ar models on coder", out.splitlines())
+        self.run_dir = os.path.join(self.p, ".agentic-run", "A-2")
+        out, err, code = self.start("ok", ticket="A-2")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("Model 'coder' is off: ar models on coder; the review comes from the combination for all sizes "
+                      "(ar models use review=<model>, or --reset)", err)
+        self.models("use", reset=True)
+        self.models("off", "claude")
+        out, err, code = self.start("ok", ticket="A-2")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("Model 'sonnet' is off with its provider claude: ar models on claude; the worker comes from the "
+                      "defaults", err)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
+        self.assertIn("a QA session is not routed", ar.role_problem(ar.load_contract(self.p), "qa", "deepseek-flash")[0])
+
+
 class KeyReader(test_agentic_run.Case):
     """The reader Claude Code runs as apiKeyHelper prints the key of a provider of its own installation and nothing else."""
 
@@ -558,7 +647,7 @@ class KeyReader(test_agentic_run.Case):
 
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution, Routes, KeyReader) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution, Routes, Switches, KeyReader) for name in vars(case)
                               if name.startswith("test_"))
 
 
