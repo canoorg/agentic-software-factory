@@ -222,10 +222,11 @@ def pi_skip_reason():
         return "no docker command"
     if docker("info").returncode:
         return "no Docker daemon"
-    if docker("image", "inspect", pi_harness.image()).returncode:
-        return "image %s is not there: docker build -t %s %s" % (pi_harness.image(), pi_harness.image(), pi_harness.FILES)
-    if docker("image", "inspect", FAKE_IMAGE).returncode:
-        return "image %s is not there: docker pull %s" % (FAKE_IMAGE, FAKE_IMAGE)
+    for image, made_by in ((pi_harness.image(), "docker build -t %s %s" % (pi_harness.image(), pi_harness.FILES)),
+                           (FAKE_IMAGE, "docker pull " + FAKE_IMAGE)):
+        looked_up = docker("image", "inspect", image)
+        if looked_up.returncode:
+            return "%s; where the image is missing: %s" % (looked_up.stderr.strip(), made_by)
     return ""
 
 
