@@ -1725,8 +1725,8 @@ class Sessions:
         effective = effective_model(sess, requested)
         if effective and requested and not sess.get("is_error") and not names_model(requested, effective):
             proc.tr_substituted = True
-            sess = dict(sess, is_error=True, result="%s: the brief names %s for the %s, %s reported %s as the model of "
-                        "the session; it does not count" % (SUBSTITUTED, requested, role, provider, effective))
+            sess = dict(sess, is_error=True, result="model substituted: the brief names %s for the %s, %s reported %s as the "
+                        "model of the session; it does not count" % (requested, role, provider, effective))
         use = sess.get("usage") or {}
         entry = {"role": role, "round": round_no, "model": getattr(proc, "tr_model", None),
                  "start": datetime.datetime.fromtimestamp(getattr(proc, "tr_start", time.time())).isoformat(timespec="seconds"),
@@ -1739,6 +1739,8 @@ class Sessions:
                  "message": " ".join(str(sess.get("result", "")).split())[:300] if sess.get("is_error") else "",
                  "tokens": {k: use.get(k) for k in TOKEN_KEYS}}
         entry.update(more or {})
+        if role == "worker" and getattr(proc, "tr_substituted", False):
+            entry["before"] = proc.tr_before
         if role == "review" and getattr(proc, "tr_file", None):
             entry.update(review_findings(proc, self.cfg))
         if self.recheck:
@@ -1860,16 +1862,15 @@ def align_with_main(wt, main):
     return int(git(wt, "rev-list", "--count", "HEAD.." + main))
 
 
-SUBSTITUTED = "model substituted"
-
-
 def take_back_owed(tid, run, wt_repos):
-    """take_back for a worker session of an earlier start that does not count, when that start ended before it was done."""
-    workers = [r for r in session_rows(run) if r.get("role") == "worker"]
-    before = (load_json(os.path.join(run, "status.json")) or {}).get("before_worker")
-    if not before or not workers or not str(workers[-1].get("message")).startswith(SUBSTITUTED):
+    """take_back for the last worker session of the ticket when it does not count and none was done for it yet: by the start
+    that ran it, or by the next one when that start was stopped before. `taken_back` in status.json names its line."""
+    row = ([{}] + [r for r in session_rows(run) if r.get("role") == "worker"])[-1]
+    if "before" not in row or row["id"] == (load_json(os.path.join(run, "status.json")) or {}).get("taken_back"):
         return []
-    return take_back(tid, run, wt_repos, before)
+    lines = take_back(tid, run, wt_repos, row["before"])
+    amend_status(run, taken_back=row["id"])
+    return lines
 
 
 def take_back(tid, run, wt_repos, before):
@@ -1882,7 +1883,7 @@ def take_back(tid, run, wt_repos, before):
         with contextlib.suppress(FileNotFoundError):
             os.remove(os.path.join(run, name))
     lines, branch = [], ticket_branch(tid)
-    for name, cfg, wt in wt_repos:
+    for name, cfg, wt in [repo for repo in wt_repos if repo[0] in before]:
         if git(wt, "rev-parse", "--abbrev-ref", "HEAD") != branch:
             die("What the worker session left in %s is not taken back: %s is not on %s; check that branch out there, then start "
                 "again" % (name, wt, branch), 4, "worktree", [name])
@@ -1904,7 +1905,6 @@ def take_back(tid, run, wt_repos, before):
         if failed:
             die("What the worker session left in %s is not taken back: %s" % (name, failed), 4, "worktree", [name])
         lines.append("%s: what the session left is kept as %s, the ticket branch %s" % (name, ref, how))
-    amend_status(run, before_worker=None)
     return lines
 
 
@@ -2628,11 +2628,11 @@ def start_ticket(a, ctx):
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
         before = {name: git(path, "rev-parse", "HEAD") for name, _, path in wt_repos}
-        amend_status(run, before_worker=before)
         proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
+        proc.tr_before = before
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if getattr(proc, "tr_substituted", False):
-            taken = take_back(t["id"], run, wt_repos, before)
+            taken = take_back_owed(t["id"], run, wt_repos)
             for line in taken:
                 print(line, flush=True)
             aborted = "; ".join([aborted] + taken)

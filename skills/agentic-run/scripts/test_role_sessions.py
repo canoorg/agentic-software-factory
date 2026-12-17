@@ -104,6 +104,9 @@ class Roles(test_agentic_run.Start):
         self.assertEqual(git(self.p, "show", dropped + ":left.txt"), "left uncommitted")
         self.assertEqual(git(self.p, "show", dropped + ":built.txt"), "x")
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "result.json")))
+        write(os.path.join(worktree, "honest.txt"), "of a later session that was killed before its line")
+        self.assertEqual(ar.take_back_owed("A-1", self.run_dir, [("app", {}, worktree)]), [])
+        os.remove(os.path.join(worktree, "honest.txt"))
         out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
         self.assertEqual(code, 0, out + err)
         judged = json.loads(read(os.path.join(self.run_dir, "status.json")))["judged"]["app"]
