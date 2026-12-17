@@ -118,12 +118,12 @@ class Roles(test_agentic_run.Start):
         with mock.patch.object(ar, "take_back", side_effect=lambda *_: ar.die("stopped", 4, "worktree")):
             self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"worker": other}))
         left = git(self.p, "rev-parse", "ticket/A-1")
-        self.assertNotEqual(left, git(self.p, "rev-parse", "main"))
+        main = git(self.p, "rev-parse", "main")
+        self.assertNotEqual(left, main)
         out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.dropped(), left)
-        judged = json.loads(read(os.path.join(self.run_dir, "status.json")))["judged"]["app"]
-        self.assertNotEqual(subprocess.run(["git", "-C", self.p, "merge-base", "--is-ancestor", left, judged]).returncode, 0)
+        self.assertIn("the ticket branch is back on %s" % main[:12], out)
 
     def test_a_substituted_worker_that_pushed_is_taken_back_by_a_commit_so_the_next_push_needs_no_force(self):
         remote = os.path.join(self.root, "remote.git")

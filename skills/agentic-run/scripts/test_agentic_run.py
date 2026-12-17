@@ -2155,7 +2155,8 @@ class Start(Case):
         self.assertIn("worker of round 1 ended without a result, killed by signal 9; its last output is in died-worker-r1.txt", out)
         self.assertIn("turns 2, 0 min, $0.50 recorded, some cost not reported", out)
         died = read(os.path.join(self.run_dir, "died-worker-r1.txt"))
-        self.assertEqual(self.records("sessions.jsonl", "A-1")[0]["tokens"], dict.fromkeys(ar.TOKEN_KEYS))
+        self.assertEqual([r["tokens"] for r in self.records("A-1", "sessions.jsonl") if r["role"] == "worker"],
+                         [dict.fromkeys(ar.TOKEN_KEYS)])
         self.assertIn("the last line it wrote", died)
         self.assertIn("out of memory", died)
 
@@ -9951,6 +9952,7 @@ class Admission(Case):
             self.ticket("Z-%d" % n, result_line(date=TODAY))
             write(os.path.join(self.p, ".agentic-run", "Z-%d" % n, "sessions.jsonl"), json.dumps(
                 {"role": "worker", "round": 1, "effort": "high", "start": at("01:00"), "end": at("02:00"), "usd": None}) + "\n")
+            self.status("Z-%d" % n, status="done", pipelines=[{"repo": "app", "id": n, "status": "success"}])
         write(os.path.join(self.p, ".agentic-run", "starts.jsonl"), "".join(json.dumps(
             {"id": "z-%d" % n, "time": at("0%d:00" % n), "ticket": "Z-%d" % n, "outcome": "started", "cause": "passed",
              "named": [], "version": COUNTED}) + "\n" for n in range(1, 7)))
