@@ -1862,15 +1862,17 @@ def align_with_main(wt, main):
     return int(git(wt, "rev-list", "--count", "HEAD.." + main))
 
 
+def last_worker_row(run):
+    return ([{}] + [r for r in session_rows(run) if r.get("role") == "worker"])[-1]
+
+
 def take_back_owed(tid, run, wt_repos):
-    """take_back for the last worker session of the ticket when it does not count and none was done for it yet: by the start
-    that ran it, or by the next one when that start was stopped before. `taken_back` in status.json names its line."""
-    row = ([{}] + [r for r in session_rows(run) if r.get("role") == "worker"])[-1]
+    """take_back for the last worker session of an earlier start when it does not count and that start was stopped before it
+    took it back."""
+    row = last_worker_row(run)
     if "before" not in row or row["id"] == (load_json(os.path.join(run, "status.json")) or {}).get("taken_back"):
         return []
-    lines = take_back(tid, run, wt_repos, row["before"])
-    amend_status(run, taken_back=row["id"])
-    return lines
+    return take_back(tid, run, wt_repos, row["before"])
 
 
 def take_back(tid, run, wt_repos, before):
@@ -1878,7 +1880,7 @@ def take_back(tid, run, wt_repos, before):
     not, is taken back to the commit each worktree had before it (`before`). All of it is kept in this clone alone, under
     refs/agentic-run/dropped/<ID>/<repo>-<commit>. Where the ticket branch moved and the repo has `push_url`, so the session
     may have pushed it, a commit on top restores the tree and the next push needs no force; elsewhere the branch moves back.
-    One line per repo that changed."""
+    One line per repo that changed. `taken_back` in status.json then names the row of the session, so it is done once."""
     for name in ("result.json", "state.md"):
         with contextlib.suppress(FileNotFoundError):
             os.remove(os.path.join(run, name))
@@ -1905,6 +1907,7 @@ def take_back(tid, run, wt_repos, before):
         if failed:
             die("What the worker session left in %s is not taken back: %s" % (name, failed), 4, "worktree", [name])
         lines.append("%s: what the session left is kept as %s, the ticket branch %s" % (name, ref, how))
+    amend_status(run, taken_back=last_worker_row(run).get("id"))
     return lines
 
 
@@ -2632,7 +2635,7 @@ def start_ticket(a, ctx):
         proc.tr_before = before
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if getattr(proc, "tr_substituted", False):
-            taken = take_back_owed(t["id"], run, wt_repos)
+            taken = take_back(t["id"], run, wt_repos, before)
             for line in taken:
                 print(line, flush=True)
             aborted = "; ".join([aborted] + taken)
