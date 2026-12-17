@@ -184,9 +184,11 @@ class Case(unittest.TestCase):
         self.p = os.path.join(self.root, "proj")
         os.makedirs(self.p)
         self.defaults = os.path.join(self.root, "defaults.json")
-        patch = mock.patch.object(ar, "DEFAULTS", self.defaults)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(ar, "DEFAULTS", self.defaults), mock.patch.object(ar, "HOME", os.path.join(self.root, "home")),
+                      mock.patch.dict(os.environ)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
 
     def contract(self, **over):
         c = {"tickets": "docs/epics", "decisions": "docs/workflow/decisions.md",

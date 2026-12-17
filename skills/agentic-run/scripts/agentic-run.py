@@ -1811,6 +1811,20 @@ def project_rules(folders, main):
     return "\n\n".join("# Rules of %s, main branch\n\n%s" % (where, text) for text, where in texts.items())
 
 
+def repo_servers(project, cfgs, folders, main):
+    """The MCP servers of every repo of the ticket as its main branch holds them when the run starts: the `.mcp.json` at
+    its root and the file the contract names for it, read from the project's main branch."""
+    servers = {}
+    for cfg, folder in zip(cfgs, folders):
+        for where, path in ((folder, ".mcp.json"), (project, cfg.get("mcp"))):
+            text = committed_text(where, main_commit(where, main) or "", path) if path else None
+            if path and path != ".mcp.json" and text is None:
+                die("The MCP file %s of the contract is not on the main branch %s" % (path, main), 4)
+            found = result_of(text or "{}")
+            servers.update(found.get("mcpServers", {}) if isinstance(found, dict) else {})
+    return servers
+
+
 def plugin_servers(plugins):
     """The MCP servers of the plugins a session's checklists enable, from the version Claude Code installed
     (plugins/installed_plugins.json), named as Claude Code names a plugin's server, ${CLAUDE_PLUGIN_ROOT} replaced by the
@@ -1851,13 +1865,12 @@ class Sessions:
         self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
         self.env = session_environment(os.environ)
         main = c.get("main_branch", "main")
-        self.rules = project_rules([project] + [os.path.normpath(os.path.join(project, cfg.get("path", "."))) for cfg in cfgs],
-                                   main)
-        contract = {}
-        if self.cfg.get("mcp"):
-            contract = result_of(committed_text(project, main_commit(project, main) or "", self.cfg["mcp"]) or "") or die(
-                "The MCP file %s of the contract is not a JSON file on the main branch %s" % (self.cfg["mcp"], main), 4)
-        self.mcp = dict(contract.get("mcpServers", {}), **plugin_servers({p for cfg in cfgs for p in cfg.get("plugins", [])}))
+        folders = [os.path.normpath(os.path.join(project, cfg.get("path", "."))) for cfg in cfgs]
+        self.rules = project_rules([project] + folders, main)
+        self.mcp = dict(repo_servers(project, cfgs, folders, main),
+                        **plugin_servers({p for cfg in cfgs for p in cfg.get("plugins", [])}))
+        config = os.path.join(self.env.get("CLAUDE_CONFIG_DIR") or HOME, ".claude.json")
+        self.user_mcp = config if "mcpServers" in (load_json(config) or {}) else None
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)
@@ -1875,8 +1888,8 @@ class Sessions:
             with open(rules, "w", encoding="utf-8") as f:
                 f.write(self.rules)
             cmd += ["--append-system-prompt-file", rules]
-        if self.mcp:
-            cmd += ["--mcp-config", json.dumps({"mcpServers": self.mcp})]
+        cmd += ["--mcp-config"] + ([json.dumps({"mcpServers": self.mcp})] if self.mcp else []) + (
+            [self.user_mcp] if self.user_mcp else []) if self.mcp or self.user_mcp else []
         if self.cwd != self.project:
             cmd += ["--add-dir", self.project]
         cmd += list(extra)

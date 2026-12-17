@@ -55,6 +55,10 @@ A LiteLLM gateway has no fixed address or models: name them in `~/.claude/agenti
 Worker: deepseek-v4-pro high. Acceptance: qwen3-coder. Review: opus high.
 ```
 
+### What a session brings along
+
+Every Claude session, on `claude`, DeepSeek or a LiteLLM gateway alike, brings what belongs to the owner's installation and nothing that lies in a worktree. From the installation: the user's CLAUDE.md with what it imports (PRINCIPLES.md, RTK.md), his settings with their env and hooks, his agents and skills, the plugins of the repo's checklist with their skills, agents, hooks and MCP servers, and his own MCP servers (`mcpServers` at the top level of `~/.claude.json`, or of `$CLAUDE_CONFIG_DIR/.claude.json`, handed over as that path; the servers listed under a project there stay out). From each repo of the ticket, as its main branch held it when the run started: its CLAUDE.md, AGENTS.md and .claude/CLAUDE.md, its `.mcp.json` and the MCP file its contract names. The runner overrides on purpose: plugins and skills follow the checklists of the ticket's repos, the guard hook is added, the permission mode is the contract's, the claude.ai connectors stay off, the environment comes from an allow-list, and a session on a provider with an address gets the Anthropic keys, headers and cloud switches emptied. A server that does not start is left out and the session goes on. An extra tool for every session goes into `~/.claude.json` (`claude mcp add --scope user`); one for a repo into the `.mcp.json` of that repo, through a ticket; one that comes with a plugin into the checklist's `plugins` in `agentic-run.defaults.json`.
+
 | Part | macOS | Linux |
 |---|---|---|
 | GitLab token | Keychain (`security`) | Secret Service (`secret-tool`, package `libsecret-tools`), entry `service GITLAB_TOKEN` |
@@ -173,7 +177,7 @@ Run `sh skills/agentic-run/scripts/test-as-runner.sh` before a merge: it runs th
 
 - **The push wrapper is no sandbox.** A Claude session can set the `AGENTIC_RUN_*` variables itself and can commit on the main branch, so `agentic-push-ticket.py` narrows what an honest mistake or an injected instruction can do and stops no more than that.
 - **The guard stops accidents, not a determined bypass.** It matches patterns on the text of a command. `bash -c`, a script, a Makefile or an alias can still hide one. A Claude session has nothing beneath it: give risky tickets `mode: owner`, and workers no cloud credentials.
-- **Claude sessions load no MCP server but the contract's and those of the plugins a repo's checklist enables.** They start with `--strict-mcp-config`; the runner passes the `.mcp.json` of each such plugin from its installed folder, `${CLAUDE_PLUGIN_ROOT}` replaced. Servers a plugin declares only in its `plugin.json`, and those of the user configuration, do not reach a session.
+- **What a Claude session gets of a worktree: nothing.** Its CLAUDE.md, settings, hooks, agents, skills and `.mcp.json` are never read; see "What a session brings along".
 
 ## A second harness
 
