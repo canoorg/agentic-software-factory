@@ -22,7 +22,7 @@ The tests and a secret scan of the whole history (gitleaks, allow file `.gitleak
 
 ## Providers
 
-There is one installation, `~/.claude`. Which provider runs a role follows from the model the brief of the ticket names; the models and their providers are listed in `agentic-run.defaults.json`, and the script launches sessions of the provider `claude` for every role and of `pi` for the review (see "A second harness" below).
+There is one installation, `~/.claude`. Which provider runs a role follows from the model the brief of the ticket names; the models and their providers are listed in `agentic-run.defaults.json` and in `agentic-run.local.json` beside it, and the script launches sessions of the provider `claude` and of a provider with an address (below) for every role, and of `pi` for the review (see "A second harness" below).
 
 ```text
 Worker: sonnet medium. Acceptance: haiku. Review: opus high.
@@ -31,6 +31,29 @@ Worker: sonnet medium. Acceptance: haiku. Review: opus high.
 Every session row of `sessions.jsonl` names its `provider` and its `effective` model, the main one the CLI reports; a session whose effective model is not the one the brief names ends the run, and nothing is merged. A cost the CLI did not report is named "not reported", never zero.
 
 Offline proofs, without a model call: `test_role_sessions.py` runs whole tickets with a fake CLI that plays each role and first plants a forbidden command through the hook the runner configured. What it shows is the runner, its records and its gate, never a live route: the fake reports the model `resolved-<name>`, which no provider uses. A live route is a run whose own record names the model the brief named; another alias or model of the same provider is the same route.
+
+### DeepSeek and a LiteLLM gateway
+
+A provider entry with `address` and `key` runs its models in Claude Code like `claude`, for every role (ADR-054). The runner gives such a session, in `--settings` alone, the address, its own model for every alias Claude Code may ask beside it (`ANTHROPIC_DEFAULT_OPUS_MODEL`, `_SONNET_`, `_HAIKU_`, `_FABLE_`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`), so no helper model or subagent asks another one, and an `apiKeyHelper` that reads the key from the entry `key` of the Keychain or the Secret Service whenever Claude Code needs it: the key stands in no argument, variable, record or settings file of the run. A session of `claude` gets none of this. Refused before any session: a model whose name begins with `claude` or is an alias of Claude Code (DeepSeek maps such a name in silence), an address without TLS that is not this machine, a model without `usd_per_million_tokens` (`input`, `cache_write`, `cache_read`, `output`; DeepSeek at its peak price), a key that cannot be read. The cost of a session is the tokens of its `modelUsage` at that price, never the number Claude Code makes up for a model it has no price for. Such a session prints `stream-json`, whose answers name the model the provider used; another model than the session's ends the run like a substituted one.
+
+Add the DeepSeek key once; the command prompts for it:
+
+- macOS: `security add-generic-password -a "$USER" -s DEEPSEEK_API_KEY -w`
+- Linux: `secret-tool store --label=DEEPSEEK_API_KEY service DEEPSEEK_API_KEY`
+
+A LiteLLM gateway has no fixed address or models: name them in `~/.claude/agentic-run.local.json`, which Git ignores and an update keeps. Its `providers` and `models` join those of the defaults file by name, and a name there wins. Store the key as above, under the name given in `key`. The gateway answers `POST /v1/messages` in the Anthropic format and names in each answer the model asked; a fallback to another model ends the run.
+
+```json
+{
+  "providers": {"litellm": {"cli": "claude", "address": "https://litellm.example.net", "key": "LITELLM_API_KEY"}},
+  "models": {"qwen3-coder": {"provider": "litellm", "cost": 2, "for": "implementation on an open model",
+                             "usd_per_million_tokens": {"input": 0.4, "cache_write": 0.4, "cache_read": 0.04, "output": 1.6}}}
+}
+```
+
+```text
+Worker: deepseek-v4-pro high. Acceptance: qwen3-coder. Review: opus high.
+```
 
 | Part | macOS | Linux |
 |---|---|---|
@@ -115,7 +138,7 @@ GitLab is the source of truth of this repo: `https://gitlab.com/canoorg/agentic-
 
 ## Machine-local, never in the repo
 
-The `.gitignore` is a whitelist: a file is tracked only when it names it. Everything else Claude Code keeps in `~/.claude` stays local: `settings.json` and `settings.local.json`, transcripts and memory (`projects/`), `sessions/`, `history.jsonl`, `plugins/`, `cache/`, `scheduled-tasks/`, the logs of the scripts (`state/`), and third-party skills and agents. The GitLab token lives only in the Keychain or the Secret Service.
+The `.gitignore` is a whitelist: a file is tracked only when it names it. Everything else Claude Code keeps in `~/.claude` stays local: `settings.json` and `settings.local.json`, `agentic-run.local.json`, transcripts and memory (`projects/`), `sessions/`, `history.jsonl`, `plugins/`, `cache/`, `scheduled-tasks/`, the logs of the scripts (`state/`), and third-party skills and agents. The GitLab token lives only in the Keychain or the Secret Service.
 
 ## Configuration
 
