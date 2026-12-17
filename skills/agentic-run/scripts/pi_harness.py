@@ -1,15 +1,18 @@
 """A session of Pi (earendil-works/pi, MIT) in a container: the second harness beside Claude Code (ADR-051).
 
 The agent container reads the paths it is given, read-only, writes only a copy of the run folder and its own /tmp, and holds
-a placeholder sign-in that is worth nothing. Its one way out is the provider container beside it on an internal network,
-which alone holds the sign-in from the volume SIGNIN, renews it with Pi's own code, and passes the one request of the model,
-POST /backend-api/codex/responses, to UPSTREAM with the real token. Pi loads nothing of a worktree: no context file,
+a placeholder sign-in whose one value is a key made for the session. Its one way out is the provider container beside it on
+an internal network, which alone holds the sign-in from the volume SIGNIN, renews it with Pi's own code, listens only on
+that network, answers only requests with the key, and passes the one request of the model, POST
+/backend-api/codex/responses, to UPSTREAM with the real token over an egress network no other container shares. Pi loads nothing of a worktree: no context file,
 extension, skill, prompt, theme, MCP server, setting or approval."""
 import atexit
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 
@@ -79,6 +82,22 @@ def tmpfs(user):
     return ["--tmpfs", "/tmp:mode=0700,uid=%s,gid=%s" % (uid, gid)]
 
 
+def placeholder(key):
+    """The sign-in of the agent container: a token of the shape Pi reads whose last part is the key of the session."""
+    part = lambda data: base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    access = part({"alg": "none"}) + "." + part({"https://api.openai.com/auth": {"chatgpt_account_id": "placeholder"},
+                                                  "exp": 4102444800}) + "." + key
+    return json.dumps({PROVIDER: {"type": "oauth", "access": access, "refresh": "placeholder", "expires": 4102444800000,
+                                  "accountId": "placeholder"}})
+
+
+def write_readable(path, text):
+    """A file the image user of a container reads through its bind mount; its folder keeps other users of the machine out."""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(path, 0o644)
+
+
 class Session(subprocess.Popen):
     """The attached agent container of one session. Its end takes the provider container, the network and the copy of the run
     folder with it, moves the verdict the session wrote into the run folder if it is a plain file without token material,
@@ -87,21 +106,30 @@ class Session(subprocess.Popen):
 
     def __init__(self, name, run, verdict, reads, cwd, model, effort, role_text, prompt):
         self.name, self.run, self.verdict, self.model = name, run, verdict, model
-        self.provider, self.network, self.copy = name + "-provider", name + "-net", os.path.join(run, name)
+        self.provider, self.network, self.egress = name + "-provider", name + "-net", name + "-out"
+        self.copy, self.keys = os.path.join(run, name), os.path.join(run, name + "-keys")
         self.end()
         atexit.register(self.end)
         os.makedirs(self.copy)
         for entry in os.scandir(run):
             if entry.is_file(follow_symlinks=False):
                 shutil.copy2(entry.path, self.copy)
+        os.makedirs(self.keys, mode=0o700)
+        key = secrets.token_urlsafe(32)
+        write_readable(os.path.join(self.keys, "key"), key)
+        write_readable(os.path.join(self.keys, "auth.json"), placeholder(key))
         docker_checked("network", "create", "--internal", self.network)
-        docker_checked("run", "-d", "--rm", "--name", self.provider, *LOCKED, *PROVIDER_LIMITS, "--user", IMAGE_USER,
-                       *tmpfs(IMAGE_USER), "--mount", "type=volume,src=%s,dst=/signin" % SIGNIN, "--entrypoint", "node",
-                       image(), "/opt/pi/provider_proxy.mjs", UPSTREAM, str(SECONDS + DOCKER_SECONDS))
+        docker_checked("network", "create", self.egress)
+        docker_checked("create", "--rm", "--name", self.provider, "--network", self.egress, *LOCKED, *PROVIDER_LIMITS,
+                       "--user", IMAGE_USER, *tmpfs(IMAGE_USER), "--mount", "type=volume,src=%s,dst=/signin" % SIGNIN,
+                       *bind(os.path.join(self.keys, "key"), "/session-key", "readonly"), "--entrypoint", "node", image(),
+                       "/opt/pi/provider_proxy.mjs", UPSTREAM, PROVIDER_ALIAS, str(SECONDS + DOCKER_SECONDS))
         docker_checked("network", "connect", "--alias", PROVIDER_ALIAS, self.network, self.provider)
+        docker_checked("start", self.provider)
         user = "%d:%d" % (os.getuid(), os.getgid())
         argv = ["docker", "run", "--rm", "--name", name, "--network", self.network, *LOCKED, *LIMITS, "--user", user,
-                *tmpfs(user), "-e", "AGENTIC_PI_SECONDS=%d" % SECONDS]
+                *tmpfs(user), "-e", "AGENTIC_PI_SECONDS=%d" % SECONDS,
+                *bind(os.path.join(self.keys, "auth.json"), "/opt/pi-agent/auth.json", "readonly")]
         for path in reads:
             argv += bind(path, path, "readonly")
         argv += bind(self.copy, run) + ["-w", cwd, image(), "-p", "--mode", "json", *SWITCHED_OFF,
@@ -120,13 +148,14 @@ class Session(subprocess.Popen):
 
     def end(self):
         atexit.unregister(self.end)
-        shutil.rmtree(self.copy, ignore_errors=True)
+        for folder in (self.copy, self.keys):
+            shutil.rmtree(folder, ignore_errors=True)
         self.remove()
 
     def remove(self):
-        """Removes the containers and the network of the name; the calls fail where they are gone already."""
+        """Removes the containers and the networks of the name; the calls fail where they are gone already."""
         docker("rm", "-f", self.name, self.provider)
-        docker("network", "rm", self.network)
+        docker("network", "rm", self.network, self.egress)
 
 
 def read_text(path):

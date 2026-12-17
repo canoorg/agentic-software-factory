@@ -9,6 +9,10 @@
     "claude": {
       "cli": "claude",
       "session": "claude -p <task> --agent <agent> --model <model> [--effort <level>]"
+    },
+    "pi": {
+      "cli": "docker",
+      "session": "docker run <agent container of pi_harness> -p --mode json --provider openai-codex --model <model> [--thinking <level>] -- <task>"
     }
   },
   "models": {
@@ -31,6 +35,11 @@
       "provider": "claude",
       "cost": 4,
       "for": "the hardest reasoning, and the step up after opus failed on the work itself"
+    },
+    "gpt-6.2-sol": {
+      "provider": "pi",
+      "cost": 3,
+      "for": "review on another model family than the worker: Pi in containers on the ChatGPT plan; ID read from Pi 1.10.0, not tried"
     }
   },
   "checklists": {
