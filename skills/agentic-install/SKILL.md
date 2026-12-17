@@ -154,9 +154,8 @@ esac
 
 Run and quote the summary line of each; any other result is a failed installation, reported with its output:
 
-1. `python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py` ends with `OK`.
-2. `python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py` and `python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py` each end with `OK`.
-3. Lint of an example project ends with `Lint: 0 problem(s)` and exit 0:
+1. `python3 ~/.claude/skills/agentic-run/scripts/run_tests.py` ends with `OK`.
+2. Lint of an example project ends with `Lint: 0 problem(s)` and exit 0:
 
 ```sh lint
 T=$(mktemp -d) && mkdir -p "$T/.claude" "$T/docs/epics/example" "$T/docs/workflow" \

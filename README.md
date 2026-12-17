@@ -36,7 +36,7 @@ Offline proofs, without a model call: `test_role_sessions.py` runs whole tickets
 |---|---|---|
 | GitLab token | Keychain (`security`) | Secret Service (`secret-tool`, package `libsecret-tools`), entry `service GITLAB_TOKEN` |
 | Failure notice | `osascript` | `notify-send`, where installed; the failure file is written in any case |
-| Weekly token rotation, if the owner wants it | a `launchd` job in `skills/agentic-run/launchd/` | a systemd user timer in `skills/agentic-run/systemd/`, the same command at the same times; a test compares them |
+| Weekly token rotation, if the owner wants it | a `launchd` job in `skills/agentic-run/launchd/` | a systemd user timer in `skills/agentic-run/systemd/`, the same command at the same times |
 
 ## Install
 
@@ -47,9 +47,9 @@ git clone <url of this repo> ~/agentic-software-factory
 cd ~/agentic-software-factory && claude
 ```
 
-Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skill checks the tools, places the repo at `~/.claude` (also when Claude Code already made that folder; it asks before it replaces a file that differs), names what is machine-local and ends with three proofs, which it quotes: both test suites end with `OK`, and the lint of an example project prints `Lint: 0 problem(s)` and `exit 0`. None of them needs Docker, GitLab or a token. Afterwards the first clone is no longer needed.
+Then tell Claude: `Read skills/agentic-install/SKILL.md and follow it.` The skill checks the tools, places the repo at `~/.claude` (also when Claude Code already made that folder; it asks before it replaces a file that differs), names what is machine-local and ends with two proofs, which it quotes: `run_tests.py` ends with `OK`, and the lint of an example project prints `Lint: 0 problem(s)` and `exit 0`. None of them needs Docker, GitLab or a token. Afterwards the first clone is no longer needed.
 
-The same document is the way to another machine: clone, check, token, schedules, proof, a first ticket of an example project, upgrade by fast-forward and rollback. Its shell blocks run on macOS and Linux, and `test_skill_inventory.py` walks all of them offline in an empty home on both systems, with a stand-in for the CLI and the token store.
+The same document is the way to another machine: clone, check, token, schedules, proof, a first ticket of an example project, upgrade by fast-forward and rollback. Its shell blocks run on macOS and Linux, and `test_install.py` walks all of them offline in an empty home on both systems, with a stand-in for the CLI and the token store.
 
 ## Skills and agents
 
@@ -135,13 +135,10 @@ The repos of one ticket merge in the order of the contract key `merge_order`. A 
 `test_role_sessions.py` covers what a role session records and what refuses it; CI runs it without model access. `test_factory_recovery.py` is a simulation on two disposable projects with fake sessions: a missing input holds its ticket in `admit` and `start` across a restart while the other project passes, one run continues after the repair, and `ar report --evidence` binds the result to both verdicts and refuses a swapped one.
 
 ```
-python3 ~/.claude/skills/agentic-run/scripts/test_agentic_run.py
-python3 ~/.claude/skills/agentic-run/scripts/test_role_sessions.py
-python3 ~/.claude/skills/agentic-run/scripts/test_factory_recovery.py
-python3 ~/.claude/skills/agentic-run/scripts/test_rotate_token.py
-python3 ~/.claude/skills/agentic-run/scripts/test_comments.py
-python3 ~/.claude/skills/agentic-run/scripts/test_skill_inventory.py
+python3 ~/.claude/skills/agentic-run/scripts/run_tests.py
 ```
+
+`run_tests.py` runs the six suites (`test_agentic_run.py`, `test_role_sessions.py`, `test_factory_recovery.py`, `test_rotate_token.py`, `test_install.py`, `test_comments.py`) in parallel processes, prints the whole output of every process with a failure and exits 1 then. A test stays only where it alone guards behaviour whose failure does damage: a wrong or early merge, a verdict that counts and must not, a forbidden command, a token that leaves, lost or pushed-by-mistake work, a crossed boundary, a run that cannot go on after a stop or a usage limit, an install that overwrites the owner's files. Wording and formats are not tested.
 
 The tests read `~/.claude/agentic-run.defaults.json`, so the repo must be checked out at `$HOME/.claude`.
 

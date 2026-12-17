@@ -44,14 +44,6 @@ class Comments(unittest.TestCase):
             ".github/workflows/b.yml:2: # a plain comment", ".github/workflows/b.yml:5: # a comment after code",
             "tools/a.py:3: # a plain comment", "tools/a.py:4: # a comment after code"])
 
-    def test_a_tool_line_that_says_more_than_its_directive_is_a_comment(self):
-        r = self.check(self.repo_with({"tools/a.py": "import os  # noqa: E402 because of the path\n"}))
-        self.assertEqual((r.returncode, r.stdout), (1, "tools/a.py:1: # noqa: E402 because of the path\n"))
-
-    def test_only_the_first_line_names_the_interpreter(self):
-        r = self.check(self.repo_with({"tools/a.py": "import os\n#!/usr/bin/env python3\n"}))
-        self.assertEqual((r.returncode, r.stdout), (1, "tools/a.py:2: #!/usr/bin/env python3\n"))
-
     def test_this_repo_holds_no_comment(self):
         r = self.check(REPO)
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)

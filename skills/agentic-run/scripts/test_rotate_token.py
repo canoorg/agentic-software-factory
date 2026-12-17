@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import shutil
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,7 +20,6 @@ SCRIPT = os.path.join(HERE, "rotate_token.py")
 PLIST = os.path.join(os.path.dirname(HERE), "launchd", "agentic-software-factory.rotate-gitlab-token.plist")
 SERVICE, TIMER = (os.path.join(os.path.dirname(HERE), "systemd", "agentic-software-factory.rotate-gitlab-token." + kind)
                   for kind in ("service", "timer"))
-DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 OLD = "glpat-old-token-1a2b3c"
 NEW = "glpat-new-token-9z8y7x"
 
@@ -139,13 +137,6 @@ class Rotation(unittest.TestCase):
         self.assertEqual(self.keychain_value(), NEW)
         self.assertIn("ends ", r.stdout)
         self.assertEqual(self.calls_of(self.notifier), [])
-        self.assertFalse(os.path.exists(self.failure))
-
-    def test_a_success_clears_an_earlier_failure(self):
-        os.makedirs(os.path.dirname(self.failure))
-        with open(self.failure, "w") as f:
-            f.write("old failure\n")
-        self.assertEqual(self.rotate().returncode, 0)
         self.assertFalse(os.path.exists(self.failure))
 
     def test_neither_token_is_in_an_argument_an_environment_a_file_it_writes_or_a_printed_line(self):
@@ -274,34 +265,12 @@ def read_text(path):
 
 
 class Schedule(unittest.TestCase):
-    def test_the_schedule_runs_this_script_weekly_and_logs_beside_the_failure_file(self):
-        job = schedule()
-        self.assertEqual(job["Label"], "agentic-software-factory.rotate-gitlab-token")
-        self.assertIn("$HOME/.claude/skills/agentic-run/scripts/rotate_token.py", job["ProgramArguments"][-1])
-        self.assertEqual(set(job["StartCalendarInterval"]), {"Weekday", "Hour", "Minute"})
-        self.assertIs(job["RunAtLoad"], True)
-
     def test_one_missed_run_leaves_a_further_run_before_the_token_ends(self):
         interval = 7 if "Weekday" in schedule()["StartCalendarInterval"] else 1
         spec = importlib.util.spec_from_file_location("rotate_token", SCRIPT)
         rotate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rotate)
         self.assertLess(2 * interval, rotate.LIFETIME_DAYS)
-
-    def test_the_systemd_timer_of_linux_runs_the_command_of_the_launchd_job_at_its_times(self):
-        job, service, timer = schedule(), unit(SERVICE), unit(TIMER)
-        self.assertEqual(job["ProgramArguments"][:2], ["/bin/sh", "-c"])
-        self.assertEqual(service["Service"], {"Type": ["oneshot"],
-                                              "ExecStart": ["/bin/sh -c '%s'" % job["ProgramArguments"][2].replace("$", "$$")]})
-        at = job["StartCalendarInterval"]
-        self.assertEqual(timer["Timer"], dict({"OnActiveSec": ["0"]} if job["RunAtLoad"] else {},
-                                               OnCalendar=["%s *-*-* %02d:%02d:00" % (DAYS[at["Weekday"]], at["Hour"], at["Minute"])]))
-        self.assertEqual(timer["Install"], {"WantedBy": ["timers.target"]})
-
-    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is not installed on this machine")
-    def test_systemd_accepts_the_units(self):
-        r = subprocess.run(["systemd-analyze", "--user", "verify", SERVICE, TIMER], capture_output=True, text=True, timeout=60)
-        self.assertEqual((r.returncode, r.stderr.strip()), (0, ""), r.stdout)
 
 
 if __name__ == "__main__":

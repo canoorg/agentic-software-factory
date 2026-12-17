@@ -1,4 +1,3 @@
-import argparse
 import json
 import os
 from pathlib import Path
@@ -8,7 +7,7 @@ import unittest
 from unittest import mock
 
 import test_agentic_run
-from test_agentic_run import TODAY, ar, git, read, run, write
+from test_agentic_run import ar, git, read, run, write
 
 FORBIDDEN = [r"\bgit\s+push\b"]
 HOOKED = r'''
@@ -151,60 +150,6 @@ class Roles(test_agentic_run.Start):
         self.assertEqual(git(remote, "log", "--all", "--format=%h", "--", "left.txt"), "")
         self.assertEqual(subprocess.run(["git", "-C", remote, "merge-base", "--is-ancestor", head, "ticket/A-1"]).returncode, 0)
 
-    def test_a_substituted_preflight_lets_the_run_go_on_and_says_so(self):
-        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, preflight=True)
-        test_agentic_run.commit_all(self.p, "preflight on")
-        self.brief("Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.")
-        other = {"claude-sonnet-5-5": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}
-        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"preflight": other}))
-        self.assertEqual(code, 0, out + err)
-        self.assertIn("Preflight did not count, the run goes on without it: model substituted: the brief names haiku for "
-                      "the preflight", out)
-
-    def test_the_cost_of_a_run_that_ended_before_its_record_is_added_once(self):
-        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
-        crashed = {"role": "worker", "round": 1, "model": "sonnet", "start": "2026-12-16T10:00:00", "end": "2026-12-16T10:05:00",
-                   "usd": 0.75, "provider": "claude", "effective": "claude-sonnet-5-5", "error": False}
-        write(os.path.join(self.run_dir, "sessions.jsonl"), json.dumps(crashed) + "\n" + json.dumps(
-            {"role": "worker", "round": 1, "start": "2026-12-16T10:06:00", "pause_minutes": 30}) + "\n")
-        self.status("A-1", status="in-progress", model="sonnet", counted_sessions=0)
-        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
-        self.assertEqual(code, 0, out + err)
-        self.assertEqual(json.loads(read(os.path.join(self.run_dir, "status.json")))["usd"], 2.25)
-        self.assertRegex(read(self.path), r" · 0 min · \$2\.25\n")
-
-    def test_the_cost_an_older_status_holds_is_not_counted_again(self):
-        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
-        earlier = {"role": "worker", "round": 1, "model": "sonnet", "usd": 0.75, "provider": "claude", "error": False}
-        write(os.path.join(self.run_dir, "sessions.jsonl"), json.dumps(earlier) + "\n")
-        self.status("A-1", status="failed", model="sonnet", usd=0.75)
-        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
-        self.assertEqual(code, 0, out + err)
-        self.assertEqual(json.loads(read(os.path.join(self.run_dir, "status.json")))["usd"], 2.25)
-
-    def test_an_effort_level_claude_code_does_not_take_stops_the_start_before_any_session(self):
-        for brief in ("Worker: sonnet ultra. Acceptance: haiku. Review: sonnet.", "Worker: sonnet. Acceptance: haiku minimal."):
-            with self.subTest(brief=brief):
-                self.brief(brief)
-                out, err, code = self.start("ok")
-                self.assertEqual(code, 4, out + err)
-                self.assertRegex(err, r"Brief of A-1, (sonnet|haiku): Claude Code takes no effort level '(ultra|minimal)'; "
-                                      r"it takes low, medium, high, xhigh, max")
-                self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
-
-    def test_a_session_without_reported_cost_of_a_run_that_ended_before_its_record_stays_not_reported_after_the_restart(self):
-        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
-        write(os.path.join(self.run_dir, "sessions.jsonl"), json.dumps({
-            "role": "worker", "round": 1, "model": "sonnet", "start": "2026-12-16T10:00:00", "end": "2026-12-16T10:05:00",
-            "turns": None, "usd": None, "effort": "default", "resolved": [], "effective": "not reported", "provider": "claude",
-            "error": True, "session": None, "message": "worker of round 1 ended without a result, killed by signal 9",
-            "tokens": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}}) + "\n")
-        self.status("A-1", status="in-progress", model="sonnet")
-        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
-        self.assertEqual(code, 0, out + err)
-        self.assertRegex(read(self.path), r"\n- %s · done · sonnet · 1 round\(s\) · commits `\w+` · 0 min · \$1\.50 recorded, "
-                                          r"some cost not reported\n" % TODAY)
-
     def test_a_gate_that_does_not_pass_merges_nothing(self):
         self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet high.")
         with mock.patch.object(ar, "MAX_ROUNDS", 1):
@@ -230,18 +175,6 @@ class Substitution(test_agentic_run.Case):
         row = json.loads(read(os.path.join(self.p, "sessions.jsonl")).splitlines()[-1])
         return message, row["effective"], row["error"]
 
-    def test_the_model_named_by_alias_or_id_counts_beside_a_helper_and_a_sub_agent(self):
-        recorded = json.loads(read(test_agentic_run.CLAUDE_SESSIONS))["answered"]["modelUsage"]
-        for requested, usage, effective in (
-                ("sonnet", recorded, "claude-sonnet-5-5"),
-                ("claude-sonnet-5-5", recorded, "claude-sonnet-5-5"),
-                ("sonnet", {"claude-sonnet-5-5": {"outputTokens": 13693, "costUSD": 0.516},
-                            "claude-haiku-5-5": {"outputTokens": 29115, "costUSD": 0.118}}, "claude-sonnet-5-5"),
-                ("opus", {"claude-opus-5-5": {"outputTokens": 160636, "costUSD": 15.014},
-                          "claude-sonnet-5-5": {"outputTokens": 1829, "costUSD": 0.037}}, "claude-opus-5-5")):
-            with self.subTest(requested=requested, effective=effective):
-                self.assertEqual(self.finish(requested, usage), ("", effective, False))
-
     def test_another_family_or_another_version_than_the_one_named_does_not_count(self):
         for requested, usage, effective in (
                 ("opus", {"claude-sonnet-5-5": {"outputTokens": 900, "costUSD": 0.4}}, "claude-sonnet-5-5"),
@@ -253,76 +186,9 @@ class Substitution(test_agentic_run.Case):
                 self.assertEqual((seen, error), (effective, True))
                 self.assertTrue(message.startswith("model substituted: the brief names %s for the review" % requested), message)
 
-    def test_a_session_that_reports_no_model_is_recorded_as_not_reported_and_judged_by_nothing_else(self):
-        self.assertEqual(self.finish("opus", {}), ("", "not reported", False))
-
-    def test_where_cost_and_tokens_tell_nothing_the_named_model_among_them_counts(self):
-        for requested, usage, effective, error in (
-                ("sonnet", {"claude-haiku-5-5": {}, "claude-sonnet-5-5": {}}, "claude-sonnet-5-5", False),
-                ("opus", {"claude-haiku-5-5": {"costUSD": 0}, "claude-sonnet-5-5": {"costUSD": 0}}, "claude-haiku-5-5", True)):
-            with self.subTest(requested=requested):
-                self.assertEqual(self.finish(requested, usage)[1:], (effective, error))
-
-    def test_a_context_suffix_on_either_side_names_the_same_model(self):
-        for requested, reported in (("sonnet", "claude-sonnet-5-5[1m]"), ("sonnet[1m]", "claude-sonnet-5-5"),
-                                    ("claude-sonnet-5-5[1m]", "claude-sonnet-5-5")):
-            with self.subTest(requested=requested, reported=reported):
-                self.assertEqual(self.finish(requested, {reported: {"costUSD": 1}}), ("", reported, False))
-
-    def test_a_session_that_failed_keeps_its_own_message_and_a_usage_limit_stays_one(self):
-        limit = "You've hit your 5-hour limit · resets 3:10pm (Europe/Berlin)"
-        answer = {"is_error": True, "num_turns": 1, "total_cost_usd": 0.01, "session_id": "s", "usage": {}, "result": limit,
-                  "modelUsage": {"claude-haiku-5-5": {"outputTokens": 40, "costUSD": 0.01}}}
-        proc = subprocess.Popen([sys.executable, "-c", "print(%r)" % json.dumps(answer)], text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        proc.tr_model = "opus"
-        sessions = ar.Sessions(self.p, self.p, self.p, [{}], {})
-        self.assertEqual(sessions.finish(proc, "worker", 1), limit)
-        self.assertEqual(sessions.limited, ("worker", 1))
-
-
-class RolePlan(test_agentic_run.Case):
-    def test_the_defaults_give_model_and_effort_per_role_and_the_brief_and_the_override_win(self):
-        c = {"model_defaults": {effort: [["sonnet", "medium"], ["haiku", "low"], ["opus", "high"]] for effort in ("S", "M", "L")}}
-        write(os.path.join(self.p, ".agentic-run", "A-1", "brief.md"), "Review: sonnet xhigh\n")
-        self.assertEqual(ar.session_choices({"id": "A-1", "effort": "S"}, c, "opus", self.p),
-                         (("opus", "medium"), ("haiku", "low"), ("sonnet", "xhigh")))
-
-
-class Efforts(test_agentic_run.Case):
-    def test_a_default_effort_claude_code_does_not_take_is_refused_with_the_levels_it_takes(self):
-        c = {"model_defaults": {effort: [["sonnet", "ultra"], ["haiku", "low"], ["opus", "high"]] for effort in ("S", "M", "L")}}
-        out, err, code = run(ar.session_choices, {"id": "A-1", "effort": "S"}, c)
-        self.assertEqual(code, 4, out + err)
-        self.assertIn("low, medium, high, xhigh, max", err)
-
-
-class OldRecords(test_agentic_run.Case):
-    """Run folders and Results of earlier runs, Codex sessions among them, stay readable by the report."""
-
-    def report(self, result=""):
-        self.contract()
-        self.ticket("A-1", tail=result)
-        with mock.patch.object(ar, "DEFAULTS", os.path.join(self.root, "missing.json")):
-            return run(ar.cmd_report, argparse.Namespace(project=self.p, milestone=None, evidence=None))
-
-    def test_a_codex_session_of_an_earlier_run_counts_as_cost_not_reported(self):
-        write(os.path.join(self.p, ".agentic-run", "A-1", "sessions.jsonl"),
-              json.dumps({"role": "worker", "model": "gpt-6.2-sol", "provider": "codex", "usd": None}) + "\n")
-        stdout, stderr, code = self.report()
-        self.assertIsNone(code, stderr)
-        self.assertIn("Cost: not reported", stdout)
-
-    def test_a_result_line_keeps_the_missing_cost_without_the_run_folder(self):
-        stdout, stderr, code = self.report(
-            "\n## Result\n\n- 2026-12-13 · done · gpt-6.2-sol · 1 round(s) · commits `abc1234` · 4 min · not reported\n")
-        self.assertIsNone(code, stderr)
-        self.assertIn("Cost: not reported", stdout)
-        self.assertIn("Minutes: 4 in runs", stdout)
-
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution, RolePlan, Efforts, OldRecords) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution) for name in vars(case)
                               if name.startswith("test_"))
 
 

@@ -17,12 +17,5 @@ git -C /workspace add -A
 ln -s /workspace "$HOME/.claude"
 cd /workspace
 python3 --version
-status=0
-python3 skills/agentic-run/scripts/test_agentic_run.py || status=1
-python3 skills/agentic-run/scripts/test_role_sessions.py || status=1
-python3 skills/agentic-run/scripts/test_factory_recovery.py || status=1
-python3 skills/agentic-run/scripts/test_rotate_token.py || status=1
-python3 skills/agentic-run/scripts/test_skill_inventory.py || status=1
-python3 skills/agentic-run/scripts/test_comments.py || status=1
-exit $status
+python3 skills/agentic-run/scripts/run_tests.py
 '

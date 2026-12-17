@@ -1005,10 +1005,6 @@ def brief_choice(project, tid):
     return out
 
 
-def model_for(t, override=None, project=None):
-    return tuple(model for model, _ in session_choices(t, {}, override, project))
-
-
 def session_choices(t, c, override=None, project=None):
     effort = t.get("effort", "M")
     if effort not in EFFORTS:
