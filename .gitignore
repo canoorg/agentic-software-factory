@@ -9,7 +9,6 @@
 !/PRINCIPLES.md
 !/agentic-run.defaults.json
 !/.github/
-!/.gitlab-ci.yml
 !/.gitleaks.toml
 !/agents/
 /agents/impeccable-*

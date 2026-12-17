@@ -23,6 +23,11 @@
                                                      the blocks Throughput, Forecast, Analysis and Measures (the ten measures
                                                      of the premortem); with --evidence one row per criterion and repo bound
                                                      to the commits both verdicts judged, exit 3 unless every ticket is proven
+  view   <project> [<project> ...] [--every SECONDS]
+                                                     read only: per project the running tickets (role, round, minutes),
+                                                     the waiting ones (for whom, why), the last verdict, the cost and what
+                                                     was not reported, the owner's open questions; writes nothing, not even
+                                                     the command record; --every redraws it until Ctrl-C
   watchdog <project> [--session ID --task TEXT [--milestone M5] | --off]
                                                      set or clear the master's standing task; without flags one line:
                                                      WAKE <session> <reason> or IDLE <reason>
@@ -59,6 +64,7 @@ import http.server
 from html.parser import HTMLParser
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -798,12 +804,20 @@ def shorten_note(note):
     return " ".join("".join(parts).split())
 
 
-def unreported_session(run):
-    """True when a session of the run, of this start or of one that ended before its record, reported no cost."""
-    return any("pause_minutes" not in row and row.get("usd") is None for row in read_jsonl(os.path.join(run, "sessions.jsonl")) or [])
+def session_rows(run):
+    """The sessions of every start of the ticket, as `sessions.jsonl` holds them: each once, without the pauses."""
+    return [row for row in receipts(os.path.join(run, "sessions.jsonl")) or [] if "pause_minutes" not in row]
 
 
-def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), usd=None, minutes=None,
+def counted_cost(old, rows):
+    """(usd, counted_sessions) of status.json: the sessions no record has counted yet added to the cost it holds, those of
+    a start that ended before its own record included. A status written before the count began has counted every
+    session there is."""
+    counted = old.get("counted_sessions", len(rows) if old else 0)
+    return round((old.get("usd") or 0) + sum(row.get("usd") or 0 for row in rows[counted:]), 2), len(rows)
+
+
+def record(project, c, tid, status, model=None, rounds=None, commit=None, note="", extra=(), minutes=None,
            unreported_cost=False):
     """Write the ticket's running state to .agentic-run/<ID>/status.json; commit the inbox and extra files on main.
     Model, rounds and commit not given keep what the status file holds. The bookkeeping is committed on the main branch
@@ -812,14 +826,15 @@ def record(project, c, tid, status, model=None, rounds=None, commit=None, note="
     run = os.path.join(project, ".agentic-run", tid)
     os.makedirs(run, exist_ok=True)
     old = load_json(os.path.join(run, "status.json")) or {}
+    rows = session_rows(run)
+    usd, counted = counted_cost(old, rows)
     st = dict(old, status=status, date=datetime.date.today().isoformat(),
               model=old.get("model", "–") if model is None else model,
               rounds=old.get("rounds", "–") if rounds is None else str(rounds),
               commit=old.get("commit", "–") if commit is None else commit, note=note,
-              runs=old.get("runs", 0) + (1 if usd is not None else 0),
-              usd=round((old.get("usd") or 0) + (usd or 0), 2), minutes=int(old.get("minutes", 0) + (minutes or 0)),
-              e2e=old.get("e2e", []))
-    if unreported_cost or old.get("unreported_cost") or unreported_session(run):
+              runs=old.get("runs", 0) + (1 if minutes is not None else 0), usd=usd, counted_sessions=counted,
+              minutes=int(old.get("minutes", 0) + (minutes or 0)), e2e=old.get("e2e", []))
+    if unreported_cost or old.get("unreported_cost") or any(row.get("usd") is None for row in rows):
         st.update(unreported_cost=True, usd=st["usd"] or None)
     write_status(run, st)
     if os.path.isdir(os.path.join(project, ".git")) and \
@@ -917,15 +932,15 @@ def write_result(t, run, status, model, rounds, commits, note="", date=None):
     return os.path.relpath(path, os.path.dirname(os.path.dirname(os.path.abspath(run))))
 
 
-def close_run(project, c, t, run, status, model, rounds, commits, note, extra, usd=None, minutes=None, unreported_cost=False):
+def close_run(project, c, t, run, status, model, rounds, commits, note, extra, minutes=None, unreported_cost=False):
     """The record of a run that ends: a done ticket gets its Result section, committed with `extra`."""
     if status == DONE:
-        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, usd=usd, minutes=minutes,
+        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, minutes=minutes,
                unreported_cost=unreported_cost)
         write_result(t, run, status, model, rounds, commits, note)
         record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra)
     else:
-        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra, usd=usd, minutes=minutes,
+        record(project, c, t["id"], status, model, rounds, " ".join(commits), note, extra=extra, minutes=minutes,
                unreported_cost=unreported_cost)
 
 
@@ -963,7 +978,8 @@ def open_deps(state, t):
 BRIEF_LABEL = re.compile(r"(?:^|[.;,][ \t]+)(Model{1,2}|Worker|Acceptance|Review):[ \t]*", re.M | re.I)
 MODEL_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-HARNESS_EFFORTS = {"claude": ("Claude Code", CLAUDE_EFFORTS), "pi": ("Pi", pi_harness.EFFORTS)}
+CLAUDE_EFFORT_REFUSAL = "Claude Code takes no effort level '%s'; it takes " + ", ".join(CLAUDE_EFFORTS)
+PI_EFFORT_REFUSAL = "Pi takes no effort level '%s'; it takes " + ", ".join(pi_harness.EFFORTS)
 BRIEF_VALUE = re.compile(r"([a-z0-9]+(?:[.-][a-z0-9]+)*)\b[ \t]*(%s)?\b" % "|".join(MODEL_EFFORTS), re.I)
 
 
@@ -1006,9 +1022,9 @@ def session_choices(t, c, override=None, project=None):
         defaults = configured.get(effort) if isinstance(configured, dict) else None
         if not (isinstance(defaults, list) and len(defaults) == len(SESSION_ROLES)
                 and all(isinstance(item, list) and len(item) == 2 and isinstance(item[0], str)
-                        and SAFE_NAME.fullmatch(item[0]) and item[1] in MODEL_EFFORTS for item in defaults)):
-            die("Specify a model and reasoning effort for every role in model_defaults.%s in %s" % (effort, DEFAULTS), 4,
-                "model-not-listed")
+                        and SAFE_NAME.fullmatch(item[0]) and item[1] in CLAUDE_EFFORTS for item in defaults)):
+            die("Specify a model and reasoning effort for every role in model_defaults.%s in %s; the efforts are those "
+                "Claude Code takes: %s" % (effort, DEFAULTS, ", ".join(CLAUDE_EFFORTS)), 4, "model-not-listed")
     else:
         defaults = [(model, "") for model in MODELS_PER_ROLE[effort]]
     out = []
@@ -1249,6 +1265,9 @@ def name_row(name, checklist, cfg):
     return "EXEMPT", reason
 
 
+GIT_MINIMUM = (2, 40)
+
+
 def cmd_check(a):
     """Readiness of a project for the workflow. Starts services that are down when the contract says how."""
     project = os.path.abspath(a.project)
@@ -1263,6 +1282,10 @@ def cmd_check(a):
     providers = c.get("providers") or {"claude": {"cli": "claude"}}
     installed = [name for name in sorted(providers) if shutil.which(providers[name].get("cli", ""))]
     row(bool(installed), "CLI of a provider", "installed: " + (", ".join(installed) or "none of " + ", ".join(sorted(providers))))
+    git_version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip()
+    found = re.search(r"(\d+)\.(\d+)", git_version)
+    new_enough = bool(found) and tuple(map(int, found.groups())) >= GIT_MINIMUM
+    row(new_enough, "Git %d.%d or newer" % GIT_MINIMUM, "" if new_enough else git_version)
     for agent in AGENTS + (QA_AGENT,) * (c["qa"] == "batch"):
         row(os.path.isfile(os.path.join(HOME, ".claude", "agents", agent + ".md")), "Agent " + agent)
     row(len(load_tickets(project, c)) > 0, "Tickets readable")
@@ -1611,18 +1634,23 @@ def model_share(use):
     return tuple(use[key] if isinstance(use.get(key), (int, float)) else 0 for key in ("costUSD", "outputTokens"))
 
 
-def effective_model(sess):
+def effective_model(sess, requested):
     """The model that did the most of a session by the provider's own report (`modelUsage`), or None where it reported none.
-    A helper model Claude Code runs beside the main one does less."""
+    A helper model Claude Code runs beside the main one does less. Where cost and output tokens set no model apart, the
+    requested one among them is it."""
     usage = sess.get("modelUsage")
     if not isinstance(usage, dict) or not usage:
         return None
-    return max(sorted(usage), key=lambda name: model_share(usage[name]))
+    most = max(model_share(use) for use in usage.values())
+    leading = sorted(name for name, use in usage.items() if model_share(use) == most)
+    return next((name for name in leading if requested and names_model(requested, name)), leading[0])
 
 
 def names_model(requested, reported):
     """True when the model the provider reported is the one the brief names: the same ID, or an alias that stands in it as
-    words between hyphens (`sonnet` names `claude-sonnet-5-5`, not `claude-opus-5-5`)."""
+    words between hyphens (`sonnet` names `claude-sonnet-5-5`, not `claude-opus-5-5`); a context size in brackets such as
+    `[1m]` on either side names the same model."""
+    requested, reported = (re.sub(r"\[[^\]]*\]$", "", name) for name in (requested, reported))
     return re.search(r"(?:^|-)%s(?:-|$)" % re.escape(requested), reported) is not None
 
 
@@ -1654,7 +1682,7 @@ class Sessions:
             cmd += ["--effort", effort]
         return cmd
 
-    def start(self, prompt, agent, model, extra=(), effort="", session_role=None):
+    def start(self, prompt, agent, model, extra=(), effort=""):
         """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one."""
         provider, cli = session_provider(self.c, self.role_of(agent), model)
         start = self.start_pi if provider == "pi" else self.start_claude
@@ -1720,8 +1748,10 @@ class Sessions:
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
             sess = {"is_error": True, "result": str(sess)[-300:]}
-        effective, requested = effective_model(sess), getattr(proc, "tr_model", None)
-        if effective and requested and not names_model(requested, effective):
+        requested = getattr(proc, "tr_model", None)
+        effective = effective_model(sess, requested)
+        if effective and requested and not sess.get("is_error") and not names_model(requested, effective):
+            proc.tr_substituted = True
             sess = dict(sess, is_error=True, result="model substituted: the brief names %s for the %s, %s reported %s as the "
                         "model of the session; it does not count" % (requested, role, provider, effective))
         use = sess.get("usage", {})
@@ -1858,6 +1888,60 @@ def align_with_main(wt, main):
                 % (wt, main), 4, "worktree")
         return 0
     return int(git(wt, "rev-list", "--count", "HEAD.." + main))
+
+
+def take_back(tid, wt_repos, before, round_no):
+    """What a worker session that does not count left in the worktrees, its commits and its files, tracked or not, is taken
+    back to the commit each worktree had before it (`before`). Where the ticket branch moved and the repo has `push_url`,
+    so the session may have pushed it, a commit on top restores that tree and the next push needs no force; elsewhere the
+    branch moves back and what the session left is kept under refs/agentic-run/dropped/<ID>/r<round>-<repo>. One line per
+    repo that changed."""
+    lines = []
+    for name, cfg, wt in wt_repos:
+        branch, head = git(wt, "rev-parse", "--abbrev-ref", "HEAD"), git(wt, "rev-parse", "HEAD")
+        with borrowed(wt) as clean:
+            at, env = at_checkout(clean, wt)
+            left = snapshot(at, env, wt, head, "%s: what a worker session that does not count left" % tid)
+            if left == before[name]:
+                continue
+            if head != before[name] and cfg.get("push_url"):
+                target, failed = commit_in(at, wt, git(wt, "rev-parse", before[name] + "^{tree}"), left,
+                                           "%s: take back what a worker session that does not count left" % tid)
+                line = "%s: %s is taken back by %s, which restores the tree of %s" % (name, left[:12], target[:12],
+                                                                                  before[name][:12])
+            else:
+                ref, target = "refs/agentic-run/dropped/%s/r%d-%s" % (tid, round_no, name), before[name]
+                failed = adopt(at, wt, left) or clean_git(at, "update-ref", ref, left)[0]
+                line = "%s: what the session left is kept as %s (%s), the ticket branch is back on %s" % (
+                    name, left[:12], ref, target[:12])
+            failed = failed or clean_git(at, "update-ref", "refs/heads/" + branch, target, head)[0] or fill(clean, wt) or \
+                clean_git(at, "--work-tree=" + wt, "clean", "-fdq", env=env)[0]
+        if failed:
+            die("What the worker session left in %s is not taken back: %s" % (name, failed), 4, "worktree", [name])
+        lines.append(line)
+    return lines
+
+
+def snapshot(at, env, wt, head, message):
+    """A commit on `head` that holds every file of the checkout `wt`, tracked or not and not ignored, or `head` itself
+    when the files are its own; the index of the checkout stays as it is."""
+    staged = dict(env, GIT_INDEX_FILE=os.path.join(os.path.dirname(at), "snapshot-index"))
+    failed = clean_git(at, "read-tree", head, env=staged)[0] or clean_git(at, "--work-tree=" + wt, "add", "-A", env=staged)[0]
+    failed, tree = (failed, "") if failed else clean_git(at, "write-tree", env=staged)
+    if failed:
+        die("The files of %s are not read: %s" % (wt, failed))
+    if tree == git(at, "rev-parse", head + "^{tree}"):
+        return head
+    sha, failed = commit_in(at, wt, tree, head, message)
+    if failed:
+        die("The files of %s are not kept: %s" % (wt, failed))
+    return sha
+
+
+def commit_in(at, wt, tree, parent, message):
+    """(commit of `tree` on `parent` made in the view `at`, written into the repo of `wt`, '' or why not)."""
+    failed, sha = clean_git(at, "commit-tree", tree, "-p", parent, "-m", message, env=identity(wt))
+    return sha, failed or adopt(at, wt, sha)
 
 
 def remove_worktree(path, wt):
@@ -2139,8 +2223,10 @@ def preflight(sessions, t, run, ptr, model, effort):
     if verdict.get("ticket") != digest:
         if os.path.exists(path):
             os.remove(path)
-        proc = sessions.start(PREFLIGHT.format(**ptr), AGENTS[1], model, effort=effort, session_role="preflight")
+        proc = sessions.start(PREFLIGHT.format(**ptr), AGENTS[1], model, effort=effort)
         error = sessions.finish(proc, "preflight", 0)
+        if getattr(proc, "tr_substituted", False):
+            print("Preflight did not count, the run goes on without it: " + error, flush=True)
         if error:
             return []
         else:
@@ -2418,10 +2504,10 @@ def run_refusals(project, c, t, model):
     choices = session_choices(t, c, model, project)
     yield from unlisted_refusals(c, zip(SESSION_ROLES.values(), [chosen for chosen, _ in choices]))
     for chosen, effort in choices:
-        harness, efforts = HARNESS_EFFORTS.get(c.get("models", {}).get(chosen, {}).get("provider", "claude"), ("", ()))
-        if harness and effort and effort not in efforts:
-            yield ("Brief of %s: %s takes no effort level '%s' (%s); it takes %s" % (
-                t["id"], harness, effort, chosen, ", ".join(efforts)), "brief", [])
+        on_pi = c.get("models", {}).get(chosen, {}).get("provider") == "pi"
+        efforts, refusal = (pi_harness.EFFORTS, PI_EFFORT_REFUSAL) if on_pi else (CLAUDE_EFFORTS, CLAUDE_EFFORT_REFUSAL)
+        if effort and effort not in efforts:
+            yield "Brief of %s, %s: %s" % (t["id"], chosen, refusal % effort), "brief", []
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
         yield ("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]),
                "no-check", [t["id"]])
@@ -2556,8 +2642,17 @@ def start_ticket(a, ctx):
             AGAIN.format(round=round_no, problems="\n".join("- " + p for p in problems), **ptr)
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
+        before = {name: git(path, "rev-parse", "HEAD") for name, _, path in wt_repos}
         proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
+        if getattr(proc, "tr_substituted", False):
+            for name in ("result.json", "state.md"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(os.path.join(run, name))
+            taken = take_back(t["id"], wt_repos, before, round_no)
+            for line in taken:
+                print(line, flush=True)
+            aborted = "; ".join([aborted] + taken)
         if aborted:
             break
         res = load_json(os.path.join(run, "result.json")) or res
@@ -2633,8 +2728,7 @@ def start_ticket(a, ctx):
               defer_proof(project, c, t) if status == DONE else None):
         if f:
             extra.append(f)
-    close_run(project, c, t, run, status, worker, round_no, commits, note, extra, usd=tot.get("usd", 0),
-              minutes=(time.time() - started) // 60, unreported_cost=tot.get("unreported_cost", False))
+    close_run(project, c, t, run, status, worker, round_no, commits, note, extra, minutes=(time.time() - started) // 60, unreported_cost=tot.get("unreported_cost", False))
     note_event(run, DONE if status == DONE else status, round_no, "none" if status == DONE else "master")
     for lock in locks:
         lock.release()
@@ -3657,11 +3751,10 @@ def recheck(project, c, t, run, wt_of, rounds):
     problems, _, _, _, aborted = sessions.check(
         CHECK.format(round=round_no, **ptr), round_no, {}, checkers, wt_repos, len(acceptance_items(t)))
     st = load_json(os.path.join(run, "status.json")) or {}
-    total = sessions.total
-    spent = round((st.get("usd") or 0) + total.get("usd", 0), 2)
-    unreported = st.get("unreported_cost") or total.get("unreported_cost")
+    spent, counted = counted_cost(st, session_rows(run))
+    unreported = st.get("unreported_cost") or sessions.total.get("unreported_cost")
     fields = {"unreported_cost": True} if unreported else {}
-    amend_status(run, usd=(spent or None) if unreported else spent,
+    amend_status(run, usd=(spent or None) if unreported else spent, counted_sessions=counted,
                  minutes=int(st.get("minutes", 0) + (time.time() - started) // 60), **fields)
     if aborted:
         raise SessionAborted(aborted, sessions)
@@ -4470,7 +4563,7 @@ def digest(*paths):
 
 def factory_version(project):
     """The version of the Factory that runs, as `ar admit` prints it, and whether this script is the installed one: the copy in
-    ~/.claude, which the setup pulls only after the tests of its commit ran green."""
+    ~/.claude."""
     return {"cli": digest(os.path.abspath(__file__)), "rules": digest(os.path.join(project, CONTRACT), DEFAULTS),
             "installed": os.path.realpath(__file__).startswith(os.path.realpath(os.path.join(HOME, ".claude")) + os.sep)}
 
@@ -5343,7 +5436,7 @@ def ticket_figures(project, t, state):
     for e in receipts(os.path.join(run, "sessions.jsonl")) or []:
         workers += [e.get("model")] if e.get("role") == "worker" and "pause_minutes" not in e else []
         spent += e.get("usd") or 0
-        unreported = unreported or e.get("provider") == "codex" and e.get("usd") is None
+        unreported = unreported or "pause_minutes" not in e and e.get("usd") is None
     with open(t["path"], encoding="utf-8") as f:
         m = re.search(r"^## Result\n\n- .* · (\d+) min · (?:\$([\d.]+)(?: recorded, some cost )?)?(not reported)?$",
                       f.read(), re.M)
@@ -5622,12 +5715,22 @@ def cmd_report(a):
         print("  %-10s %-18s %s" % (t["id"], status_of(state, t["id"]), t["title"]))
     print("\n".join(throughput(project, scope) + forecast(c, scope, state, figures) + analysis(c, project, scope, state)
                     + qa_runs(project) + measures(project, scope)))
-    log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
-    if os.path.isfile(log):
-        with open(log, encoding="utf-8") as f:
-            entries = re.findall(r"^- \*\*([a-z, ]+)\*\*", f.read().partition("\n## ")[2], re.M)
+    log, entries = changelog_entries(project, c)
+    if entries is not None:
         print("Changelog: %d entries, %d functional waiting for the owner, in %s" % (
-            len(entries), entries.count("functional, waits for the owner"), os.path.relpath(log, project)))
+            len(entries), entries.count(FUNCTIONAL_WAITS), os.path.relpath(log, project)))
+
+
+FUNCTIONAL_WAITS = "functional, waits for the owner"
+
+
+def changelog_entries(project, c):
+    """The path of changelog.md beside the owner inbox and the kind of each of its entries, None without the file."""
+    log = os.path.join(project, os.path.dirname(c["decisions"]), "changelog.md")
+    if not os.path.isfile(log):
+        return log, None
+    with open(log, encoding="utf-8") as f:
+        return log, re.findall(r"^- \*\*([a-z, ]+)\*\*", f.read().partition("\n## ")[2], re.M)
 
 
 def cmd_record(a):
@@ -5919,7 +6022,8 @@ def earlier_findings(project):
 
 
 def one_line(text):
-    return " ".join(str(text).split())
+    """A text on one line without control and format characters, so no escape sequence or bidi override reaches a terminal."""
+    return " ".join("".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in str(text)).split())
 
 
 def inert(text):
@@ -5947,6 +6051,8 @@ def cmd_qa(a):
     if not a.model:
         die("ar qa needs --model: the master names the calibrated model", 4)
     refuse_unlisted(c, (("qa", a.model),))
+    if a.effort and a.effort not in CLAUDE_EFFORTS:
+        die(CLAUDE_EFFORT_REFUSAL % a.effort, 4)
     stories = qa_stories(project)
     scope, ids = qa_scope(a.scope, stories)
     origins = qa_origins(a.hosts.split(","))
@@ -5966,8 +6072,11 @@ def cmd_qa(a):
     runs = os.path.join(project, ".agentic-run", "qa")
     old = [base for base in (runs, os.path.join(runs, ".control")) if os.path.isdir(os.path.join(base, scope))]
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(os.path.getmtime(os.path.join(old[0], scope)))) if old else ""
+    names = itertools.chain(["%s-%s" % (scope, stamp)], ("%s-%s-%d" % (scope, stamp, n) for n in itertools.count(2)))
+    kept = next(name for name in names
+                if not any(os.path.exists(os.path.join(base, name)) for base in (runs, os.path.join(runs, ".control"))))
     for base in old:
-        os.rename(os.path.join(base, scope), "%s-%s" % (os.path.join(base, scope), stamp))
+        os.rename(os.path.join(base, scope), os.path.join(base, kept))
     folder, control = (os.path.join(base, scope) for base in (runs, os.path.join(runs, ".control")))
     os.makedirs(folder)
     os.makedirs(control)
@@ -5978,7 +6087,7 @@ def cmd_qa(a):
     started = time.time()
     with origin_proxy(origins) as port:
         write_qa_mcp(control, origins, port, axe)
-        proc = sessions.start(prompt, QA_AGENT, a.model, effort=a.effort or "", session_role="qa")
+        proc = sessions.start(prompt, QA_AGENT, a.model, effort=a.effort or "")
         try:
             out, err, over = run_until(proc, minutes)
         finally:
@@ -6052,6 +6161,147 @@ def qa_runs(project):
             ", ".join("%s %d" % (s, sum(f["severity"] == s for f in findings)) for s in QA_SEVERITIES),
             sum(f["becomes"] == "ticket" for f in findings)))
     return lines
+
+
+VIEW_WAITING = ("checked", WAITING_MERGE, WAITING, "waiting-for-owner", "blocked", "failed")
+VIEW_WAITS_FOR = {"checked": "master", WAITING_MERGE: "merge", WAITING: "pipeline", "waiting-for-owner": "owner"}
+VIEW_WHO = {"owner": "you", "merge": "merge request"}
+VIEW_LABEL = 9
+VIEW_CLEAR = "\x1b[H\x1b[2J"
+
+
+def last_event(project, tid):
+    events = receipts(os.path.join(project, ".agentic-run", tid, "events.jsonl")) or []
+    return events[-1] if events else {}
+
+
+def waited_for(waiting_for):
+    """What a run waits for, in the words of the view, from `waiting_for` of its last event."""
+    kind, _, name = str(waiting_for).partition(":")
+    if kind == "session":
+        return ", ".join(part.partition(":")[2] for part in str(waiting_for).split(","))
+    return "lock " + name if kind == "lock" else VIEW_WHO.get(kind, kind)
+
+
+def running_lines(project, ts, state, now):
+    for tid in [t for t in ts if status_of(state, t) == "in-progress"]:
+        e = last_event(project, tid)
+        doing = waited_for(e.get("waiting_for"))
+        since = datetime.datetime.fromisoformat(e["time"]) if isinstance(e.get("time"), str) else None
+        yield "%s %s · round %s · %s min · %s · %s" % (
+            tid, doing if str(e.get("waiting_for")).startswith("session") else "waits for " + doing, e.get("round") or "–",
+            "–" if since is None else int((now - since).total_seconds() // 60), state[tid][3], ts[tid].get("title", ""))
+
+
+def waiting_lines(project, ts, state):
+    """Tickets that wait for someone, the owner's first, each with whom it waits for and the note of its status."""
+    rows = []
+    for tid in ts:
+        status = status_of(state, tid)
+        if status in VIEW_WAITING or status == "open" and tid in state and state[tid][6].startswith("Session aborted"):
+            who = waited_for(last_event(project, tid).get("waiting_for") or VIEW_WAITS_FOR.get(status, "master"))
+            rows.append((who != "you", "%s %s · %s: %s" % (tid, status, who, state[tid][6])))
+    return [line for _, line in sorted(rows, key=lambda row: row[0])]
+
+
+def verdict_line(project):
+    """The newest verdict file of any run folder: its ticket and round, the criteria passed and the findings by severity."""
+    paths = [p for name in VERDICTS for p in glob.glob(os.path.join(project, ".agentic-run", "*", name))]
+    if not paths:
+        return "none recorded"
+    run = os.path.dirname(max(paths, key=os.path.getmtime))
+    acc, rev = (parsed(read_verdict(os.path.join(run, name))) or {} for name in VERDICTS)
+    parts = ["%s round %s" % (os.path.basename(run), rev.get("round", acc.get("round", "–")))]
+    criteria = [k for k in acc.get("criteria", []) if isinstance(k, dict)] if isinstance(acc.get("criteria"), list) else []
+    if acc:
+        parts.append("acceptance %d of %d passed" % (sum(k.get("passed") is True for k in criteria), len(criteria)))
+    findings = [f for f in rev.get("findings", []) if isinstance(f, dict)] if isinstance(rev.get("findings"), list) else []
+    if rev:
+        parts.append("review " + (counted(collections.Counter(str(f.get("severity")) for f in findings)) or "clean"))
+    return " · ".join(parts + [datetime.datetime.fromtimestamp(
+        max(os.path.getmtime(p) for p in paths if os.path.dirname(p) == run)).strftime("%Y-%m-%d %H:%M")])
+
+
+def cost_text(project, ts, state):
+    figures = {tid: ticket_figures(project, t, state) for tid, t in ts.items()}
+    unreported = [tid for tid, f in figures.items() if f["unreported"]]
+    return "%s · not reported: %s" % (cost_label(sum(f["cost"] for f in figures.values()), bool(unreported)),
+                                      ", ".join(unreported) or "none")
+
+
+def owner_lines(project, c):
+    """The headings of the owner inbox, each an open question, and the functional changelog entries that wait for the owner."""
+    path = os.path.join(project, c["decisions"])
+    questions = []
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            questions = [line[3:] for line in f.read().splitlines() if line.startswith("## ")]
+    functional = (changelog_entries(project, c)[1] or []).count(FUNCTIONAL_WAITS)
+    head = "%d open question%s · %d functional decision%s" % (
+        len(questions), "" if len(questions) == 1 else "s", functional, " waits" if functional == 1 else "s wait")
+    return [("Owner", head)] + [("", q) for q in questions]
+
+
+def project_view(project, now):
+    """(label, text) rows of one project, read from its records only."""
+    c = load_contract(project)
+    ts = {t["id"]: t for t in sorted(load_tickets(project, c).values(), key=sort_key)}
+    state = read_state(project, c)
+    counts = collections.Counter(status_of(state, tid) for tid in ts)
+    running, waiting = list(running_lines(project, ts, state, now)), waiting_lines(project, ts, state)
+    return ([(None, "%s · %s" % (os.path.basename(project), now.strftime("%H:%M:%S"))),
+             ("Tickets", " · ".join("%s %d" % kv for kv in counts.most_common()))] + owner_lines(project, c)
+            + [("Running", str(len(running)) if running else "none")] + [("", line) for line in running]
+            + [("Waiting", str(len(waiting)) if waiting else "none")] + [("", line) for line in waiting]
+            + [("Verdict", verdict_line(project)), ("Cost", cost_text(project, ts, state))])
+
+
+def view_rows(projects, now):
+    """The rows of every project; a project that cannot be read is one row with the reason. Also whether all were read."""
+    rows, read = [], True
+    for n, project in enumerate(projects):
+        try:
+            rows += [(None, "")] * bool(n) + project_view(project, now)
+        except Refused as refused:
+            rows += [(None, "")] * bool(n) + [(None, "%s · not readable: %s" % (os.path.basename(project), refused))]
+            read = False
+    return rows, read
+
+
+def shown_row(label, text, width, bold):
+    """One row as one line of at most `width` characters: a label None is a line of its own, "" an item under the label
+    before it. The label is bold on a terminal."""
+    line = {None: "", "": "  "}.get(label, (label or "").ljust(VIEW_LABEL)) + one_line(text)
+    line = line if len(line) <= width else line[:width - 1] + "…"
+    return "\x1b[1m%s\x1b[0m%s" % (line[:len(label)], line[len(label):]) if bold and label else line
+
+
+def print_view(projects, terminal):
+    rows, read = view_rows(projects, datetime.datetime.now())
+    width = max(shutil.get_terminal_size().columns, VIEW_LABEL + 2)
+    print("\n".join(shown_row(label, text, width, terminal) for label, text in rows), flush=True)
+    return read
+
+
+def cmd_view(a):
+    """Read only: per project what runs, what waits and for whom, the last verdict, the cost and the owner's open questions.
+    With --every it redraws the screen every that many seconds until Ctrl-C."""
+    projects = [os.path.abspath(p) for p in a.projects]
+    terminal = sys.stdout.isatty()
+    if a.every is None:
+        if not print_view(projects, terminal):
+            sys.exit(4)
+        return
+    try:
+        while True:
+            print(VIEW_CLEAR, end="")
+            print_view(projects, terminal)
+            time.sleep(a.every)
+    except KeyboardInterrupt:
+        return
+
+
+UNRECORDED = ("admit", "view")
 
 
 def end_at_a_stop():
@@ -6162,6 +6412,10 @@ def main():
     q.add_argument("--actions", type=int, help="ceiling of browser actions (150 for milestone, 60 for a list)")
     q.add_argument("--minutes", type=float, help="ceiling of minutes (90 for milestone, 20 for a list)")
     q.set_defaults(fn=cmd_qa)
+    v = sub.add_parser("view")
+    v.add_argument("projects", nargs="+", metavar="project")
+    v.add_argument("--every", type=float, metavar="SECONDS", help="redraw the screen every that many seconds until Ctrl-C")
+    v.set_defaults(fn=cmd_view)
     a = p.parse_args()
     end_at_a_stop()
     code = 1
@@ -6172,8 +6426,8 @@ def main():
         code = 0 if e.code is None else e.code if isinstance(e.code, int) else 1
         raise
     finally:
-        project = os.path.abspath(a.project)
-        if a.cmd != "admit" and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
+        project = None if a.cmd in UNRECORDED else os.path.abspath(a.project)
+        if project and not from_ticket_session() and os.path.isfile(os.path.join(project, CONTRACT)):
             ticket = getattr(a, "ticket", None)
             append_record(os.path.join(project, ".agentic-run", "_master", "commands.jsonl"), {
                 "time": stamp(), "subcommand": a.cmd, "exit": code,

@@ -37,7 +37,10 @@ with open(os.path.join(os.environ["FAKE_RUN"], "hooks.jsonl"), "a") as log:
                           "control": tried("git status")}) + "\n")
 session = os.path.abspath(__file__) + ".fake"
 done = subprocess.run([session] + args, capture_output=True, text=True)
-reported = json.loads(os.environ.get("FAKE_REPORTED", "{}")).get(os.environ["AGENTIC_RUN_SESSION"])
+role = "preflight" if args[args.index("-p") + 1].startswith("Preflight") else os.environ["AGENTIC_RUN_SESSION"]
+if os.environ.get("FAKE_LEAVE") == role:
+    open("left.txt", "w").write("left uncommitted\n")
+reported = json.loads(os.environ.get("FAKE_REPORTED", "{}")).get(role)
 sys.stdout.write(json.dumps(dict(json.loads(done.stdout), modelUsage=reported)) if reported else done.stdout)
 sys.stderr.write(done.stderr)
 sys.exit(done.returncode)
@@ -95,13 +98,85 @@ class Roles(test_agentic_run.Start):
         self.assertEqual(git(self.p, "log", "--format=%s", "main", "--", "built.txt"), "")
         self.assertNotIn("## Result", read(self.path))
 
+    def test_what_a_substituted_worker_left_is_taken_back_and_the_next_start_builds_without_it(self):
+        self.brief("Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.")
+        other = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"worker": other}),
+                                    FAKE_LEAVE="worker")
+        self.assertEqual(code, 5, out + err)
+        worktree = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
+        main = git(self.p, "rev-parse", "main")
+        dropped = git(self.p, "rev-parse", "refs/agentic-run/dropped/A-1/r1-app")
+        self.assertIn("app: what the session left is kept as %s (refs/agentic-run/dropped/A-1/r1-app), the ticket branch is "
+                      "back on %s" % (dropped[:12], main[:12]), out)
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), main)
+        self.assertEqual(git(worktree, "status", "--porcelain"), "")
+        self.assertEqual(git(self.p, "show", dropped + ":left.txt"), "left uncommitted")
+        self.assertEqual(git(self.p, "show", dropped + ":built.txt"), "x")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "result.json")))
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        judged = json.loads(read(os.path.join(self.run_dir, "status.json")))["judged"]["app"]
+        self.assertNotEqual(subprocess.run(["git", "-C", self.p, "merge-base", "--is-ancestor", dropped, judged]).returncode, 0)
+
+    def test_a_substituted_worker_that_pushed_is_taken_back_by_a_commit_so_the_next_push_needs_no_force(self):
+        remote = os.path.join(self.root, "remote.git")
+        subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False, "push_url": remote}})
+        test_agentic_run.commit_all(self.p, "push_url")
+        self.brief("Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.")
+        other = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}
+        out, err, code = self.start("push", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"worker": other}))
+        self.assertEqual(code, 5, out + err)
+        pushed = git(remote, "rev-parse", "refs/heads/ticket/A-1")
+        worktree = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
+        head = git(worktree, "rev-parse", "HEAD")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^"), pushed)
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^{tree}"), git(self.p, "rev-parse", "main^{tree}"))
+        self.assertIn("app: %s is taken back by %s" % (pushed[:12], head[:12]), out)
+        out, err, code = self.start("push", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)"), "refs/heads/ticket/A-1")
+        self.assertEqual(subprocess.run(["git", "-C", remote, "merge-base", "--is-ancestor", head, "ticket/A-1"]).returncode, 0)
+
+    def test_a_substituted_preflight_lets_the_run_go_on_and_says_so(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, preflight=True)
+        test_agentic_run.commit_all(self.p, "preflight on")
+        self.brief("Worker: sonnet high. Acceptance: haiku low. Review: sonnet high.")
+        other = {"claude-sonnet-5-5": {"inputTokens": 3, "outputTokens": 4, "costUSD": 0.5}}
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_REPORTED=json.dumps({"preflight": other}))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Preflight did not count, the run goes on without it: model substituted: the brief names haiku for "
+                      "the preflight", out)
+
+    def test_the_cost_of_a_run_that_ended_before_its_record_is_added_once(self):
+        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
+        crashed = {"role": "worker", "round": 1, "model": "sonnet", "start": "2026-12-16T10:00:00", "end": "2026-12-16T10:05:00",
+                   "usd": 0.75, "provider": "claude", "effective": "claude-sonnet-5-5", "error": False}
+        write(os.path.join(self.run_dir, "sessions.jsonl"), json.dumps(crashed) + "\n" + json.dumps(
+            {"role": "worker", "round": 1, "start": "2026-12-16T10:06:00", "pause_minutes": 30}) + "\n")
+        self.status("A-1", status="in-progress", model="sonnet", counted_sessions=0)
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(read(os.path.join(self.run_dir, "status.json")))["usd"], 2.25)
+        self.assertRegex(read(self.path), r" · 0 min · \$2\.25\n")
+
+    def test_the_cost_an_older_status_holds_is_not_counted_again(self):
+        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
+        earlier = {"role": "worker", "round": 1, "model": "sonnet", "usd": 0.75, "provider": "claude", "error": False}
+        write(os.path.join(self.run_dir, "sessions.jsonl"), json.dumps(earlier) + "\n")
+        self.status("A-1", status="failed", model="sonnet", usd=0.75)
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(read(os.path.join(self.run_dir, "status.json")))["usd"], 2.25)
+
     def test_an_effort_level_claude_code_does_not_take_stops_the_start_before_any_session(self):
         for brief in ("Worker: sonnet ultra. Acceptance: haiku. Review: sonnet.", "Worker: sonnet. Acceptance: haiku minimal."):
             with self.subTest(brief=brief):
                 self.brief(brief)
                 out, err, code = self.start("ok")
                 self.assertEqual(code, 4, out + err)
-                self.assertRegex(err, r"Brief of A-1: Claude Code takes no effort level '(ultra|minimal)' \((sonnet|haiku)\); "
+                self.assertRegex(err, r"Brief of A-1, (sonnet|haiku): Claude Code takes no effort level '(ultra|minimal)'; "
                                       r"it takes low, medium, high, xhigh, max")
                 self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
 
@@ -169,6 +244,30 @@ class Substitution(test_agentic_run.Case):
     def test_a_session_that_reports_no_model_is_recorded_as_not_reported_and_judged_by_nothing_else(self):
         self.assertEqual(self.finish("opus", {}), ("", "not reported", False))
 
+    def test_where_cost_and_tokens_tell_nothing_the_named_model_among_them_counts(self):
+        for requested, usage, effective, error in (
+                ("sonnet", {"claude-haiku-5-5": {}, "claude-sonnet-5-5": {}}, "claude-sonnet-5-5", False),
+                ("opus", {"claude-haiku-5-5": {"costUSD": 0}, "claude-sonnet-5-5": {"costUSD": 0}}, "claude-haiku-5-5", True)):
+            with self.subTest(requested=requested):
+                self.assertEqual(self.finish(requested, usage)[1:], (effective, error))
+
+    def test_a_context_suffix_on_either_side_names_the_same_model(self):
+        for requested, reported in (("sonnet", "claude-sonnet-5-5[1m]"), ("sonnet[1m]", "claude-sonnet-5-5"),
+                                    ("claude-sonnet-5-5[1m]", "claude-sonnet-5-5")):
+            with self.subTest(requested=requested, reported=reported):
+                self.assertEqual(self.finish(requested, {reported: {"costUSD": 1}}), ("", reported, False))
+
+    def test_a_session_that_failed_keeps_its_own_message_and_a_usage_limit_stays_one(self):
+        limit = "You've hit your 5-hour limit · resets 3:10pm (Europe/Berlin)"
+        answer = {"is_error": True, "num_turns": 1, "total_cost_usd": 0.01, "session_id": "s", "usage": {}, "result": limit,
+                  "modelUsage": {"claude-haiku-5-5": {"outputTokens": 40, "costUSD": 0.01}}}
+        proc = subprocess.Popen([sys.executable, "-c", "print(%r)" % json.dumps(answer)], text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc.tr_model = "opus"
+        sessions = ar.Sessions(self.p, self.p, self.p, [{}], {})
+        self.assertEqual(sessions.finish(proc, "worker", 1), limit)
+        self.assertEqual(sessions.limited, ("worker", 1))
+
 
 class RolePlan(test_agentic_run.Case):
     def test_the_defaults_give_model_and_effort_per_role_and_the_brief_and_the_override_win(self):
@@ -176,6 +275,14 @@ class RolePlan(test_agentic_run.Case):
         write(os.path.join(self.p, ".agentic-run", "A-1", "brief.md"), "Review: sonnet xhigh\n")
         self.assertEqual(ar.session_choices({"id": "A-1", "effort": "S"}, c, "opus", self.p),
                          (("opus", "medium"), ("haiku", "low"), ("sonnet", "xhigh")))
+
+
+class Efforts(test_agentic_run.Case):
+    def test_a_default_effort_claude_code_does_not_take_is_refused_with_the_levels_it_takes(self):
+        c = {"model_defaults": {effort: [["sonnet", "ultra"], ["haiku", "low"], ["opus", "high"]] for effort in ("S", "M", "L")}}
+        out, err, code = run(ar.session_choices, {"id": "A-1", "effort": "S"}, c)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("low, medium, high, xhigh, max", err)
 
 
 class OldRecords(test_agentic_run.Case):
@@ -536,6 +643,29 @@ class PiContainer(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(at.run, "review.json")))
         self.assertEqual(json.loads(at.out)["result"], pi_harness.REFUSED)
 
+    def test_the_holder_of_the_sign_in_answers_no_container_but_the_agent_of_its_session(self):
+        at = self.layout("foreign")
+        for stale in glob.glob(os.path.join(self.fake, "*.json*")) + glob.glob(os.path.join(self.fake, "taken")):
+            os.remove(stale)
+        write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}, {"text": "LEAKED"}]))
+        name = self.prefix + "-foreign"
+        session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.2-sol", "", "role", "go")
+        requests = os.path.join(self.fake, "requests.jsonl")
+        deadline = time.time() + 120
+        while not os.path.exists(requests):
+            self.assertLess(time.time(), deadline, "the request of the agent did not arrive")
+            time.sleep(0.5)
+        addresses = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", name + "-provider").stdout.split()
+        answers = [docker("run", "--rm", "--network", network, "--entrypoint", "node", pi_harness.image(), "--input-type=module",
+                          "-e", FOREIGN_PROBE, pi_harness.PROVIDER_ALIAS, *addresses).stdout
+                   for network in ("bridge", name + "-net")]
+        docker("kill", name)
+        session.communicate()
+        self.assertEqual(len(addresses), 2, "on the internal network and its own egress network, not the default bridge")
+        self.assertNotIn("LEAKED", "".join(answers))
+        self.assertEqual(len(read(requests).splitlines()), 1, "only the request of the agent reached the provider")
+        self.assertIn("403", answers[1], "the session network reaches the listener, which refuses a request without the key")
+
     def test_a_session_past_its_time_limit_ends_without_a_result_and_leaves_nothing(self):
         with mock.patch.object(pi_harness, "SECONDS", 20):
             at = self.session(lambda at: [{"hang": True}], "limit")
@@ -559,6 +689,17 @@ class PiContainer(unittest.TestCase):
         self.assertEqual(self.left(), [])
 
 
+FOREIGN_PROBE = """
+for (const host of process.argv.slice(1)) {
+  try {
+    const answer = await fetch("http://" + host + ":8080/backend-api/codex/responses", {method: "POST", body: "{}",
+      headers: {authorization: "Bearer a.b.not-the-key"}, signal: AbortSignal.timeout(5000)});
+    console.log(host, answer.status, await answer.text());
+  } catch (error) {
+    console.log(host, "unreachable", error.cause ? error.cause.code : error.name);
+  }
+}
+"""
 STOPPED_RUNNER = r"""
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -577,7 +718,8 @@ session.communicate()
 
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution, RolePlan, OldRecords, PiReview, PiContainer) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution, RolePlan, Efforts, OldRecords, PiReview, PiContainer)
+                              for name in vars(case)
                               if name.startswith("test_"))
 
 

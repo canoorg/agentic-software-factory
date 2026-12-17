@@ -612,17 +612,22 @@ class Watchdog(Case):
 
 class Record(Case):
     def test_status_file(self):
+        """The cost is that of the sessions of the run folder, each counted once."""
         c = self.contract()
-        ar.record(self.p, c, "A-1", "blocked", "opus", 2, "abc", "a | b\n  c", usd=1.234, minutes=5)
+        sessions = os.path.join(self.p, ".agentic-run", "A-1", "sessions.jsonl")
+        write(sessions, json.dumps({"role": "worker", "round": 1, "end": "1", "usd": 1.234}) + "\n")
+        ar.record(self.p, c, "A-1", "blocked", "opus", 2, "abc", "a | b\n  c", minutes=5)
         path = os.path.join(self.p, ".agentic-run", "A-1", "status.json")
         self.assertEqual(json.loads(read(path)), {
             "status": "blocked", "date": TODAY, "model": "opus", "rounds": "2", "commit": "abc", "note": "a / b c",
-            "runs": 1, "usd": 1.23, "minutes": 5, "e2e": []})
-        ar.record(self.p, c, "A-1", "open", usd=1, minutes=2)
+            "runs": 1, "usd": 1.23, "counted_sessions": 1, "minutes": 5, "e2e": []})
+        with open(sessions, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"role": "worker", "round": 2, "end": "2", "usd": 1}) + "\n")
+        ar.record(self.p, c, "A-1", "open", minutes=2)
         st = json.loads(read(path))
         self.assertEqual((st["runs"], st["usd"], st["minutes"], st["note"], st["model"]), (2, 2.23, 7, "–", "opus"))
         ar.record(self.p, c, "A-1", "open")
-        self.assertEqual(json.loads(read(path))["runs"], 2)
+        self.assertEqual((json.loads(read(path))["runs"], json.loads(read(path))["usd"]), (2, 2.23))
 
     def test_a_status_without_model_rounds_or_commits_keeps_them(self):
         c = self.contract()
@@ -862,6 +867,18 @@ class Check(Case):
         bad = [l for l in lines if l.startswith("Not ready: ")][0]
         for what in ("Agent agentic-reviewer", "Tool no-such-tool-xyz", "Service Down"):
             self.assertIn(what, bad)
+
+    def test_a_git_older_than_2_40_is_missing_and_a_newer_one_ok(self):
+        self.contract()
+        self.ticket("A-1")
+        self.git_project()
+        shim = write(os.path.join(self.root, "bin", "git"), "#!/bin/sh\n[ \"$1\" = --version ] && { echo \"git version $FAKE_GIT\"; exit 0; }\n"
+                     "exec %s \"$@\"\n" % shutil.which("git"))
+        os.chmod(shim, 0o755)
+        for version, line in (("2.39.5", "MISSING   Git 2.40 or newer  git version 2.39.5"), ("2.40.0", "OK        Git 2.40 or newer")):
+            with mock.patch.dict(os.environ, {"PATH": os.path.dirname(shim) + os.pathsep + os.environ["PATH"], "FAKE_GIT": version}), \
+                    mock.patch.object(ar, "capacity", return_value=dict(CAP)):
+                self.assertIn(line, run(ar.cmd_check, argparse.Namespace(project=self.p))[0].splitlines())
 
     def test_dirty_repo_is_missing(self):
         """The owner inbox may be dirty."""
@@ -2680,11 +2697,18 @@ class Start(Case):
             ("A-4", "refused", "lint", ["A-4"]), ("A-1", "started", "passed", [])])
         self.assertTrue(all(sorted(l) == ["cause", "id", "named", "outcome", "ticket", "time", "version"] for l in lines))
 
-    def test_every_start_line_names_the_version_of_the_factory_that_ran_it_and_whether_it_is_the_installed_one(self):
+    def test_every_start_line_names_the_version_of_the_factory_that_ran_it(self):
         self.assertEqual(self.start("ok")[2], 0)
-        self.assertEqual(self.records("starts.jsonl")[-1]["version"], {
+        self.assertEqual(self.records("starts.jsonl")[-1]["version"], ar.factory_version(self.p))
+        self.assertEqual(ar.factory_version(self.p) | {"installed": None}, {
             "cli": ar.digest(os.path.join(HERE, "agentic-run.py")),
-            "rules": ar.digest(os.path.join(self.p, ".claude", "agentic-run.json"), self.defaults), "installed": False})
+            "rules": ar.digest(os.path.join(self.p, ".claude", "agentic-run.json"), self.defaults), "installed": None})
+
+    def test_the_factory_is_the_installed_one_only_when_it_runs_from_the_claude_folder_of_the_home(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(ar, "HOME", home):
+            self.assertIs(ar.factory_version(self.p)["installed"], False)
+            os.symlink(os.path.abspath(os.path.join(HERE, "..", "..", "..")), os.path.join(home, ".claude"))
+            self.assertIs(ar.factory_version(self.p)["installed"], True)
 
     def test_a_start_runs_alike_beside_counted_completions_whose_samples_and_token_table_are_missing(self):
         write(os.path.join(self.p, ".agentic-run", "starts.jsonl"), "".join(json.dumps(
@@ -3027,16 +3051,6 @@ class RunnerImage(unittest.TestCase):
         runs_on = re.search(r"^\s*runs-on: ubuntu-(\d+\.\d+)$", workflow, re.M)
         self.assertTrue(image and runs_on, "image or runs-on not found")
         self.assertEqual(image.group(1), runs_on.group(1))
-
-    def test_test_as_runner_runs_the_suites_the_workflow_runs(self):
-        def suites(text):
-            return set(re.findall(r"python3 skills/agentic-run/scripts/(test_\w+\.py)\s*(?:\|\||$)", text, re.M))
-
-        script = read(os.path.join(HERE, "test-as-runner.sh"))
-        workflow = read(os.path.join(HERE, "..", "..", "..", ".github", "workflows", "tests.yml"))
-        self.assertEqual(suites(script), suites(workflow))
-        self.assertIn("test_role_sessions.py", suites(script))
-        self.assertNotEqual(suites(script.replace("test_role_sessions.py", "test_gone.py")), suites(workflow))
 
 
 SANDBOX_ANSWERS = ("merge_request_opened", "merge_request_auto_merge_set", "merge_request_after_green",
@@ -4480,7 +4494,6 @@ class MergeRequest(Case):
         self.assertEqual({name: v for name, v in forced.items() if v},
                          {"push_with_lease": ["--force-with-lease=%s:%s"],
                           "remove_worktree": ["--force"],
-                          "work_checkouts": ["--force"],
                           "main": ["--force"]})
         self.assertEqual(sorted(name for name, values in held.items() if "push" in values),
                          ["delete_remote_branches", "push_new_branch", "push_with_lease"])
@@ -6269,8 +6282,9 @@ class Report(Case):
             {"proof": "make p", "result": "failed", "date": TODAY, "minutes": 2.5},
             {"proof": "make p", "result": "passed", "date": TODAY}])
         write(os.path.join(self.p, ".agentic-run", "A-2", "sessions.jsonl"), "".join(j(e) + "\n" for e in (
-            {"role": "worker", "round": 1, "model": "sonnet"}, {"role": "review", "model": "opus"},
-            {"role": "worker", "round": 2, "model": "sonnet"}, {"role": "worker", "round": 3, "model": "opus"})) + "broken line\n")
+            {"role": "worker", "round": 1, "model": "sonnet", "usd": 0.5}, {"role": "review", "model": "opus", "usd": 1.0},
+            {"role": "worker", "round": 2, "model": "sonnet", "usd": 1.0},
+            {"role": "worker", "round": 3, "model": "opus", "usd": 1.0})) + "broken line\n")
         self.ticket("A-3")
         self.status("A-3", status="blocked", model="opus", rounds="1", usd=0.25, minutes=7)
         self.ticket("A-4", title="Fix: later")
@@ -6437,6 +6451,112 @@ class MasterCommands(Case):
         nothing = os.path.join(self.root, "typo")
         self.assertEqual(self.call("next", nothing)[2], 4)
         self.assertFalse(os.path.exists(nothing))
+
+
+def minutes_ago(minutes):
+    return (datetime.datetime.now() - datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+class View(Case):
+    """`ar view`: the states told apart, hostile text shown as text, nothing written."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract()
+        columns = mock.patch.dict(os.environ, {"COLUMNS": "100"})
+        columns.start()
+        self.addCleanup(columns.stop)
+
+    def event(self, tid, minutes, state, round_no, waiting_for):
+        path = os.path.join(self.p, ".agentic-run", tid, "events.jsonl")
+        with open(path if os.path.isdir(os.path.dirname(path)) else write(path, ""), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": minutes_ago(minutes), "state": state, "round": round_no,
+                                "waiting_for": waiting_for, "id": uuid.uuid4().hex}) + "\n")
+
+    def view(self, *projects):
+        out, err, code = run(ar.cmd_view, argparse.Namespace(projects=list(projects or [self.p]), every=None))
+        return out, code
+
+    def line_of(self, out, tid):
+        return next(l for l in out.splitlines() if l.split()[:1] == [tid])
+
+    def test_a_running_ticket_shows_its_role_round_and_minutes_in_that_step(self):
+        self.ticket("A-1")
+        self.status("A-1", status="in-progress", model="sonnet")
+        self.event("A-1", 30, "worker", 1, "session:worker")
+        self.event("A-1", 14, "worker", 2, "session:worker")
+        self.ticket("A-2")
+        self.status("A-2", status="in-progress", model="opus")
+        self.event("A-2", 3, "checkers", 1, "session:acceptance,session:review")
+        out, code = self.view()
+        self.assertIsNone(code)
+        self.assertIn("worker · round 2 · 14 min · sonnet · Title A-1", self.line_of(out, "A-1"))
+        self.assertIn("acceptance, review · round 1 · 3 min · opus · Title A-2", self.line_of(out, "A-2"))
+
+    def test_a_waiting_ticket_names_whom_it_waits_for_and_why(self):
+        for tid in ("B-1", "B-2", "B-3", "B-4", "B-5", "B-6"):
+            self.ticket(tid)
+        self.status("B-1", status="waiting-for-merge", note="merge request !7 is open")
+        self.event("B-1", 5, "waiting-for-merge", 1, "merge")
+        self.status("B-2", status="waiting-for-pipeline", note="pipeline 42 running")
+        self.status("B-3", status="waiting-for-owner", note="needs the DNS entry")
+        self.status("B-4", status="in-progress")
+        self.event("B-4", 2, "waiting-for-lock", 1, "lock:merge-app")
+        self.status("B-5", status="blocked", note="blocker.md: no token")
+        self.status("B-6", status="open", note="Session aborted: usage limit")
+        out, _ = self.view()
+        self.assertIn("waiting-for-merge · merge request: merge request !7 is open",
+                      self.line_of(out, "B-1"))
+        self.assertIn("waiting-for-pipeline · pipeline: pipeline 42 running", self.line_of(out, "B-2"))
+        self.assertIn("waiting-for-owner · you: needs the DNS entry", self.line_of(out, "B-3"))
+        self.assertIn("waits for lock merge-app · round 1 · 2 min", self.line_of(out, "B-4"))
+        self.assertIn("blocked · master: blocker.md: no token", self.line_of(out, "B-5"))
+        self.assertIn("open · master: Session aborted: usage limit", self.line_of(out, "B-6"))
+        waiting = [l.split()[0] for l in out.splitlines() if l.startswith("  B-") and "round" not in l]
+        self.assertEqual(waiting[0], "B-3")
+
+    def test_hostile_text_is_shown_as_text_without_control_characters_and_no_line_is_wider_than_the_pane(self):
+        hostile = "<script>alert(1)</script> \x1b[2J\x1b]0;owned\x07 \u202egnp.exe " + "x" * 400
+        self.ticket("H-1", title=hostile)
+        self.status("H-1", status="in-progress")
+        self.event("H-1", 1, "worker", 1, "session:worker")
+        self.ticket("H-2")
+        self.status("H-2", status="waiting-for-owner", note=hostile)
+        write(os.path.join(self.p, "docs", "workflow", "decisions.md"), "# Owner inbox\n\n## 2026-12-01 · H-1 · " + hostile + "\n")
+        write(os.path.join(self.p, ".agentic-run", "H-1", "review.json"),
+              json.dumps({"round": "\x1b[31m1", "findings": [{"severity": hostile}, "not an object"]}))
+        with mock.patch.dict(os.environ, {"COLUMNS": "60"}):
+            out, _ = self.view()
+        self.assertFalse(re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]", out), repr(out))
+        self.assertIn("<script>alert(1)</script>", out)
+        self.assertTrue(all(len(l) <= 60 for l in out.splitlines()), max(out.splitlines(), key=len))
+        self.assertTrue(self.line_of(out, "H-2").endswith("…"))
+
+    def test_the_view_writes_nothing_into_the_project_not_even_the_command_record(self):
+        init_repo(self.p)
+        self.ticket("K-1")
+        self.status("K-1", status="in-progress")
+        self.event("K-1", 1, "worker", 1, "session:worker")
+        commit_all(self.p)
+
+        def tree():
+            return {os.path.join(d, f): (os.stat(os.path.join(d, f)).st_mtime_ns, read(os.path.join(d, f)) if ".git" not in d else "")
+                    for d, dirs, files in os.walk(self.p) for f in files} | {d: "dir" for d, _, _ in os.walk(self.p)}
+
+        before = tree()
+
+        class GivenArguments(argparse.ArgumentParser):
+            def parse_args(self, args=None, namespace=None):
+                return super().parse_args(["view", self.p_], namespace)
+
+        GivenArguments.p_ = self.p
+        env = {k: v for k, v in os.environ.items() if k != "AGENTIC_RUN_ID"}
+        with mock.patch.dict(os.environ, env, clear=True), for_script_only("argparse", ArgumentParser=GivenArguments):
+            out, _, code = run(ar.main)
+        self.assertIsNone(code)
+        self.assertIn("K-1", out)
+        self.assertEqual(tree(), before)
+
 
 
 class FoundField(Case):
@@ -7697,95 +7817,6 @@ class Workflow(unittest.TestCase):
         self.assertEqual(workflow_problems(text), [f"missing scan command: {SCAN_COMMAND}"])
 
 
-GITLAB_PIPELINE = os.path.join(REPO_ROOT, ".gitlab-ci.yml")
-SUITE = re.compile(r"^\s*(?:run:|-)\s+(?:runuser -u tester -- )?(python3 skills/agentic-run/scripts/test_\w+\.py(?: \w+)*)\s*$", re.M)
-IMAGE = re.compile(r"^\s*(?:image|name):\s*(\S*[:/]\S*)\s*$", re.M)
-PIPELINE_KEYWORDS = ("workflow", "variables", "default", "stages", "include")
-CREDENTIAL_KEYWORDS = re.compile(r"^\s*(id_tokens|secrets):|\$\{?(CI_JOB_TOKEN|CI_JOB_JWT\w*|CI_REGISTRY_PASSWORD|CI_DEPLOY_PASSWORD)\b", re.M)
-
-
-def suites(text):
-    return sorted(SUITE.findall(text))
-
-
-def pipeline_jobs(text):
-    """{name: body} of every job of a GitLab pipeline file; a key starting with a dot is a template, no job."""
-    return {name: body for name, body in re.findall(r"^([\w.-]+):[^\n]*\n((?:[ \t]+.*\n|\n)*)", text, re.M)
-            if not name.startswith(".") and name not in PIPELINE_KEYWORDS}
-
-
-def gitlab_problems(text, github_text, suite_files):
-    """What keeps the GitLab pipeline of this repo from being the gate the GitHub workflow is."""
-    gitlab, github = set(suites(text)), set(suites(github_text))
-    problems = ["suite only in GitHub: %s" % s for s in sorted(github - gitlab)]
-    problems += ["suite only in GitLab: %s" % s for s in sorted(gitlab - github)]
-    named = {s.split()[1].rsplit("/", 1)[1] for s in github | gitlab}
-    problems += ["suite in neither pipeline: %s" % f for f in sorted(set(suite_files) - named)]
-    if not re.search(r"^workflow:\n  rules:\n    - if: \$CI_COMMIT_BRANCH\n(?!    -)", text, re.M):
-        problems.append("the pipeline does not run on every branch")
-    problems += ["image not pinned by digest: %s" % i for i in IMAGE.findall(text) if not re.search(r"@sha256:[0-9a-f]{64}$", i)]
-    problems += ["a job can pass while failing: %s" % m for m in re.findall(r"^\s*(allow_failure:.*|when: manual.*|.*\|\| true.*)$", text, re.M)]
-    problems += ["a credential reaches a job: %s" % m.group(0).strip() for m in CREDENTIAL_KEYWORDS.finditer(text)]
-    jobs = pipeline_jobs(text)
-    problems += ["job without a timeout: %s" % name for name, body in jobs.items() if not re.search(r"^  timeout: \d+m$", body, re.M)]
-    scans = [name for name, body in jobs.items() if re.search(r"^\s*- %s\s*$" % re.escape(SCAN_COMMAND), body, re.M)]
-    if not scans:
-        problems.append("missing scan command: %s" % SCAN_COMMAND)
-    elif not re.search(r'^    GIT_DEPTH: "0"$', jobs[scans[0]], re.M):
-        problems.append("the secret scan does not read the whole history")
-    return problems
-
-
-class GitLabPipeline(unittest.TestCase):
-    """The pipeline on GitLab, the source of truth, runs what the workflow on GitHub, the mirror, runs."""
-
-    def problems(self, text=None, github=None, files=None):
-        with open(GITLAB_PIPELINE, encoding="utf-8") as f:
-            gitlab = f.read() if text is None else text
-        with open(WORKFLOW, encoding="utf-8") as f:
-            github = f.read() if github is None else github
-        files = files or [n for n in os.listdir(HERE) if re.fullmatch(r"test_\w+\.py", n)]
-        return gitlab_problems(gitlab, github, files)
-
-    def text(self):
-        with open(GITLAB_PIPELINE, encoding="utf-8") as f:
-            return f.read()
-
-    def test_the_pipeline_runs_every_suite_of_the_workflow_and_is_clean(self):
-        self.assertEqual(self.problems(), [])
-
-    def test_a_suite_missing_in_either_file_is_found(self):
-        line = "python3 skills/agentic-run/scripts/test_rotate_token.py"
-        self.assertEqual(self.problems(text=self.text().replace(line, "true")), ["suite only in GitHub: " + line])
-        with open(WORKFLOW, encoding="utf-8") as f:
-            github = f.read().replace(line, "true")
-        self.assertEqual(self.problems(github=github), ["suite only in GitLab: " + line])
-
-    def test_a_suite_file_in_neither_pipeline_is_found(self):
-        files = [n for n in os.listdir(HERE) if re.fullmatch(r"test_\w+\.py", n)] + ["test_new_part.py"]
-        self.assertEqual(self.problems(files=files), ["suite in neither pipeline: test_new_part.py"])
-
-    def test_an_image_pinned_by_tag_alone_is_found(self):
-        text = re.sub(r"(image: \S+?)@sha256:[0-9a-f]{64}", r"\1", self.text(), count=1)
-        self.assertEqual([p.split(":")[0] for p in self.problems(text=text)], ["image not pinned by digest"])
-
-    def test_a_job_that_can_pass_while_failing_or_runs_without_end_is_found(self):
-        text = self.text().replace("  timeout: ", "  allow_failure: true\n  timeout: ", 1)
-        self.assertEqual(self.problems(text=text), ["a job can pass while failing: allow_failure: true"])
-        text = re.sub(r"^  timeout: \d+m\n", "", self.text(), count=1, flags=re.M)
-        self.assertEqual([p.split(":")[0] for p in self.problems(text=text)], ["job without a timeout"])
-
-    def test_a_credential_in_a_job_is_found(self):
-        text = self.text().replace("  timeout: ", "  id_tokens:\n    GCP:\n      aud: x\n  timeout: ", 1)
-        self.assertEqual(self.problems(text=text), ["a credential reaches a job: id_tokens:"])
-
-    def test_a_shallow_scan_and_a_pipeline_that_skips_branches_are_found(self):
-        self.assertEqual(self.problems(text=self.text().replace('GIT_DEPTH: "0"', 'GIT_DEPTH: "20"')),
-                         ["the secret scan does not read the whole history"])
-        text = self.text().replace("    - if: $CI_COMMIT_BRANCH\n", "    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH\n")
-        self.assertEqual(self.problems(text=text), ["the pipeline does not run on every branch"])
-
-
 def allow_file_problems(text):
     allowlists = tomllib.loads(text).get("allowlists", [])
     problems = []
@@ -8420,6 +8451,9 @@ class QaStart(QaCase):
         err = self.refused(model="x1")
         self.assertIn("'x1'", err)
         self.assertIn("no session launch for provider 'other'", err)
+
+    def test_an_effort_claude_code_does_not_take_exits_4_before_any_session(self):
+        self.assertIn("Claude Code takes no effort level 'ultra'; it takes low, medium, high, xhigh, max", self.refused(effort="ultra"))
 
     def test_the_contract_must_say_batch(self):
         self.contract(qa="off")
@@ -9317,6 +9351,19 @@ class QaControl(QaCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(read(os.path.join(self.p, ".agentic-run", "qa", ".control", kept[0], "marker.txt")), "first")
         self.assertFalse(os.path.exists(os.path.join(self.control, "marker.txt")))
+
+    def test_earlier_runs_of_the_same_second_keep_their_folders_in_the_order_they_ran(self):
+        runs = os.path.join(self.p, ".agentic-run", "qa")
+        for n in ("first", "second", "third"):
+            self.qa("ok")
+            write(os.path.join(self.control, "marker.txt"), n)
+            for base in (runs, os.path.join(runs, ".control")):
+                os.utime(os.path.join(base, "milestone"), (1_800_000_000, 1_800_000_000))
+        self.qa("ok")
+        kept = sorted(d for d in os.listdir(os.path.join(runs, ".control")) if d.startswith("milestone-"))
+        self.assertEqual(kept, ["milestone-20270115T080000", "milestone-20270115T080000-2", "milestone-20270115T080000-3"])
+        self.assertEqual([read(os.path.join(runs, ".control", d, "marker.txt")) for d in kept], ["first", "second", "third"])
+        self.assertEqual(sorted(d for d in os.listdir(runs) if d.startswith("milestone-")), kept)
 
 
 class QaLines(QaCase):
