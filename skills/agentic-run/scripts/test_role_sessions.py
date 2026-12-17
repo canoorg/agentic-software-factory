@@ -2,6 +2,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -273,6 +274,22 @@ class StandInRequest(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def install(case):
+    """An installation in the temp folder of the case: its defaults file, which the runner reads, and the key reader beside
+    the files of its skills, so the reader reads the same files."""
+    root = os.path.join(case.root, "install")
+    scripts = os.path.join(root, "skills", "agentic-run", "scripts")
+    os.makedirs(scripts)
+    for name in ("provider_key.py", "gitlab_token.py"):
+        shutil.copy(os.path.join(test_agentic_run.HERE, name), scripts)
+    case.defaults = os.path.join(root, "agentic-run.defaults.json")
+    for name, value in (("DEFAULTS", case.defaults), ("KEY_READER", os.path.join(scripts, "provider_key.py"))):
+        patch = mock.patch.object(ar, name, value)
+        patch.start()
+        case.addCleanup(patch.stop)
+    return root, scripts
+
+
 class Routes(test_agentic_run.Start):
     """Each session reaches the provider its model names, with the key of that provider. The fake CLI does what Claude Code
     2.1.325 was seen to do against a stand-in server (ADR-054): the `env` of `--settings` over the environment, the key from
@@ -281,6 +298,7 @@ class Routes(test_agentic_run.Start):
 
     def setUp(self):
         super().setUp()
+        self.installation, self.scripts = install(self)
         claude = Path(self.root, "bin", "claude")
         os.replace(claude, str(claude) + ".fake")
         Path(write(str(claude), "#!" + sys.executable + ROUTED)).chmod(0o755)
@@ -288,16 +306,17 @@ class Routes(test_agentic_run.Start):
         self.keys(CANARIES)
         self.deepseek, self.litellm = StandIn(self), StandIn(self)
         self.providers(self.deepseek.address)
-        write(os.path.join(self.root, "agentic-run.local.json"), json.dumps({
+        write(os.path.join(self.installation, "agentic-run.local.json"), json.dumps({
             "providers": {"litellm": {"cli": "claude", "address": self.litellm.address, "key": "LITELLM_API_KEY"}},
             "models": {"coder": {"provider": "litellm", "usd_per_million_tokens": CODER_PRICE}}}))
 
     def keys(self, keys):
         write(os.path.join(self.root, "bin", "keys.json"), json.dumps(keys))
 
-    def providers(self, address, **models):
+    def providers(self, address, others=None, **models):
         write(self.defaults, json.dumps({
-            "providers": {"claude": {"cli": "claude"}, "deepseek": {"cli": "claude", "address": address, "key": "DEEPSEEK_API_KEY"}},
+            "providers": dict({"claude": {"cli": "claude"},
+                               "deepseek": {"cli": "claude", "address": address, "key": "DEEPSEEK_API_KEY"}}, **others or {}),
             "models": dict({"sonnet": {"provider": "claude"}, "haiku": {"provider": "claude"},
                             "deepseek-flash": {"provider": "deepseek", "usd_per_million_tokens": FLASH_PRICE}}, **models),
             "budget_usd": {"S": 1, "M": 1, "L": 1}, "overrun_factor": 2}))
@@ -359,24 +378,55 @@ class Routes(test_agentic_run.Start):
                 self.assertEqual(git(self.p, "log", "--format=%s", "main", "--", "built.txt"), "")
 
     def test_a_model_that_would_be_mapped_in_silence_an_address_without_tls_or_a_paid_model_without_price_is_refused(self):
-        self.providers("http://gateway.example", **{
+        """No refusal reaches the secret store of the machine: the fake `security` stands in for it."""
+        with mock.patch.dict(os.environ, PATH=self.path_env):
+            self.refusals()
+
+    def refusals(self):
+        self.providers("http://gateway.example", {
+            "gitlab": {"cli": "claude", "address": "https://g.example", "key": "GITLAB_TOKEN"},
+            "twin": {"cli": "claude", "address": "https://t.example", "key": "LITELLM_API_KEY"}}, **{
             "claude-opus-5-5": {"provider": "deepseek", "usd_per_million_tokens": FLASH_PRICE},
             "opus[1m]": {"provider": "deepseek", "usd_per_million_tokens": FLASH_PRICE},
-            "unpriced": {"provider": "deepseek"}})
+            "unpriced": {"provider": "deepseek"},
+            "on-gitlab": {"provider": "gitlab", "usd_per_million_tokens": FLASH_PRICE},
+            "on-twin": {"provider": "twin", "usd_per_million_tokens": FLASH_PRICE}})
         c = self.contract(repos={"app": {"path": ".", "checklist": "core"}})
         for model, said in (("claude-opus-5-5", "would be mapped in silence"), ("opus[1m]", "would be mapped in silence"),
-                            ("deepseek-flash", "has no TLS and is not this machine"), ("unpriced", "has no price")):
+                            ("deepseek-flash", "has no TLS and is not this machine"), ("unpriced", "has no price"),
+                            ("on-gitlab", "names the GitLab token as its key"),
+                            ("on-twin", "names the key of provider litellm"), ("coder", "names the key of provider twin")):
             with self.subTest(model=model):
                 message, _ = ar.model_problem(c, "worker", model)
                 self.assertIn(said, message)
         self.providers("http://localhost:1")
-        with mock.patch.dict(os.environ, PATH=self.path_env):
-            self.assertIsNone(ar.model_problem(self.contract(repos={"app": {"path": ".", "checklist": "core"}}), "worker",
-                                               "deepseek-flash"))
+        os.remove(os.path.join(self.installation, "agentic-run.local.json"))
+        self.assertIsNone(ar.model_problem(self.contract(repos={"app": {"path": ".", "checklist": "core"}}), "worker",
+                                           "deepseek-flash"))
+
+
+class KeyReader(test_agentic_run.Case):
+    """The reader Claude Code runs as apiKeyHelper prints the key of a provider of its own installation and nothing else."""
+
+    def test_it_prints_only_the_key_a_provider_of_the_installation_names_and_never_the_gitlab_token(self):
+        root, scripts = install(self)
+        write(os.path.join(self.root, "bin", "keys.json"), json.dumps(dict(CANARIES, GITLAB_TOKEN="glpat-canary", SHARED="s")))
+        Path(write(os.path.join(self.root, "bin", "security"), SECURITY)).chmod(0o755)
+        write(os.path.join(root, "agentic-run.defaults.json"), json.dumps({"providers": {
+            "deepseek": {"key": "DEEPSEEK_API_KEY"}, "gitlab": {"key": "GITLAB_TOKEN"},
+            "one": {"key": "SHARED"}, "two": {"key": "SHARED"}}}))
+        write(os.path.join(root, "agentic-run.local.json"), json.dumps({"providers": {"litellm": {"key": "LITELLM_API_KEY"}}}))
+        env = dict(os.environ, PATH=os.path.join(self.root, "bin") + os.pathsep + os.environ["PATH"])
+        for name, printed in (("deepseek", CANARIES["DEEPSEEK_API_KEY"]), ("litellm", CANARIES["LITELLM_API_KEY"]),
+                              ("gitlab", ""), ("one", ""), ("DEEPSEEK_API_KEY", ""), ("GITLAB_TOKEN", "")):
+            with self.subTest(name=name):
+                done = subprocess.run([sys.executable, os.path.join(scripts, "provider_key.py"), name], env=env,
+                                      capture_output=True, text=True)
+                self.assertEqual((done.stdout.strip(), done.returncode == 0), (printed, bool(printed)), done.stderr)
 
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution, Routes) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution, Routes, KeyReader) for name in vars(case)
                               if name.startswith("test_"))
 
 

@@ -1,13 +1,11 @@
 """The GitLab token of the sessions: the one name of its entry in the secret store of the system and the one way to read and write it.
-The keys of the providers with an address are read the same way, each from the entry its provider names; run as a script with
-that name, it prints the key, as Claude Code's `apiKeyHelper` takes it (ADR-054).
+provider_key.py reads the keys of the providers with an address through read_token.
 
 macOS keeps it in the Keychain (`security`), Linux in the Secret Service (`secret-tool`). The token goes through standard
 input or output only, never into an argument."""
 import getpass
 import shutil
 import subprocess
-import sys
 
 KEYCHAIN_SERVICE = "GITLAB_TOKEN"
 KEYCHAIN_READ = ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]
@@ -35,9 +33,3 @@ def write_token(new):
     written = subprocess.run(command, input=given, capture_output=True, text=True, timeout=30)
     return written.returncode == 0 and read_token() == new
 
-
-if __name__ == "__main__":
-    key = read_token(sys.argv[1])
-    if not key:
-        sys.exit("no secret in the entry %s" % sys.argv[1])
-    print(key)

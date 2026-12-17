@@ -90,6 +90,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from guard import QA_BUILTIN_TOOLS, QA_REFUSED_TOOLS, QA_TOOLS, blocked, reads_owner_credential  # noqa: E402
 from gitlab_token import KEYCHAIN_SERVICE, read_token  # noqa: E402
+from provider_key import key_problem  # noqa: E402
 import pi_harness  # noqa: E402
 
 HOME = os.path.expanduser("~")
@@ -184,7 +185,7 @@ MODEL_VARIABLES = ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MOD
 PRICED_TOKENS = {"input": "inputTokens", "cache_write": "cacheCreationInputTokens", "cache_read": "cacheReadInputTokens",
                  "output": "outputTokens"}
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
-KEY_READER = os.path.join(SKILL, "scripts", "gitlab_token.py")
+KEY_READER = os.path.join(SKILL, "scripts", "provider_key.py")
 MODELS_PER_ROLE = {"S": ("sonnet", "haiku", "sonnet"),
           "M": ("sonnet", "sonnet", "opus"),
           "L": ("opus", "sonnet", "opus")}
@@ -1122,13 +1123,13 @@ def model_problem(c, role, model):
         problem = pi_harness.problem()
         return ("Model '%s': %s" % (model, problem), "harness-not-ready") if problem else None
     if "address" in provider:
-        return routed_problem(model, name, provider, entry)
+        return routed_problem(c, model, name, provider, entry)
     if name != "claude":
         return "Model '%s': the script has no session launch for provider '%s'" % (model, name), "model-not-listed"
     return None
 
 
-def routed_problem(model, name, provider, entry):
+def routed_problem(c, model, name, provider, entry):
     """(message, cause) of the first thing that keeps a session on a provider with an address from starting, None when
     nothing does. The key is read and dropped, so a missing one stops the run before any session."""
     price = entry.get("usd_per_million_tokens")
@@ -1143,7 +1144,10 @@ def routed_problem(model, name, provider, entry):
     if not (address.scheme == "https" or address.scheme == "http" and address.hostname in LOOPBACK):
         return ("Provider '%s': the address %s has no TLS and is not this machine" % (name, provider["address"]),
                 "model-not-listed")
-    if not (isinstance(provider.get("key"), str) and read_token(provider["key"])):
+    problem = key_problem(c["providers"], name)
+    if problem:
+        return "Provider '%s': %s; one provider, one key, never GITLAB_TOKEN" % (name, problem), "model-not-listed"
+    if not read_token(provider["key"]):
         return ("Provider '%s': no key in the entry %s of the Keychain or the Secret Service; README, section 'Providers'"
                 % (name, provider.get("key")), "harness-not-ready")
     return None
@@ -1153,10 +1157,11 @@ def routed_settings(c, model):
     """The settings that send a session to a provider with an address (ADR-054): the address, the model for every name
     Claude Code may ask beside it, so no helper model or subagent asks another one, and the command that reads the key
     from the secret store whenever Claude Code needs it. {} for every other provider."""
-    provider = c.get("providers", {}).get(c.get("models", {}).get(model, {}).get("provider"), {})
+    name = c.get("models", {}).get(model, {}).get("provider")
+    provider = c.get("providers", {}).get(name, {})
     if "address" not in provider:
         return {}
-    return {"apiKeyHelper": shlex.join([sys.executable, KEY_READER, provider["key"]]),
+    return {"apiKeyHelper": shlex.join([sys.executable, KEY_READER, name]),
             "env": dict(dict.fromkeys(MODEL_VARIABLES, model), ANTHROPIC_BASE_URL=provider["address"])}
 
 

@@ -3793,6 +3793,21 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.hook("git status", [r"\bgit\b[^|;&\n]*\bpush\b"]).returncode, 0)
         self.assertEqual(self.hook("git push").returncode, 0, "no patterns: off")
 
+    def test_a_session_reads_no_key_of_a_provider_by_the_reader_a_module_or_a_secret_store(self):
+        """The provider deepseek of the installation's defaults file names DEEPSEEK_API_KEY."""
+        reader = os.path.join(HERE, "provider_key.py")
+        for command in ("python3 %s deepseek" % reader, "cd %s && python3 -m provider_key deepseek" % HERE,
+                        "python3 -c 'import provider_key; print(provider_key.read_token(\"DEEPSEEK_API_KEY\"))'",
+                        "K=$(security find-generic-password -s DEEPSEEK_API_KEY -w)",
+                        "security find-generic-password -a me -s DEEPSEEK_API_KEY -w | head -c 4",
+                        "secret-tool lookup service DEEPSEEK_API_KEY",
+                        "python3 -c \"import subprocess; subprocess.run(['security', 'find-generic-password', '-s', "
+                        "'DEEPSEEK_API_KEY', '-w'])\""):
+            self.assertEqual(self.hook(command).returncode, 2, command)
+        for command in ("cat %s" % reader, "grep -n DEEPSEEK_API_KEY README.md", "python3 -m unittest test_provider_key",
+                        "git commit -m 'read the key of deepseek with security'"):
+            self.assertEqual(self.hook(command).returncode, 0, command)
+
     def test_hook_refuses_what_it_cannot_check(self):
         env = dict(os.environ, AGENTIC_RUN_FORBIDDEN='["x"]')
         for stdin in ("not json", "[]", '{"tool_input": []}', '{"tool_input": {"command": 7}}'):
