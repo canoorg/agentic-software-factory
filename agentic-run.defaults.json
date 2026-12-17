@@ -14,6 +14,12 @@
     "pi": {
       "cli": "docker",
       "session": "docker run <agent container of pi_harness> -p --mode json --provider openai --model <model> [--thinking <level>] -- <task>"
+    },
+    "deepseek": {
+      "cli": "claude",
+      "address": "https://api.deepseek.com/anthropic",
+      "key": "DEEPSEEK_API_KEY",
+      "session": "claude -p <task> --agent <agent> --model <model> [--effort <level>] --output-format stream-json --verbose --settings <address, the model for every alias of Claude Code, apiKeyHelper>"
     }
   },
   "models": {
@@ -41,6 +47,28 @@
       "provider": "pi",
       "cost": 4,
       "for": "review on another model family than the worker: Pi in containers with Sign in with ChatGPT; the ID is in Pi 1.10.0, not tried against OpenAI"
+    },
+    "deepseek-flash": {
+      "provider": "deepseek",
+      "cost": 1,
+      "for": "mechanical work with a clear check on another model family; the code goes to DeepSeek in China (ADR-054); not tried against DeepSeek",
+      "usd_per_million_tokens": {
+        "input": 0.3,
+        "cache_write": 0.3,
+        "cache_read": 0.006,
+        "output": 1.2
+      }
+    },
+    "deepseek-v4-pro": {
+      "provider": "deepseek",
+      "cost": 2,
+      "for": "routine implementation and review on another model family than Claude; the code goes to DeepSeek in China (ADR-054); not tried against DeepSeek",
+      "usd_per_million_tokens": {
+        "input": 1.32,
+        "cache_write": 1.32,
+        "cache_read": 0.044,
+        "output": 3.96
+      }
     }
   },
   "checklists": {
