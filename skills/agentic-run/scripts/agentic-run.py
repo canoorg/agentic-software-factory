@@ -1811,6 +1811,22 @@ def project_rules(folders, main):
     return "\n\n".join("# Rules of %s, main branch\n\n%s" % (where, text) for text, where in texts.items())
 
 
+def plugin_servers(plugins):
+    """The MCP servers of the plugins a session's checklists enable, from the version Claude Code installed
+    (plugins/installed_plugins.json), named as Claude Code names a plugin's server, ${CLAUDE_PLUGIN_ROOT} replaced by the
+    plugin's folder. A plugin that is not installed brings none, as when Claude Code loads it."""
+    installed = (load_json(os.path.join(HOME, ".claude", "plugins", "installed_plugins.json")) or {}).get("plugins", {})
+    servers = {}
+    for plugin in sorted(plugins):
+        for entry in installed.get(plugin, [])[:1]:
+            root = entry.get("installPath", "")
+            found = load_json(os.path.join(root, ".mcp.json")) or {}
+            for name, server in found.get("mcpServers", found).items():
+                servers["plugin_%s_%s" % (plugin.partition("@")[0], name)] = json.loads(
+                    json.dumps(server).replace("${CLAUDE_PLUGIN_ROOT}", json.dumps(root)[1:-1]))
+    return servers
+
+
 def main_commit(cwd, main):
     """The commit of the main branch itself, refs/heads/<main>, which no tag or other ref of the same name stands for."""
     found = subprocess.run(["git", "-C", cwd, "rev-parse", "--verify", "--quiet", "refs/heads/%s^{commit}" % main],
@@ -1837,10 +1853,11 @@ class Sessions:
         main = c.get("main_branch", "main")
         self.rules = project_rules([project] + [os.path.normpath(os.path.join(project, cfg.get("path", "."))) for cfg in cfgs],
                                    main)
-        self.mcp = None
+        contract = {}
         if self.cfg.get("mcp"):
-            self.mcp = committed_text(project, main_commit(project, main) or "", self.cfg["mcp"]) or die(
-                "The MCP file %s of the contract is not on the main branch %s" % (self.cfg["mcp"], main), 4)
+            contract = result_of(committed_text(project, main_commit(project, main) or "", self.cfg["mcp"]) or "") or die(
+                "The MCP file %s of the contract is not a JSON file on the main branch %s" % (self.cfg["mcp"], main), 4)
+        self.mcp = dict(contract.get("mcpServers", {}), **plugin_servers({p for cfg in cfgs for p in cfg.get("plugins", [])}))
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)
@@ -1854,9 +1871,12 @@ class Sessions:
         if routed:
             cmd.append("--verbose")
         if self.rules:
-            cmd += ["--append-system-prompt", self.rules]
+            rules = os.path.join(self.run, "rules-%s.md" % agent)
+            with open(rules, "w", encoding="utf-8") as f:
+                f.write(self.rules)
+            cmd += ["--append-system-prompt-file", rules]
         if self.mcp:
-            cmd += ["--mcp-config", self.mcp]
+            cmd += ["--mcp-config", json.dumps({"mcpServers": self.mcp})]
         if self.cwd != self.project:
             cmd += ["--add-dir", self.project]
         cmd += list(extra)

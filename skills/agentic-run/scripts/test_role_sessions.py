@@ -383,7 +383,17 @@ class Routes(test_agentic_run.Start):
         (ADR-054). The fake loads the settings files as the sources say."""
         elsewhere = StandIn(self)
         servers = {"mcpServers": {"main": {"command": "true"}}}
-        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False, "mcp": "mcp.json"}})
+        home = os.path.join(self.root, "home")
+        plugin = os.path.join(home, ".claude", "plugins", "cache", "market", "probe", "v1")
+        write(os.path.join(plugin, ".mcp.json"), json.dumps({"probe": {"command": "python3",
+                                                                       "args": ["${CLAUDE_PLUGIN_ROOT}/server.py"]}}))
+        write(os.path.join(home, ".claude", "plugins", "installed_plugins.json"), json.dumps(
+            {"version": 2, "plugins": {"probe@market": [{"scope": "user", "installPath": plugin}]}}))
+        patch = mock.patch.object(ar, "HOME", home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False, "mcp": "mcp.json",
+                                     "plugins": ["probe@market", "absent@market"]}})
         write(os.path.join(self.p, "AGENTS.md"), "RULE-MAIN\n")
         os.symlink("AGENTS.md", os.path.join(self.p, "CLAUDE.md"))
         write(os.path.join(self.p, ".claude", "CLAUDE.md"), "@../AGENTS.md\nRULE-DOT\n")
@@ -403,8 +413,9 @@ class Routes(test_agentic_run.Start):
             args = launch["args"]
             self.assertEqual(args[args.index("--setting-sources") + 1], "user")
             self.assertIn("--strict-mcp-config", args)
-            self.assertEqual(json.loads(args[args.index("--mcp-config") + 1]), servers)
-            rules = args[args.index("--append-system-prompt") + 1]
+            self.assertEqual(json.loads(args[args.index("--mcp-config") + 1]), {"mcpServers": dict(servers["mcpServers"], **{
+                "plugin_probe_probe": {"command": "python3", "args": [plugin + "/server.py"]}})})
+            rules = read(args[args.index("--append-system-prompt-file") + 1])
             self.assertEqual((rules.count("RULE-MAIN"), rules.count("RULE-DOT"), "RULE-WORKTREE" in rules), (1, 1, False))
 
     def test_a_missing_or_refused_key_an_address_that_does_not_answer_a_limit_and_another_model_merge_nothing(self):
