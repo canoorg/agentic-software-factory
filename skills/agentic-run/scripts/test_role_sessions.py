@@ -1,8 +1,10 @@
+import http.server
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -187,8 +189,194 @@ class Substitution(test_agentic_run.Case):
                 self.assertTrue(message.startswith("model substituted: the brief names %s for the review" % requested), message)
 
 
+ROUTED = r"""
+import json, os, subprocess, sys, urllib.error, urllib.request
+args = sys.argv[1:]
+run = os.environ["FAKE_RUN"]
+settings = json.loads(args[args.index("--settings") + 1])
+env = dict(os.environ, **settings.get("env", {}))
+asked = [args[args.index("--model") + 1], env.get("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5"),
+         env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5")]
+session = os.path.abspath(__file__) + ".fake"
+with open(os.path.join(run, "launches.jsonl"), "a") as log:
+    log.write(json.dumps({"args": args, "env": dict(os.environ), "settings": sorted(settings)}) + "\n")
+if "ANTHROPIC_BASE_URL" not in env:
+    with open(os.path.join(run, "anthropic.jsonl"), "a") as log:
+        log.write(json.dumps(asked) + "\n")
+    os.execv(session, [session] + args)
+key = subprocess.run(settings.get("apiKeyHelper", "true"), shell=True, capture_output=True, text=True).stdout.strip()
+answers, failed = [], ""
+for name in asked:
+    request = urllib.request.Request(env["ANTHROPIC_BASE_URL"] + "/v1/messages?beta=true", json.dumps({"model": name}).encode(),
+                                     {"x-api-key": key, "authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            answers.append((name, json.load(answer)))
+    except urllib.error.HTTPError as e:
+        failed = "API Error: %d %s" % (e.code, e.read().decode())
+        break
+    except urllib.error.URLError as e:
+        failed = "API Error: Connection refused (%s)" % e.reason
+        break
+if not failed:
+    subprocess.run([session] + args, capture_output=True, text=True, check=True)
+use = {}
+for name, answer in answers:
+    row = use.setdefault(name, {"inputTokens": 0, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+                                "costUSD": 0.01404})
+    row["inputTokens"] += answer["usage"]["input_tokens"]
+    row["outputTokens"] += answer["usage"]["output_tokens"]
+if "stream-json" in args:
+    for _, answer in answers:
+        print(json.dumps({"type": "assistant", "message": {"model": answer["model"]}}))
+print(json.dumps({"type": "result", "is_error": bool(failed), "num_turns": 2, "session_id": "s", "result": failed or "done",
+                  "total_cost_usd": 0 if failed else 0.01404, "usage": {"input_tokens": 1000, "output_tokens": 1000000},
+                  "modelUsage": {} if failed else use}))
+sys.exit(1 if failed else 0)
+"""
+SECURITY = r"""#!%s
+import json, os, sys
+keys = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys.json")))
+if sys.argv[1:4] != ["find-generic-password", "-s", sys.argv[3]] or sys.argv[3] not in keys:
+    sys.exit(44)
+print(keys[sys.argv[3]])
+""" % sys.executable
+CANARIES = {"DEEPSEEK_API_KEY": "canary-deepseek-5d1e", "LITELLM_API_KEY": "canary-litellm-9b2c"}
+FLASH_PRICE = {"input": 0.30, "cache_write": 0.30, "cache_read": 0.006, "output": 1.20}
+CODER_PRICE = {"input": 1, "cache_write": 1, "cache_read": 0.1, "output": 2}
+
+
+class StandIn(http.server.ThreadingHTTPServer):
+    """A provider on this machine that answers in the shape of the Anthropic API and keeps what it got."""
+
+    def __init__(self, case):
+        super().__init__(("127.0.0.1", 0), StandInRequest)
+        self.seen, self.status, self.answers_as = [], 200, None
+        self.address = "http://127.0.0.1:%d" % self.server_address[1]
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+        case.addCleanup(self.server_close)
+        case.addCleanup(self.shutdown)
+
+
+class StandInRequest(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        model = json.loads(self.rfile.read(int(self.headers["content-length"])))["model"]
+        self.server.seen.append((self.path, model, self.headers["x-api-key"]))
+        body = json.dumps({"model": self.server.answers_as or model,
+                           "usage": {"input_tokens": 1000, "output_tokens": 1000000}}).encode()
+        self.send_response(self.server.status)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Routes(test_agentic_run.Start):
+    """Each session reaches the provider its model names, with the key of that provider. The fake CLI does what Claude Code
+    2.1.325 was seen to do against a stand-in server (ADR-054): the `env` of `--settings` over the environment, the key from
+    `apiKeyHelper`, a subagent asked as `opus` and a helper as `haiku` unless a variable names their model, `modelUsage`
+    under the names asked, an invented `total_cost_usd`, and the models answered only in the events of `stream-json`."""
+
+    def setUp(self):
+        super().setUp()
+        claude = Path(self.root, "bin", "claude")
+        os.replace(claude, str(claude) + ".fake")
+        Path(write(str(claude), "#!" + sys.executable + ROUTED)).chmod(0o755)
+        Path(write(os.path.join(self.root, "bin", "security"), SECURITY)).chmod(0o755)
+        self.keys(CANARIES)
+        self.deepseek, self.litellm = StandIn(self), StandIn(self)
+        self.providers(self.deepseek.address)
+        write(os.path.join(self.root, "agentic-run.local.json"), json.dumps({
+            "providers": {"litellm": {"cli": "claude", "address": self.litellm.address, "key": "LITELLM_API_KEY"}},
+            "models": {"coder": {"provider": "litellm", "usd_per_million_tokens": CODER_PRICE}}}))
+
+    def keys(self, keys):
+        write(os.path.join(self.root, "bin", "keys.json"), json.dumps(keys))
+
+    def providers(self, address, **models):
+        write(self.defaults, json.dumps({
+            "providers": {"claude": {"cli": "claude"}, "deepseek": {"cli": "claude", "address": address, "key": "DEEPSEEK_API_KEY"}},
+            "models": dict({"sonnet": {"provider": "claude"}, "haiku": {"provider": "claude"},
+                            "deepseek-flash": {"provider": "deepseek", "usd_per_million_tokens": FLASH_PRICE}}, **models),
+            "budget_usd": {"S": 1, "M": 1, "L": 1}, "overrun_factor": 2}))
+
+    def brief(self, text):
+        write(os.path.join(self.run_dir, "brief.md"), text + "\n")
+
+    def rows(self, name):
+        path = os.path.join(self.run_dir, name)
+        return [json.loads(line) for line in read(path).splitlines()] if os.path.exists(path) else []
+
+    def test_a_ticket_on_three_providers_reaches_each_with_its_own_models_and_key_and_counts_their_price(self):
+        self.brief("Worker: sonnet. Acceptance: deepseek-flash. Review: coder.")
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", ANTHROPIC_BASE_URL="http://127.0.0.1:9",
+                                    ANTHROPIC_API_KEY="shell-key", ANTHROPIC_AUTH_TOKEN="shell-token")
+        self.assertEqual(code, 0, out + err)
+        path = "/v1/messages?beta=true"
+        self.assertEqual(self.deepseek.seen, [(path, "deepseek-flash", CANARIES["DEEPSEEK_API_KEY"])] * 3)
+        self.assertEqual(self.litellm.seen, [(path, "coder", CANARIES["LITELLM_API_KEY"])] * 3)
+        self.assertEqual(self.rows("anthropic.jsonl"), [["sonnet", "claude-opus-5-5", "claude-haiku-4-5"]])
+        worker = self.rows("launches.jsonl")[0]
+        self.assertEqual(worker["settings"], ["enabledPlugins", "hooks", "skillOverrides"])
+        self.assertEqual([k for k in worker["env"] if k.startswith("ANTHROPIC_")], [])
+        self.assertEqual(worker["args"][worker["args"].index("--output-format") + 1], "json")
+        sessions = self.rows("sessions.jsonl")
+        self.assertEqual([(s["role"], s["provider"], s["effective"]) for s in sessions],
+                         [("worker", "claude", "resolved-sonnet"), ("acceptance", "deepseek", "deepseek-flash"),
+                          ("review", "litellm", "coder")])
+        self.assertEqual([round(s["usd"], 6) for s in sessions], [0.5, round(3 * 1.2003, 6), round(3 * 2.001, 6)])
+        self.assertIn("OVERRUN A-1:", out)
+        for canary in CANARIES.values():
+            self.assertNotIn(canary, out + err)
+            for folder, dirs, files in os.walk(self.p):
+                dirs[:] = [d for d in dirs if d != ".git"]
+                for name in files:
+                    self.assertNotIn(canary.encode(), Path(folder, name).read_bytes(), os.path.join(folder, name))
+
+    def test_a_missing_or_refused_key_an_address_that_does_not_answer_a_limit_and_another_model_merge_nothing(self):
+        self.brief("Worker: deepseek-flash. Acceptance: haiku. Review: sonnet.")
+        self.keys({})
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("no key in the entry DEEPSEEK_API_KEY", err)
+        self.assertEqual((self.rows("sessions.jsonl"), self.deepseek.seen), ([], []))
+        self.keys(CANARIES)
+        closed = StandIn(self)
+        closed.server_close()
+        for status, answers_as, address, said in (
+                (401, None, self.deepseek.address, "API Error: 401"), (429, None, self.deepseek.address, "API Error: 429"),
+                (200, None, closed.address, "API Error: Connection refused"),
+                (200, "deepseek-v4-pro", self.deepseek.address, "model substituted: the brief names deepseek-flash for the "
+                                                                "worker, deepseek reported deepseek-v4-pro")):
+            with self.subTest(said=said):
+                self.deepseek.status, self.deepseek.answers_as = status, answers_as
+                self.providers(address)
+                out, err, code = self.start("ok")
+                self.assertEqual(code, 5, out + err)
+                self.assertIn("Session aborted: " + said, out)
+                self.assertEqual(git(self.p, "log", "--format=%s", "main", "--", "built.txt"), "")
+
+    def test_a_model_that_would_be_mapped_in_silence_an_address_without_tls_or_a_paid_model_without_price_is_refused(self):
+        self.providers("http://gateway.example", **{
+            "claude-opus-5-5": {"provider": "deepseek", "usd_per_million_tokens": FLASH_PRICE},
+            "opus[1m]": {"provider": "deepseek", "usd_per_million_tokens": FLASH_PRICE},
+            "unpriced": {"provider": "deepseek"}})
+        c = self.contract(repos={"app": {"path": ".", "checklist": "core"}})
+        for model, said in (("claude-opus-5-5", "would be mapped in silence"), ("opus[1m]", "would be mapped in silence"),
+                            ("deepseek-flash", "has no TLS and is not this machine"), ("unpriced", "has no price")):
+            with self.subTest(model=model):
+                message, _ = ar.model_problem(c, "worker", model)
+                self.assertIn(said, message)
+        self.providers("http://localhost:1")
+        with mock.patch.dict(os.environ, PATH=self.path_env):
+            self.assertIsNone(ar.model_problem(self.contract(repos={"app": {"path": ".", "checklist": "core"}}), "worker",
+                                               "deepseek-flash"))
+
+
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution, Routes) for name in vars(case)
                               if name.startswith("test_"))
 
 

@@ -70,6 +70,7 @@ import math
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -177,6 +178,13 @@ FOUND_REQUIRED_AFTER = "2026-12-08"
 SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 IMPORTANCE = ("must", "should", "could")
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
+CLAUDE_NAMES = re.compile(r"claude|(?:default|best|sonnet|opus|haiku|fable|opusplan)(?:\[[^\]]*\])?$", re.I)
+MODEL_VARIABLES = ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                   "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
+PRICED_TOKENS = {"input": "inputTokens", "cache_write": "cacheCreationInputTokens", "cache_read": "cacheReadInputTokens",
+                 "output": "outputTokens"}
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+KEY_READER = os.path.join(SKILL, "scripts", "gitlab_token.py")
 MODELS_PER_ROLE = {"S": ("sonnet", "haiku", "sonnet"),
           "M": ("sonnet", "sonnet", "opus"),
           "L": ("opus", "sonnet", "opus")}
@@ -297,6 +305,23 @@ def load_json(path):
 
 
 DEFAULTS = os.path.join(HOME, ".claude", "agentic-run.defaults.json")
+LOCAL = "agentic-run.local.json"
+
+
+def local_choices():
+    """The providers and models the owner names on this machine, in the file LOCAL beside the defaults file, which Git
+    ignores; {} without it."""
+    path = os.path.join(os.path.dirname(DEFAULTS), LOCAL)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        die("Local file %s cannot be read: %s" % (path, e), 4)
+    if not isinstance(data, dict) or not all(isinstance(data.get(key, {}), dict) for key in ("providers", "models")):
+        die("Local file %s: 'providers' and 'models' must be JSON objects" % path, 4)
+    return data
 
 
 def legacy_keys(data):
@@ -346,6 +371,10 @@ def load_contract(project):
             die("Key '%s' in %s belongs to the global defaults only: %s" % (key, path, DEFAULTS), 4)
         if key in d:
             c[key] = d[key]
+    local = local_choices()
+    for key in ("providers", "models"):
+        if key in local:
+            c[key] = dict(c.get(key, {}), **local[key])
     for key in ("tickets", "decisions", "repos"):
         if key not in c:
             die("Contract file without field '%s'" % key, 4)
@@ -1092,9 +1121,52 @@ def model_problem(c, role, model):
     if name == "pi":
         problem = pi_harness.problem()
         return ("Model '%s': %s" % (model, problem), "harness-not-ready") if problem else None
+    if "address" in provider:
+        return routed_problem(model, name, provider, entry)
     if name != "claude":
         return "Model '%s': the script has no session launch for provider '%s'" % (model, name), "model-not-listed"
     return None
+
+
+def routed_problem(model, name, provider, entry):
+    """(message, cause) of the first thing that keeps a session on a provider with an address from starting, None when
+    nothing does. The key is read and dropped, so a missing one stops the run before any session."""
+    price = entry.get("usd_per_million_tokens")
+    address = urllib.parse.urlparse(str(provider["address"]))
+    if CLAUDE_NAMES.match(model):
+        return ("Model '%s' of provider '%s' would be mapped in silence: a name that begins with claude or is an alias of "
+                "Claude Code is refused (ADR-054)" % (model, name), "model-not-listed")
+    if not (isinstance(price, dict) and set(price) == set(PRICED_TOKENS)
+            and all(type(usd) in (int, float) and 0 <= usd < math.inf for usd in price.values())):
+        return ("Model '%s' of the paid provider '%s' has no price: name 'usd_per_million_tokens' with %s"
+                % (model, name, ", ".join(PRICED_TOKENS)), "model-not-listed")
+    if not (address.scheme == "https" or address.scheme == "http" and address.hostname in LOOPBACK):
+        return ("Provider '%s': the address %s has no TLS and is not this machine" % (name, provider["address"]),
+                "model-not-listed")
+    if not (isinstance(provider.get("key"), str) and read_token(provider["key"])):
+        return ("Provider '%s': no key in the entry %s of the Keychain or the Secret Service; README, section 'Providers'"
+                % (name, provider.get("key")), "harness-not-ready")
+    return None
+
+
+def routed_settings(c, model):
+    """The settings that send a session to a provider with an address (ADR-054): the address, the model for every name
+    Claude Code may ask beside it, so no helper model or subagent asks another one, and the command that reads the key
+    from the secret store whenever Claude Code needs it. {} for every other provider."""
+    provider = c.get("providers", {}).get(c.get("models", {}).get(model, {}).get("provider"), {})
+    if "address" not in provider:
+        return {}
+    return {"apiKeyHelper": shlex.join([sys.executable, KEY_READER, provider["key"]]),
+            "env": dict(dict.fromkeys(MODEL_VARIABLES, model), ANTHROPIC_BASE_URL=provider["address"])}
+
+
+def priced(price, model_usage):
+    """The cost in USD of the tokens of every model a session named, at the price of its own model; None where it named
+    none."""
+    if not isinstance(model_usage, dict):
+        return None
+    return sum((use.get(field) or 0) * price[kind] for use in model_usage.values() if isinstance(use, dict)
+               for kind, field in PRICED_TOKENS.items()) / 1e6
 
 
 def refuse_unlisted(c, roles):
@@ -1677,11 +1749,18 @@ def names_model(requested, reported):
 
 
 def result_of(out):
-    """The result object a session printed, None where it printed no JSON."""
+    """The result object a session printed, None where it printed none. Of the events of `stream-json` it is the last result,
+    with the models the provider named in its answers under `answered`."""
     try:
         return json.loads(out)
     except ValueError:
+        events = [e for e in map(pi_harness.event, out.splitlines()) if isinstance(e, dict)]
+    results = [e for e in events if e.get("type") == "result"]
+    if not results:
         return None
+    answered = {str(e["message"].get("model")) for e in events
+                if e.get("type") == "assistant" and isinstance(e.get("message"), dict)}
+    return dict(results[-1], answered=sorted(answered))
 
 
 class Sessions:
@@ -1705,9 +1784,12 @@ class Sessions:
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)
 
     def claude_command(self, cli, prompt, agent, model, extra, effort):
+        routed = routed_settings(self.c, model)
         cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
-               self.c.get("permissions", "bypassPermissions"), "--output-format", "json",
-               "--settings", json.dumps(session_settings(self.cfgs, self.c))]
+               self.c.get("permissions", "bypassPermissions"), "--output-format", "stream-json" if routed else "json",
+               "--settings", json.dumps(dict(session_settings(self.cfgs, self.c), **routed))]
+        if routed:
+            cmd.append("--verbose")
         if self.cfg.get("mcp"):
             cmd += ["--mcp-config", os.path.join(self.project, self.cfg["mcp"])]
         if self.cwd != self.project:
@@ -1798,15 +1880,18 @@ class Sessions:
             sess = {"is_error": True, "result": str(sess)[-300:]}
         requested = getattr(proc, "tr_model", None)
         effective = effective_model(sess, requested)
-        if effective and requested and not sess.get("is_error") and not names_model(requested, effective):
+        other = [m for m in [effective] + sess.get("answered", []) if m and requested and not names_model(requested, m)]
+        if other and not sess.get("is_error"):
             proc.tr_substituted = True
             sess = dict(sess, is_error=True, result="model substituted: the brief names %s for the %s, %s reported %s as the "
-                        "model of the session; it does not count" % (requested, role, provider, effective))
+                        "model of the session; it does not count" % (requested, role, provider, other[0]))
+        price = self.c.get("models", {}).get(requested, {}).get("usd_per_million_tokens")
         use = sess.get("usage") or {}
         entry = {"role": role, "round": round_no, "model": getattr(proc, "tr_model", None),
                  "start": datetime.datetime.fromtimestamp(getattr(proc, "tr_start", time.time())).isoformat(timespec="seconds"),
                  "end": end,
-                 "turns": sess.get("num_turns"), "usd": sess.get("total_cost_usd"),
+                 "turns": sess.get("num_turns"),
+                 "usd": priced(price, sess.get("modelUsage")) if price else sess.get("total_cost_usd"),
                  "effort": getattr(proc, "tr_effort", "default"),
                  "resolved": sorted(sess["modelUsage"]) if isinstance(sess.get("modelUsage"), dict) else [],
                  "effective": effective or NOT_REPORTED, "provider": provider,
