@@ -182,6 +182,10 @@ NUMBER = re.compile(r"\d+(?:\.\d+)?")
 CLAUDE_NAMES = re.compile(r"claude|(?:default|best|sonnet|opus|haiku|fable|opusplan)(?:\[[^\]]*\])?$", re.I)
 MODEL_VARIABLES = ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
                    "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
+CLEARED_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN",
+                     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE",
+                     "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD")
+SETTING_SOURCES = "user,project"
 PRICED_TOKENS = {"input": "inputTokens", "cache_write": "cacheCreationInputTokens", "cache_read": "cacheReadInputTokens",
                  "output": "outputTokens"}
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
@@ -1122,6 +1126,8 @@ def model_problem(c, role, model):
     if name == "pi":
         problem = pi_harness.problem()
         return ("Model '%s': %s" % (model, problem), "harness-not-ready") if problem else None
+    if "address" in provider and role == "qa":
+        return "Model '%s': a QA session is not routed to a provider with an address" % model, "model-not-listed"
     if "address" in provider:
         return routed_problem(c, model, name, provider, entry)
     if name != "claude":
@@ -1156,13 +1162,15 @@ def routed_problem(c, model, name, provider, entry):
 def routed_settings(c, model):
     """The settings that send a session to a provider with an address (ADR-054): the address, the model for every name
     Claude Code may ask beside it, so no helper model or subagent asks another one, and the command that reads the key
-    from the secret store whenever Claude Code needs it. {} for every other provider."""
+    from the secret store whenever Claude Code needs it. An Anthropic key, token, header or cloud switch in the owner's
+    settings would go before it, so each is set empty. {} for every other provider."""
     name = c.get("models", {}).get(model, {}).get("provider")
     provider = c.get("providers", {}).get(name, {})
     if "address" not in provider:
         return {}
     return {"apiKeyHelper": shlex.join([sys.executable, KEY_READER, name]),
-            "env": dict(dict.fromkeys(MODEL_VARIABLES, model), ANTHROPIC_BASE_URL=provider["address"])}
+            "env": dict(dict.fromkeys(MODEL_VARIABLES, model), **dict.fromkeys(CLEARED_VARIABLES, ""),
+                        ANTHROPIC_BASE_URL=provider["address"])}
 
 
 def priced(price, model_usage):
@@ -1768,6 +1776,18 @@ def result_of(out):
     return dict(results[-1], answered=sorted(answered))
 
 
+def project_settings_written(cwd, main):
+    """True when `.claude/settings.json` of the worktree is not the one of the main branch. The local settings file is
+    never loaded (SETTING_SOURCES)."""
+    path = os.path.join(cwd, ".claude", "settings.json")
+    with contextlib.suppress(OSError):
+        with open(path, encoding="utf-8") as f:
+            written = f.read()
+    shown = subprocess.run(["git", "-C", cwd, "show", "%s:.claude/settings.json" % main], capture_output=True, text=True,
+                           timeout=30)
+    return (written if os.path.isfile(path) else None) != (shown.stdout if shown.returncode == 0 else None)
+
+
 class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used. Each session runs in a process group of
     its own, which its time limit ends whole. Every session the script started and has not seen end is in `running`, which
@@ -1792,7 +1812,7 @@ class Sessions:
         routed = routed_settings(self.c, model)
         cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
                self.c.get("permissions", "bypassPermissions"), "--output-format", "stream-json" if routed else "json",
-               "--settings", json.dumps(dict(session_settings(self.cfgs, self.c), **routed))]
+               "--setting-sources", SETTING_SOURCES, "--settings", json.dumps(dict(session_settings(self.cfgs, self.c), **routed))]
         if routed:
             cmd.append("--verbose")
         if self.cfg.get("mcp"):
@@ -1822,6 +1842,10 @@ class Sessions:
         return SESSION_ROLES[agent]
 
     def start_claude(self, cli, prompt, agent, model, extra, effort):
+        if project_settings_written(self.cwd, self.c.get("main_branch", "main")):
+            die("A session does not start: the worktree's .claude/settings.json is not the one of %s, and Claude Code would "
+                "load its env, apiKeyHelper, hooks and permissions (ADR-054); a ticket that changes it is mode: owner"
+                % self.c.get("main_branch", "main"), 4, "project-settings")
         role = self.role_of(agent)
         cloudsdk = os.path.join(self.run, "cloudsdk-" + role)
         if os.path.exists(cloudsdk):

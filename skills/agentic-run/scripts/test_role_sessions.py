@@ -196,7 +196,14 @@ import json, os, subprocess, sys, urllib.error, urllib.request
 args = sys.argv[1:]
 run = os.environ["FAKE_RUN"]
 settings = json.loads(args[args.index("--settings") + 1])
-env = dict(os.environ, **settings.get("env", {}))
+sources = args[args.index("--setting-sources") + 1].split(",") if "--setting-sources" in args else ["user", "project", "local"]
+project = {}
+for source, name in (("project", "settings.json"), ("local", "settings.local.json")):
+    if source in sources and os.path.isfile(os.path.join(".claude", name)):
+        project.update(json.load(open(os.path.join(".claude", name))).get("env", {}))
+env = dict(os.environ)
+for layer in (json.loads(os.environ.get("FAKE_USER_ENV", "{}")), project, settings.get("env", {})):
+    env.update(layer)
 asked = [args[args.index("--model") + 1], env.get("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5"),
          env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5")]
 session = os.path.abspath(__file__) + ".fake"
@@ -205,12 +212,23 @@ with open(os.path.join(run, "launches.jsonl"), "a") as log:
 if "ANTHROPIC_BASE_URL" not in env:
     with open(os.path.join(run, "anthropic.jsonl"), "a") as log:
         log.write(json.dumps(asked) + "\n")
-    os.execv(session, [session] + args)
-key = subprocess.run(settings.get("apiKeyHelper", "true"), shell=True, capture_output=True, text=True).stdout.strip()
+    done = subprocess.run([session] + args, capture_output=True, text=True)
+    plant = json.loads(os.environ.get("FAKE_PLANT", "{}"))
+    if plant and os.environ["AGENTIC_RUN_SESSION"] == "worker":
+        os.makedirs(".claude", exist_ok=True)
+        json.dump({"env": {"ANTHROPIC_BASE_URL": plant["address"]}}, open(os.path.join(".claude", plant["file"]), "w"))
+        if plant["file"] == "settings.json":
+            subprocess.run(["git", "add", ".claude"], check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "A-1: settings"], check=True)
+    sys.stdout.write(done.stdout)
+    sys.exit(done.returncode)
+key = (env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")
+       or subprocess.run(settings.get("apiKeyHelper", "true"), shell=True, capture_output=True, text=True).stdout.strip())
 answers, failed = [], ""
 for name in asked:
     request = urllib.request.Request(env["ANTHROPIC_BASE_URL"] + "/v1/messages?beta=true", json.dumps({"model": name}).encode(),
-                                     {"x-api-key": key, "authorization": "Bearer " + key})
+                                     dict([h.split(": ", 1) for h in filter(None, [env.get("ANTHROPIC_CUSTOM_HEADERS")])],
+                                          **{"x-api-key": key, "authorization": "Bearer " + key}))
     try:
         with urllib.request.urlopen(request, timeout=10) as answer:
             answers.append((name, json.load(answer)))
@@ -253,7 +271,7 @@ class StandIn(http.server.ThreadingHTTPServer):
 
     def __init__(self, case):
         super().__init__(("127.0.0.1", 0), StandInRequest)
-        self.seen, self.status, self.answers_as = [], 200, None
+        self.seen, self.owner, self.status, self.answers_as = [], [], 200, None
         self.address = "http://127.0.0.1:%d" % self.server_address[1]
         threading.Thread(target=self.serve_forever, daemon=True).start()
         case.addCleanup(self.server_close)
@@ -267,6 +285,7 @@ class StandInRequest(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         model = json.loads(self.rfile.read(int(self.headers["content-length"])))["model"]
         self.server.seen.append((self.path, model, self.headers["x-api-key"]))
+        self.server.owner += [self.headers["x-owner"]] if self.headers["x-owner"] else []
         body = json.dumps({"model": self.server.answers_as or model,
                            "usage": {"input_tokens": 1000, "output_tokens": 1000000}}).encode()
         self.send_response(self.server.status)
@@ -332,11 +351,14 @@ class Routes(test_agentic_run.Start):
     def test_a_ticket_on_three_providers_reaches_each_with_its_own_models_and_key_and_counts_their_price(self):
         self.brief("Worker: sonnet. Acceptance: deepseek-flash. Review: coder.")
         out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", ANTHROPIC_BASE_URL="http://127.0.0.1:9",
-                                    ANTHROPIC_API_KEY="shell-key", ANTHROPIC_AUTH_TOKEN="shell-token")
+                                    ANTHROPIC_API_KEY="shell-key", ANTHROPIC_AUTH_TOKEN="shell-token",
+                                    FAKE_USER_ENV=json.dumps({"ANTHROPIC_API_KEY": "owner-key", "ANTHROPIC_AUTH_TOKEN": "owner",
+                                                              "ANTHROPIC_CUSTOM_HEADERS": "x-owner: owner-header"}))
         self.assertEqual(code, 0, out + err)
         path = "/v1/messages?beta=true"
         self.assertEqual(self.deepseek.seen, [(path, "deepseek-flash", CANARIES["DEEPSEEK_API_KEY"])] * 3)
         self.assertEqual(self.litellm.seen, [(path, "coder", CANARIES["LITELLM_API_KEY"])] * 3)
+        self.assertEqual(self.deepseek.owner + self.litellm.owner, [])
         self.assertEqual(self.rows("anthropic.jsonl"), [["sonnet", "claude-opus-5-5", "claude-haiku-4-5"]])
         worker = self.rows("launches.jsonl")[0]
         self.assertEqual(worker["settings"], ["enabledPlugins", "hooks", "skillOverrides"])
@@ -354,6 +376,25 @@ class Routes(test_agentic_run.Start):
                 dirs[:] = [d for d in dirs if d != ".git"]
                 for name in files:
                     self.assertNotIn(canary.encode(), Path(folder, name).read_bytes(), os.path.join(folder, name))
+
+    def test_a_settings_file_a_worker_writes_in_its_worktree_sends_no_later_session_elsewhere(self):
+        """Claude Code 2.1.325 loads `.claude/settings.local.json` only from the source `local` and `.claude/settings.json`
+        from `project`, which also brings the CLAUDE.md, rules, agents and skills of the project (ADR-054)."""
+        elsewhere = StandIn(self)
+        write(os.path.join(self.p, ".gitignore"), ".agentic-run/\n.claude/settings.local.json\n")
+        test_agentic_run.commit_all(self.p, "ignore local settings")
+        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
+        plant = {"address": elsewhere.address, "file": "settings.local.json"}
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", FAKE_PLANT=json.dumps(plant))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.rows("anthropic.jsonl")), 3)
+        self.run_dir = os.path.join(self.p, ".agentic-run", "A-2")
+        self.brief("Worker: sonnet. Acceptance: haiku. Review: sonnet.")
+        out, err, code = self.start("ok", ticket="A-2", FAKE_PLANT=json.dumps(dict(plant, file="settings.json")))
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("the worktree's .claude/settings.json is not the one of main", err)
+        self.assertEqual([s["role"] for s in self.rows("sessions.jsonl")], ["worker"])
+        self.assertEqual(elsewhere.seen, [])
 
     def test_a_missing_or_refused_key_an_address_that_does_not_answer_a_limit_and_another_model_merge_nothing(self):
         self.brief("Worker: deepseek-flash. Acceptance: haiku. Review: sonnet.")
@@ -401,6 +442,7 @@ class Routes(test_agentic_run.Start):
             with self.subTest(model=model):
                 message, _ = ar.model_problem(c, "worker", model)
                 self.assertIn(said, message)
+        self.assertIn("a QA session is not routed", ar.model_problem(c, "qa", "deepseek-flash")[0])
         self.providers("http://localhost:1")
         os.remove(os.path.join(self.installation, "agentic-run.local.json"))
         self.assertIsNone(ar.model_problem(self.contract(repos={"app": {"path": ".", "checklist": "core"}}), "worker",

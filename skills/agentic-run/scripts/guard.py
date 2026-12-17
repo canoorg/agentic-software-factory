@@ -83,6 +83,7 @@ TOKEN_ARGUMENT = re.compile(r"private[-_]token", re.I)
 AUTHORIZATION = re.compile(r"authorization\s*:", re.I)
 TOKEN_WORD = re.compile(r"\b%s\b" % re.escape(KEYCHAIN_SERVICE))
 KEY_READER_WORD = re.compile(r"\bprovider_key\b")
+FILE_READERS = (["sed"], ["head"], ["tail"], ["less"], ["wc"], ["diff"])
 SECRET_STORE_PROGRAMS = ("security", "secret-tool", "secrettool")
 SECRET_STORE_WORDS = re.compile(r"find-generic-password|find-internet-password|dump-keychain")
 SECRET_REFUSAL = ("agentic-run: a session reads no secret of the Keychain or the Secret Service but the GitLab token in its "
@@ -288,7 +289,7 @@ def secret_misuse(command):
     for variant in dict.fromkeys((command, join_continuations(command))):
         for segment in TOKEN_SPLIT.split(variant)[0::2]:
             program = program_of(re.sub(r"\d?>\s*/dev/null", "", segment))
-            if mentions_only(program):
+            if mentions_only(program) or program[:1] in FILE_READERS:
                 continue
             starts = {form.split()[0] for form in forms(segment.strip())[1:] if form.split()}
             gitlab = program[:1] in (["security"], ["secret-tool"]) and keychain_call_prints_only_to_stdout(program)
