@@ -6,9 +6,10 @@ a permission finds nobody to answer it. So a session starts in an empty folder o
 ~/.gemini holds the role text and the hook alone. It runs no command: the runner writes the diff, the commits and the stat
 of each repo into the run folder first (`write_material`). Its settings let it read the paths it is given and write the
 verdict, and every other tool call is refused for want of an answer, also when the hook fails; the hook refuses besides
-what agy grants without asking (files under the temporary folders, subagents, a swarm, timers). The runner never touches
+what agy grants without asking (files under /tmp, subagents, a swarm, timers). The runner never touches
 the sign-in; agy reads it itself."""
 import atexit
+import hashlib
 import json
 import os
 import re
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.6.0"
+PROOF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prove_agy.py")
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 SECONDS = 3600
 GIT_SECONDS = 120
@@ -31,17 +32,30 @@ NO_END = "the agy session ended without its result event"
 LIMIT = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|quota", re.I)
 
 
-def problem(cli):
-    """Why no agy session can start, '' when nothing keeps it. Runs only `agy --version`, which reads no sign-in and calls
-    no network. agy updates itself, so a version the harness was not proved with is refused."""
+def identity(cli):
+    """The version agy names and the SHA-256 of its binary. `agy --version` reads no sign-in and calls no network."""
+    done = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          check=True)
+    digest = hashlib.sha256()
+    with open(os.path.realpath(cli), "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return done.stdout.strip(), digest.hexdigest()
+
+
+def problem(cli, proved):
+    """Why no agy session can start, '' when nothing keeps it: the binary must be the one prove_agy.py proved on this
+    machine, `proved` ({"version", "sha256"}), as agy updates itself. The proof runs on macOS only."""
+    if sys.platform != "darwin":
+        return "agy is not proved on %s yet: its proof needs macOS and sandbox-exec" % sys.platform
     try:
-        done = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return "agy --version failed: %s" % e
-    version = done.stdout.strip()
-    if done.returncode or version != VERSION:
-        return ("agy %s is installed, the harness was proved with %s; agy updates itself, so prove the new version with "
-                "test_agy_harness.py and pin it in agy_harness.VERSION" % (version or "of no readable version", VERSION))
+        version, digest = identity(cli)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "agy cannot be identified: %s" % e
+    if {"version": version, "sha256": digest} != proved:
+        named = "%s (sha256 %s)" % (proved.get("version"), str(proved.get("sha256"))[:12]) if isinstance(
+            proved, dict) else "none"
+        return "agy %s (sha256 %s) is installed, %s is proved; prove it: python3 %s" % (version, digest[:12], named, PROOF)
     return ""
 
 
