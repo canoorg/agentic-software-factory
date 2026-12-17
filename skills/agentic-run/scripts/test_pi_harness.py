@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of the Pi harness (MAN-142): whole tickets whose review runs on a Pi model with a fake docker command, and, where
 Docker and the image are there, the real containers against a fake of the provider. Run: python3 test_pi_harness.py"""
+import argparse
 import base64
 import glob
 import json
@@ -18,6 +19,7 @@ from unittest import mock
 
 import test_agentic_run
 from test_agentic_run import ar, commit_all, git, init_repo, read, write
+from test_role_sessions import HOOKED
 import pi_harness
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -154,6 +156,50 @@ class PiReview(test_agentic_run.Start):
                          ("pi", "gpt-6.3-astra", "gpt-6.3-astra-2026-12-01", None, False))
         self.assertEqual(review["tokens"]["output_tokens"], 60)
         self.assertTrue(self.merged())
+
+    def test_a_claude_worker_and_acceptance_and_a_pi_review_judge_the_one_commit_each_held_and_the_unknown_cost_is_said(self):
+        claude = Path(self.root, "bin", "claude")
+        os.replace(claude, str(claude) + ".fake")
+        Path(write(str(claude), "#!" + sys.executable + HOOKED)).chmod(0o755)
+        out, err, code = self.start_pi()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines()[0], "TICKET A-1: DONE (done)")
+        self.assertTrue(out.splitlines()[1].endswith(", $1.00 recorded, some cost not reported"), out)
+        sessions = [json.loads(line) for line in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]
+        self.assertEqual([(s["role"], s["provider"], s["usd"]) for s in sessions],
+                         [("worker", "claude", 0.5), ("acceptance", "claude", 0.5), ("review", "pi", None)])
+        judged = json.loads(read(os.path.join(self.run_dir, "status.json")))["judged"]["app"]
+        self.assertEqual([json.loads(read(os.path.join(self.run_dir, name)))["sha"] for name in ("acceptance.json", "review.json")],
+                         [judged] * 2)
+        self.assertEqual(git(self.p, "show", judged + ":built.txt"), "x")
+        landed = git(self.p, "log", "-1", "--format=%H", "main", "--", "built.txt")
+        self.assertEqual(git(self.p, "rev-parse", landed + "^{tree}"), git(self.p, "rev-parse", judged + "^{tree}"))
+        hooks = [json.loads(line) for line in read(os.path.join(self.run_dir, "hooks.jsonl")).splitlines()]
+        self.assertEqual(sorted((h["role"], h["planted"], h["control"]) for h in hooks), [("acceptance", 2, 0), ("worker", 2, 0)])
+        agent, = [a for a in map(json.loads, read(os.path.join(self.run_dir, "docker.jsonl")).splitlines()) if "--mode" in a]
+        worktree = os.path.join(self.p, ".agentic-run", "wt", "A-1", "app")
+        self.assertIn("type=bind,src=%s,dst=%s,readonly" % (worktree, worktree), agent)
+        self.assertTrue(any(m.startswith("type=bind,") and m.endswith(",dst=" + self.run_dir) for m in agent), agent)
+
+    def test_a_pi_review_that_reported_nothing_stays_unknown_after_a_restart_that_finishes_on_claude_alone(self):
+        out, err, code = self.start_pi("breaks")
+        self.assertEqual(code, 5, out + err)
+        self.assertFalse(self.merged())
+        write(os.path.join(self.run_dir, "brief.md"), "Worker: sonnet. Acceptance: haiku. Review: sonnet.\n")
+        restarted = test_agentic_run.load("agentic_run_restarted", "agentic-run.py")
+        a = argparse.Namespace(project=self.p, ticket="A-1", model=None, no_merge=False, force=False)
+        env = {"PATH": self.path_env, "FAKE_RUN": self.run_dir, "FAKE_MODE": "ok", "FAKE_PUSH": test_agentic_run.WRAPPER,
+               "FAKE_FIRST_REVIEW_CLEAN": "1", "AGENTIC_RUN_ROLE": "worker", "AGENTIC_RUN_ID": "X-9"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(restarted, "capacity", return_value=dict(test_agentic_run.CAP)), \
+                mock.patch.object(restarted, "SESSION_ENV_PREFIXES", test_agentic_run.FAKE_SESSION_VARIABLES), \
+                mock.patch.object(restarted, "DEFAULTS", self.defaults):
+            out, err, code = test_agentic_run.run(restarted.cmd_start, a)
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+        rows = [json.loads(line) for line in read(os.path.join(self.run_dir, "sessions.jsonl")).splitlines()]
+        self.assertEqual([(r["provider"], r["usd"]) for r in rows if r["role"] == "review"], [("pi", None), ("claude", 0.5)])
+        self.assertTrue(json.loads(read(os.path.join(self.run_dir, "status.json")))["unreported_cost"])
+        self.assertRegex(read(self.path), r"\n- \S+ · done · sonnet · .* · \$[\d.]+ recorded, some cost not reported\n")
 
     def test_a_missing_invalid_or_stale_pi_verdict_merges_nothing(self):
         for pi in ("missing", "invalid", "stale"):

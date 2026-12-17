@@ -1788,7 +1788,6 @@ class Sessions:
         sess = None if cut else result_of(out)
         if sess is None:
             sess = {"is_error": True, "result": self.died(proc, role, round_no, out, err)}
-            self.total["unreported_cost"] = True
         append_record(os.path.join(self.run, "sessions-raw.jsonl"), {"role": role, "round": round_no, "end": end, "result": sess})
         if not isinstance(sess, dict):
             sess = {"is_error": True, "result": str(sess)[-300:]}
@@ -1824,6 +1823,8 @@ class Sessions:
         for k, v in entry["tokens"].items():
             self.total[k] = self.total.get(k, 0) + (v or 0)
         self.total["usd"] = self.total.get("usd", 0) + (entry["usd"] or 0)
+        if entry["usd"] is None:
+            self.total["unreported_cost"] = True
         self.total["turns"] = self.total.get("turns", 0) + (entry["turns"] or 0)
         return entry["message"] or ("no message" if entry["error"] else "")
 
