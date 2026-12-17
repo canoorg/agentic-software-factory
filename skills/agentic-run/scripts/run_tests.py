@@ -2,8 +2,8 @@
 """Runs every suite of the Factory at once, spread over parallel processes. Run: python3 run_tests.py
 
 A class with setUpClass stays in one process, the tests of every other class are dealt out one by one. The output of a
-process with a failure is printed whole, so every failure is named; the exit is 1 when any process failed. The last line
-counts the skipped tests and classes."""
+process with a failure is printed without its passed tests, so every failure is named; the exit is 1 when any process
+failed. Every skipped test or class is printed with its reason and counted in the last line."""
 import concurrent.futures
 import os
 import re
@@ -43,7 +43,7 @@ def shards(count):
 
 
 def run(ids):
-    return subprocess.run([sys.executable, "-B", "-m", "unittest", *ids], cwd=HERE, capture_output=True, text=True)
+    return subprocess.run([sys.executable, "-B", "-m", "unittest", "-v", *ids], cwd=HERE, capture_output=True, text=True)
 
 
 def main():
@@ -53,10 +53,12 @@ def main():
         done = list(pool.map(run, parts))
     failed = [r for r in done if r.returncode]
     for r in failed:
-        print(r.stdout + r.stderr)
-    skipped = sum(int(n) for r in done for n in re.findall(r"\bskipped=(\d+)\)", r.stderr))
+        print(r.stdout + re.sub(r"(?m)^.* \.\.\. ok\n", "", r.stderr))
+    skipped = [reason for r in done for reason in re.findall(r"(?m)\bskipped (['\"].*['\"])$", r.stderr)]
+    for reason in skipped:
+        print("skipped: " + reason)
     print("%d tests in %d processes, %.0f s, %d skipped, %s" % (
-        sum(map(len, parts)), len(parts), time.monotonic() - started, skipped,
+        sum(map(len, parts)), len(parts), time.monotonic() - started, len(skipped),
         "FAILED in %d of them" % len(failed) if failed else "OK"))
     sys.exit(1 if failed else 0)
 
