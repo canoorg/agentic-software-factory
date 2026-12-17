@@ -6082,12 +6082,13 @@ def process_table():
 
 def session_processes(leaders, known):
     """{pid: process group} of the processes of the sessions led by `leaders`: what `known` holds that still runs in the same
-    group, and every descendant of a leader or of one of those, by parent pid, as `ps` lists them now."""
+    group, what runs in the group of a leader, and every descendant of one of those, by parent pid, as `ps` lists them now."""
     table = process_table()
     found = {pid: pgid for pid, pgid in known.items() if table.get(pid, (0, None))[1] == pgid}
     below = set(leaders) | set(found)
     while True:
-        new = {pid: pgid for pid, (ppid, pgid) in table.items() if ppid in below and pid not in found and pid != os.getpid()}
+        new = {pid: pgid for pid, (ppid, pgid) in table.items() if (ppid in below or pgid in leaders)
+               and pid not in found and pid != os.getpid()}
         if not new:
             return found
         found.update(new)
@@ -6107,7 +6108,8 @@ def end_sessions(procs):
     """Ends the sessions whole and together: SIGTERM, which lets a browser close itself, to the process group of each and to
     the groups of its descendants, found by parent pid (Claude Code runs each shell command in a session of its own); what
     still lives after SESSION_GRACE_SECONDS gets SIGKILL, its descendants looked up again first. Never the group of the
-    script, never a process outside the sessions; what left their tree before the first look is not found."""
+    script, never a process outside the sessions: the number of a leader that was collected may belong to another program
+    by then. What left their tree before the first look is not found."""
     leaders, found = [proc.pid for proc in procs], {}
     for number, grace in ((signal.SIGTERM, SESSION_GRACE_SECONDS), (signal.SIGKILL, 0)):
         found = session_processes(leaders, found)
@@ -6120,6 +6122,7 @@ def end_sessions(procs):
             if not signal_sessions(leaders, found, 0):
                 return
             time.sleep(0.05)
+        leaders = [proc.pid for proc in procs if proc.returncode is None]
 
 
 def end_running_sessions():
@@ -6150,9 +6153,8 @@ def run_until(proc, minutes):
             return (*proc.communicate(timeout=SESSION_POLL_SECONDS), False)
         except subprocess.TimeoutExpired:
             if proc.poll() is not None:
-                out, err = rest_of_output(proc)
                 end_sessions([proc])
-                return out, err, False
+                return (*rest_of_output(proc), False)
             if time.monotonic() >= deadline:
                 end_sessions([proc])
                 return (*rest_of_output(proc), True)

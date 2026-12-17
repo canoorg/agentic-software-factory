@@ -3521,6 +3521,25 @@ class SessionOutputHeldOpen(unittest.TestCase):
         self.assertEqual((result, cut), ({"is_error": False}, True))
         self.assertLess(took, 20, "the run waited for the process that holds the output")
 
+    def test_the_kill_reaches_what_ignored_the_request_and_not_the_number_of_a_leader_already_collected(self):
+        deaf = "trap '' TERM; echo $$; exec sleep 600"
+        leader = subprocess.Popen(["sh", "-c", '(sh -c "$0" &); read -r _', deaf], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(leader.wait)
+        left = int(leader.stdout.readline())
+        self.addCleanup(ar.signal_process, left, signal.SIGKILL)
+        signalled = []
+
+        def killpg(pid, number, kill=os.killpg):
+            signalled.append((pid, number, leader.returncode))
+            kill(pid, number)
+
+        with mock.patch.object(ar, "SESSION_GRACE_SECONDS", 0.5), mock.patch.object(ar.os, "killpg", side_effect=killpg):
+            ar.end_sessions([leader])
+        self.assertIn((leader.pid, signal.SIGTERM, None), signalled)
+        self.assertNotIn((leader.pid, signal.SIGKILL, -signal.SIGTERM), signalled)
+        self.assertEqual(leader.communicate(timeout=10)[0], "")
+
 
 class MasterCommands(Case):
     def setUp(self):
