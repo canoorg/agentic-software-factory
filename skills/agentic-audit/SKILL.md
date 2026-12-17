@@ -1,6 +1,6 @@
 ---
 name: agentic-audit
-description: Read-only audit of a whole repo against ~/.claude/PRINCIPLES.md at the level of the project's quality profile. Findings ranked by benefit over cost, each with place, cause, fix and cost. Use when the owner asks to audit a codebase, review a whole repo, find defects, bloat or what can be deleted. It changes nothing and writes no ticket.
+description: Read-only audit of a whole repo against ~/.claude/AGENTS.md at the level of the project's quality profile. Findings ranked by benefit over cost, each with place, cause, fix and cost. Use when the owner asks to audit a codebase, review a whole repo, find defects, bloat or what can be deleted. It changes nothing and writes no ticket.
 argument-hint: "[repo path]"
 ---
 
@@ -10,7 +10,7 @@ One report on a whole repo. It changes nothing and writes no ticket.
 
 ## Before you read
 
-1. Read `~/.claude/PRINCIPLES.md` and the project's quality profile (its spec, or `AGENTS.md`). Where none names a level, use the highest. Judge at that level, not above it.
+1. Read `~/.claude/AGENTS.md` and the project's quality profile (its spec, or `AGENTS.md`). Where none names a level, use the highest. Judge at that level, not above it.
 2. Map the repo: entry points, the interfaces other code or other repos use, the tests, the build and the pipeline.
 
 ## Read

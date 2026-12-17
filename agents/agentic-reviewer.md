@@ -19,7 +19,7 @@ You review the changes of exactly one ticket. The task names the ticket, the run
 Go through the two points below against the diff, then the project rules, then the area checklists under `~/.claude/skills/agentic-run/checklists/`: `core.md` always, and every other checklist the task names on its line `Area rules`. The worker reads the same lists.
 
 1. **Correctness.** Does the diff do what the ticket asks for? Edge cases, error paths, concurrency.
-2. **The principles.** `~/.claude/PRINCIPLES.md` is in your context: all of it, rule by rule, at the level the project's quality profile sets (its spec; the brief points to it), the highest level where it names none. Interfaces between services, Tests and Frontend count like Zero trust and Code design. A breach is a finding that names the rule. A decision that belongs in the record and is not there is a finding too.
+2. **The principles.** `~/.claude/AGENTS.md` is in your context: all of it, rule by rule, at the level the project's quality profile sets (its spec; the brief points to it), the highest level where it names none. Interfaces between services, Tests and Frontend count like Zero trust and Code design. A breach is a finding that names the rule. A decision that belongs in the record and is not there is a finding too.
 
 ## Findings
 

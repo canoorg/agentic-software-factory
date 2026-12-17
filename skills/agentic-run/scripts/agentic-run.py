@@ -169,7 +169,7 @@ QA_AXE = {"version": "4.14.1", "url": "https://registry.npmjs.org/axe-core/-/axe
 STORY_HEADING = re.compile(r"^## ([A-Z]+-\d+) · (.+)$", re.M)
 PLUGINS_OF_EVERY_SESSION = ("rtk-plugin@", "security-guidance@")
 GUARD = "python3 " + os.path.join(SKILL, "scripts", "guard.py")
-PRINCIPLES = os.path.join(SKILL, "..", "..", "PRINCIPLES.md")
+GLOBAL_RULES = os.path.join(SKILL, "..", "..", "AGENTS.md")
 PUSH = "python3 " + os.path.join(SKILL, "scripts", "agentic-push-ticket.py")
 SESSION_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "TZ", "LANG", "CLAUDE_CONFIG_DIR",
                "JAVA_HOME", "DOCKER_HOST")
@@ -2051,7 +2051,7 @@ class Sessions:
     def start_pi(self, cli, prompt, agent, model, extra, effort):
         """The role text is the body of the role file of `agents/` with the principles after it, as Claude Code has them."""
         role = self.role_of(agent)
-        with open(PRINCIPLES, encoding="utf-8") as f:
+        with open(GLOBAL_RULES, encoding="utf-8") as f:
             principles = f.read()
         name = "agentic-pi-%s-%s-%s" % (os.path.basename(self.run), role, hashlib.sha256(self.run.encode()).hexdigest()[:8])
         limit = self.limits.get(role)
@@ -2063,7 +2063,7 @@ class Sessions:
         """Like Pi's, with the diff, the commits and the stat from the bases of the check written for it, as an agy
         review runs no command."""
         role = self.role_of(agent)
-        with open(PRINCIPLES, encoding="utf-8") as f:
+        with open(GLOBAL_RULES, encoding="utf-8") as f:
             principles = f.read()
         limit = self.limits.get(role)
         return agy_harness.Session(cli, self.run, VERDICTS[1], self.reads, model, effort,

@@ -6,7 +6,7 @@ argument-hint: "<milestone>"
 
 # agentic-milestone-review
 
-You prepare the owner's review of one milestone and then work through it with them. Technical decisions are Claude's and are final when they stand in the changelog (`~/.claude/PRINCIPLES.md`, "Who decides"); the owner confirms only what touches a functional requirement. Never decide a product question yourself.
+You prepare the owner's review of one milestone and then work through it with them. Technical decisions are Claude's and are final when they stand in the changelog (`~/.claude/AGENTS.md`, "Who decides"); the owner confirms only what touches a functional requirement. Never decide a product question yourself.
 
 ## 1. Collect
 

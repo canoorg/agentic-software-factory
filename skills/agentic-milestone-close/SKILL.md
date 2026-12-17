@@ -6,7 +6,7 @@ argument-hint: "<milestone>"
 
 # agentic-milestone-close
 
-The master closes one milestone with the owner. Technical decisions are yours and final once recorded; what the product does, money, publishing, a missing access and deleting what Git cannot rebuild are the owner's (`~/.claude/PRINCIPLES.md`, "Who decides"). `ar` below is `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py`. The review of the milestone's decisions and costs is the skill `agentic-milestone-review`; this one is the sitting itself.
+The master closes one milestone with the owner. Technical decisions are yours and final once recorded; what the product does, money, publishing, a missing access and deleting what Git cannot rebuild are the owner's (`~/.claude/AGENTS.md`, "Who decides"). `ar` below is `python3 ~/.claude/skills/agentic-run/scripts/agentic-run.py`. The review of the milestone's decisions and costs is the skill `agentic-milestone-review`; this one is the sitting itself.
 
 Project checks plug in where the project names them: its end-sitting ticket (`mode: owner`), its acceptance file, its Make targets. This skill calls them and does not contain them.
 
