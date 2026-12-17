@@ -1361,6 +1361,14 @@ class Start(Case):
                 self.assertRaisesRegex(RuntimeError, "refused"):
             run(ar.main)
         self.assertEqual(still_running(hung), [])
+        swept = self.records("A-1", "sessions.jsonl")[-1]
+        self.assertEqual((swept["role"], swept["round"], swept["provider"], swept["usd"], swept["error"]),
+                         ("acceptance", 1, "claude", None, True))
+        self.assertIn("ended by the script", swept["message"])
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines()[0], "TICKET A-1: DONE (done)")
+        self.assertIn("some cost not reported", read(self.path))
 
     def test_start_on_a_checked_ticket_whose_branch_moved_runs_a_new_round_and_says_why(self):
         wt = self.checked_ticket()

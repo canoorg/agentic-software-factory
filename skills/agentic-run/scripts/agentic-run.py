@@ -1687,9 +1687,11 @@ def result_of(out):
 class Sessions:
     """Starts provider sessions for one ticket and keeps a log of what each one used. Each session runs in a process group of
     its own, which its time limit ends whole. Every session the script started and has not seen end is in `running`, which
-    the end of the script ends, however it ends."""
+    the end of the script ends, however it ends; every session without its line in `sessions.jsonl` is in `unrecorded`,
+    which the end of the script records."""
 
     running = set()
+    unrecorded = set()
 
     def __init__(self, cwd, project, run, cfgs, c, recheck=False, reads=(), limits=None):
         """Each session stands alone: nothing in its environment ties it to the calling session. `reads` are the paths a
@@ -1715,12 +1717,15 @@ class Sessions:
             cmd += ["--effort", effort]
         return cmd
 
-    def start(self, prompt, agent, model, extra=(), effort=""):
-        """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one."""
+    def start(self, prompt, agent, model, extra=(), effort="", *, role, round_no):
+        """Only the worker session carries the worker role; agentic-push-ticket.py refuses every other one. `role` and
+        `round_no` name its line in `sessions.jsonl`."""
         provider, cli = session_provider(self.c, self.role_of(agent), model)
         start = self.start_pi if provider == "pi" else self.start_claude
         proc = start(cli, prompt, agent, model, extra, effort)
         Sessions.running.add(proc)
+        Sessions.unrecorded.add(proc)
+        proc.tr_run, proc.tr_role, proc.tr_round = self.run, role, round_no
         proc.tr_start, proc.tr_model, proc.tr_effort = time.time(), model, effort or "default"
         proc.tr_limit = self.limits.get(self.role_of(agent))
         proc.tr_provider = provider
@@ -1818,6 +1823,7 @@ class Sessions:
         if self.recheck:
             entry["recheck"] = True
         append_record(os.path.join(self.run, "sessions.jsonl"), entry)
+        Sessions.unrecorded.discard(proc)
         if entry["error"] and not self.limited and limit_wait(entry["message"]):
             self.limited = (role, round_no)
         for k, v in entry["tokens"].items():
@@ -1850,7 +1856,7 @@ class Sessions:
         procs = []
         for name, agent, (model, effort), role in zip(VERDICTS, AGENTS[1:], checkers, ("acceptance", "review")):
             if not verdict_reusable(parsed(current_verdict(self.run, name, kept)), role == "review", wt_repos, wt_of, wanted):
-                proc = self.start(prompt, agent, model, effort=effort)
+                proc = self.start(prompt, agent, model, effort=effort, role=role, round_no=round_no)
                 proc.tr_file = os.path.join(self.run, name)
                 procs.append((proc, role))
         if procs:
@@ -2292,7 +2298,7 @@ def preflight(sessions, t, run, ptr, model, effort):
     if verdict.get("ticket") != digest:
         if os.path.exists(path):
             os.remove(path)
-        proc = sessions.start(PREFLIGHT.format(**ptr), AGENTS[1], model, effort=effort)
+        proc = sessions.start(PREFLIGHT.format(**ptr), AGENTS[1], model, effort=effort, role="preflight", round_no=0)
         error = sessions.finish(proc, "preflight", 0)
         if getattr(proc, "tr_substituted", False):
             print("Preflight did not count, the run goes on without it: " + error, flush=True)
@@ -2720,7 +2726,7 @@ def start_ticket(a, ctx):
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
         before = {name: git(path, "rev-parse", "HEAD") for name, _, path in wt_repos}
-        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
+        proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort, role="worker", round_no=round_no)
         proc.tr_before = before
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if getattr(proc, "tr_substituted", False):
@@ -6131,9 +6137,19 @@ def end_sessions(procs):
 
 
 def end_running_sessions():
-    """Ends every session the script started and did not see end."""
+    """Ends every session the script started and did not see end, and gives each session without its line in
+    `sessions.jsonl` one that says the script ended it and that what it used is not reported."""
     end_sessions(list(Sessions.running))
     Sessions.running.clear()
+    for proc in sorted(Sessions.unrecorded, key=lambda proc: proc.tr_start):
+        append_record(os.path.join(proc.tr_run, "sessions.jsonl"), {
+            "role": proc.tr_role, "round": proc.tr_round, "model": proc.tr_model,
+            "start": datetime.datetime.fromtimestamp(proc.tr_start).isoformat(timespec="seconds"), "end": stamp(),
+            "turns": None, "usd": None, "effort": proc.tr_effort, "resolved": [], "effective": NOT_REPORTED,
+            "provider": proc.tr_provider, "error": True, "session": None,
+            "message": "ended by the script when it stopped; what the session used is not reported",
+            "tokens": {k: None for k in TOKEN_KEYS}})
+    Sessions.unrecorded.clear()
 
 
 def rest_of_output(proc):
@@ -6256,7 +6272,7 @@ def cmd_qa(a):
     started = time.time()
     with origin_proxy(origins) as port:
         write_qa_mcp(control, origins, port, axe)
-        proc = sessions.start(prompt, QA_AGENT, a.model, effort=a.effort or "")
+        proc = sessions.start(prompt, QA_AGENT, a.model, effort=a.effort or "", role="qa", round_no=1)
         try:
             out, err, over = run_until(proc, minutes)
         finally:
