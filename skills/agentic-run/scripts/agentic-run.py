@@ -345,13 +345,17 @@ def local_choices():
     return data
 
 
+@contextlib.contextmanager
+def local_held():
+    """The local file to itself from the read to the write: a lock on a file beside it."""
+    with open(local_path() + ".lock", "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def write_local(data):
-    """The local file written whole: a temporary file beside it, then a rename, so a reader sees the old or the new one."""
-    path = local_path()
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    os.replace(f.name, path)
+    """The local file written whole through a temporary file and a rename, so a reader sees the old or the new one."""
+    write_session_result(local_path(), json.dumps(data, indent=2) + "\n")
 
 
 def model_config(d):
@@ -6357,10 +6361,11 @@ def cmd_models(a):
     c = model_config(load_json(DEFAULTS) or {})
     if "models" not in c:
         die("No 'models' list in %s or %s" % (DEFAULTS, local_path()), 4)
-    if a.action in ("on", "off"):
-        switch(c, a.action, a.names)
-    elif a.action == "use":
-        combine(c, a.names, a.size, a.reset)
+    with local_held():
+        if a.action in ("on", "off"):
+            switch(c, a.action, a.names)
+        elif a.action == "use":
+            combine(c, a.names, a.size, a.reset)
     if a.action:
         c = model_config(load_json(DEFAULTS) or {})
     print_models(c)
@@ -6419,7 +6424,7 @@ def print_models(c):
                             and set(price) == set(PRICED_TOKENS) else "price as %s reports it" % name if name == "claude"
                             else "price not reported" if name == "pi" else "no price: refused"))
     for scope, roles in sorted(c.get("use", {}).items()):
-        print("Combination, %s:" % ("all sizes" if scope == "all" else "size " + scope))
+        print("Combination, %s:" % ("all sizes" if scope == "all" else "size %s (first)" % scope))
         for role, (model, level) in roles.items():
             problem = role_problem(c, role, model)
             print("  %s %s%s" % (role, " ".join(filter(None, (model, level))),

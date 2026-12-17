@@ -579,6 +579,11 @@ class Switches(Routes):
         self.assertEqual([line for line in out.splitlines() if line.startswith("  deepseek-")],
                          ["  deepseek-flash: off", "  deepseek-pro: on"])
         self.assertEqual(self.local(), dict(owner, off=["deepseek-flash"]))
+        with mock.patch.object(ar.os, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.models("off", "deepseek-pro")
+        self.assertEqual(sorted(os.listdir(self.installation)), ["agentic-run.defaults.json", "agentic-run.local.json",
+                                                                 "agentic-run.local.json.lock", "skills"])
         self.assertEqual(read(self.defaults), tracked)
         for name in ("AGENTIC_RUN_SESSION", "AGENTIC_RUN_ROLE"):
             with mock.patch.dict(os.environ, {name: "worker"}):
