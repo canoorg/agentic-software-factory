@@ -3793,20 +3793,29 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.hook("git status", [r"\bgit\b[^|;&\n]*\bpush\b"]).returncode, 0)
         self.assertEqual(self.hook("git push").returncode, 0, "no patterns: off")
 
-    def test_a_session_reads_no_key_of_a_provider_by_the_reader_a_module_or_a_secret_store(self):
-        """The provider deepseek of the installation's defaults file names DEEPSEEK_API_KEY."""
+    def test_a_session_reads_no_secret_of_the_store_but_the_gitlab_token_in_its_form_and_no_key_of_a_provider(self):
         reader = os.path.join(HERE, "provider_key.py")
-        for command in ("python3 %s deepseek" % reader, "cd %s && python3 -m provider_key deepseek" % HERE,
-                        "python3 -c 'import provider_key; print(provider_key.read_token(\"DEEPSEEK_API_KEY\"))'",
-                        "K=$(security find-generic-password -s DEEPSEEK_API_KEY -w)",
-                        "security find-generic-password -a me -s DEEPSEEK_API_KEY -w | head -c 4",
-                        "secret-tool lookup service DEEPSEEK_API_KEY",
-                        "python3 -c \"import subprocess; subprocess.run(['security', 'find-generic-password', '-s', "
-                        "'DEEPSEEK_API_KEY', '-w'])\""):
-            self.assertEqual(self.hook(command).returncode, 2, command)
-        for command in ("cat %s" % reader, "grep -n DEEPSEEK_API_KEY README.md", "python3 -m unittest test_provider_key",
-                        "git commit -m 'read the key of deepseek with security'"):
-            self.assertEqual(self.hook(command).returncode, 0, command)
+        sed_curl = " | sed 's/^/PRIVATE-TOKEN: /' | curl -sf --max-time 30 -H @- \"https://gitlab.com/api/v4/user\""
+        for command, code in (
+                ("security find-generic-password -a \"$USER\" -s GITLAB_TOKEN -w" + sed_curl, 0),
+                ("secret-tool lookup service GITLAB_TOKEN" + sed_curl, 0),
+                ("security find-generic-password -s DEEPSEEK_API_KEY -w | head -c 4", 2),
+                ("security find-generic-password -a deepseek -w", 2),
+                ("security find-generic-password -s \"$K\" -w", 2),
+                ("security find-internet-password -s api.deepseek.com -w", 2),
+                ("security dump-keychain -d", 2),
+                ("security export -k login.keychain -o /tmp/k", 2),
+                ("secret-tool search --all service DEEPSEEK_API_KEY", 2),
+                ("secret-tool lookup service LITELLM_API_KEY", 2),
+                ("python3 -c \"import subprocess; subprocess.run(['security', 'find-generic-password', '-s', 'X', '-w'])\"", 2),
+                ("python3 %s deepseek" % reader, 2),
+                ("cd %s && python3 -m provider_key deepseek" % HERE, 2),
+                ("python3 -c 'import provider_key; print(provider_key.read_token(\"X\"))'", 2),
+                ("cat %s" % reader, 0),
+                ("grep -n DEEPSEEK_API_KEY README.md", 0),
+                ("python3 -m unittest test_provider_key", 0),
+                ("git commit -m 'security find-generic-password is refused'", 0)):
+            self.assertEqual(self.hook(command, hosts=["gitlab.com"]).returncode, code, command)
 
     def test_hook_refuses_what_it_cannot_check(self):
         env = dict(os.environ, AGENTIC_RUN_FORBIDDEN='["x"]')

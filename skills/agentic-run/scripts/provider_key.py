@@ -22,12 +22,6 @@ def installed_providers():
     return providers
 
 
-def provider_keys():
-    """The entries the providers of the installation name as their key."""
-    return sorted({entry["key"] for entry in installed_providers().values()
-                   if isinstance(entry, dict) and isinstance(entry.get("key"), str)})
-
-
 def key_problem(providers, name):
     """Why the key of the provider may not be read, '' when it may."""
     key = providers.get(name, {}).get("key") if isinstance(providers.get(name), dict) else None

@@ -17,7 +17,6 @@ import shlex
 import sys
 
 from gitlab_token import KEYCHAIN_SERVICE, SECRET_SERVICE_READ, on_macos
-from provider_key import provider_keys
 
 SEGMENT = re.compile(r"\$\(|[|;&\n`]")
 
@@ -84,9 +83,10 @@ TOKEN_ARGUMENT = re.compile(r"private[-_]token", re.I)
 AUTHORIZATION = re.compile(r"authorization\s*:", re.I)
 TOKEN_WORD = re.compile(r"\b%s\b" % re.escape(KEYCHAIN_SERVICE))
 KEY_READER_WORD = re.compile(r"\bprovider_key\b")
-SECRET_STORE_WORD = re.compile(r"\bsecurity\b|secret-?tool", re.I)
-PROVIDER_KEY_REFUSAL = ("agentic-run: a session reads no key of a provider, neither through provider_key nor from the Keychain "
-                        "or the Secret Service; Claude Code reads it itself (ADR-054). Do not work around it.")
+SECRET_READ = re.compile(r"\bsecurity\b[\s'\",]*(?:find-generic-password|find-internet-password|dump-keychain|export)\b|"
+                         r"secret-?tool\b[\s'\",]*(?:lookup|search)\b", re.I)
+SECRET_REFUSAL = ("agentic-run: a session reads no secret of the Keychain or the Secret Service but the GitLab token in its "
+                  "one form, and no key of a provider; Claude Code reads that itself (ADR-054). Do not work around it.")
 CREDENTIAL_FILE = re.compile(r"(?<![\w.-])\.(?:netrc|git-credentials)\b")
 URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*")
 HTTPS_HOST = re.compile(r"https://([A-Za-z0-9.-]+)(?::[0-9]+)?(?:[/?#]|$)")
@@ -279,17 +279,19 @@ def token_misuse(command, hosts=("gitlab.com",)):
     return False
 
 
-def key_misuse(command, keys):
+def secret_misuse(command):
     """True when a segment of the command, as written or with its continuations joined, names the key reader of the
-    providers, by its file or as a module, or names a secret store together with the entry of a provider's key. A search,
-    a listing and a commit message only hold the words. Claude Code runs the reader as apiKeyHelper itself, outside the
-    Bash tool, so no hook sees that call. Text matching, as everywhere in the guard."""
-    entry = re.compile(r"\b(?:%s)\b" % "|".join(map(re.escape, keys))) if keys else None
+    providers, by its file or as a module, or reads a secret with `security` or `secret-tool` in any form but the lookup
+    of the GitLab token that token_misuse judges. A search, a listing, a commit message and an echo only hold the
+    words. Claude Code runs the reader as apiKeyHelper itself, outside the Bash tool, so no hook sees that call. Text matching, as
+    everywhere in the guard: it stops accidents, not a determined session."""
     for variant in dict.fromkeys((command, join_continuations(command))):
         for segment in TOKEN_SPLIT.split(variant)[0::2]:
-            if mentions_only(program_of(segment)):
+            program = program_of(re.sub(r"\d?>\s*/dev/null", "", segment))
+            if mentions_only(program) or program[:1] in (["echo"], ["printf"]):
                 continue
-            if KEY_READER_WORD.search(segment) or entry and entry.search(segment) and SECRET_STORE_WORD.search(segment):
+            gitlab = program[:1] in (["security"], ["secret-tool"]) and keychain_call_prints_only_to_stdout(program)
+            if KEY_READER_WORD.search(segment) or SECRET_READ.search(segment) and not gitlab:
                 return True
     return False
 
@@ -380,7 +382,7 @@ def main():
         command = data.get("tool_input", {}).get("command", "")
         hit = blocked(command, json.loads(os.environ.get("AGENTIC_RUN_FORBIDDEN", "[]")))
         misuse = token_misuse(command, json.loads(os.environ.get("AGENTIC_RUN_GITLAB_HOSTS", '["gitlab.com"]')))
-        key_read = key_misuse(command, provider_keys())
+        secret_read = secret_misuse(command)
         refusal = qa_refusal(data.get("tool_name", ""), data["tool_input"], command) if os.environ.get("AGENTIC_RUN_SESSION") == "qa" else None
     except Exception as e:
         print("agentic-run: the guard could not check this command (%s: %s). Refused; report blocked if it stays."
@@ -389,8 +391,8 @@ def main():
     if misuse:
         print(ALLOWED_TOKEN_FORM, file=sys.stderr)
         sys.exit(2)
-    if key_read:
-        print(PROVIDER_KEY_REFUSAL, file=sys.stderr)
+    if secret_read:
+        print(SECRET_REFUSAL, file=sys.stderr)
         sys.exit(2)
     if hit:
         print("agentic-run: command forbidden (pattern %s). Do not work around it. If the step is needed, "
