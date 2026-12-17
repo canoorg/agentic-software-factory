@@ -2155,6 +2155,7 @@ class Start(Case):
         self.assertIn("worker of round 1 ended without a result, killed by signal 9; its last output is in died-worker-r1.txt", out)
         self.assertIn("turns 2, 0 min, $0.50 recorded, some cost not reported", out)
         died = read(os.path.join(self.run_dir, "died-worker-r1.txt"))
+        self.assertEqual(self.records("sessions.jsonl", "A-1")[0]["tokens"], dict.fromkeys(ar.TOKEN_KEYS))
         self.assertIn("the last line it wrote", died)
         self.assertIn("out of memory", died)
 
@@ -6532,6 +6533,17 @@ class View(Case):
         self.assertTrue(all(len(l) <= 60 for l in out.splitlines()), max(out.splitlines(), key=len))
         self.assertTrue(self.line_of(out, "H-2").endswith("…"))
 
+    def test_a_verdict_a_run_sets_aside_while_the_view_reads_ends_no_view(self):
+        gone = os.path.join(self.p, ".agentic-run", "A-1", "review.json")
+        with mock.patch.object(ar.glob, "glob", return_value=[gone]):
+            self.assertEqual(ar.verdict_line(self.p), "none recorded")
+
+    def test_an_error_shows_the_text_of_a_ticket_without_control_characters(self):
+        self.ticket("A-1", deps="[B-9\x1b]0;owned\x07]")
+        _, err, code = run(ar.load_tickets, self.p, ar.load_contract(self.p))
+        self.assertEqual((code, re.findall(r"[\x00-\x09\x0b-\x1f\x7f]", err)), (4, []), err)
+        self.assertIn("owned", err)
+
     def test_the_view_writes_nothing_into_the_project_not_even_the_command_record(self):
         init_repo(self.p)
         self.ticket("K-1")
@@ -6893,11 +6905,13 @@ class Analysis(Case):
     def day(self, days_ago):
         return (datetime.date.today() - datetime.timedelta(days=days_ago)).isoformat()
 
-    def done(self, tid, days_ago, version=COUNTED, effort="S", milestone="M8", sessions=None, causes=("passed",)):
+    def done(self, tid, days_ago, version=COUNTED, effort="S", milestone="M8", sessions=None, causes=("passed",),
+             pipeline="success"):
         self.ticket(tid, tail=completed(tid, days_ago, 40, "$99.00", effort)["tail"], effort=effort, milestone=milestone)
         for n, cause in enumerate(causes):
             self.start_line(tid, days_ago, n, "started", cause, version)
         self.sessions(tid, sessions or [session(tid, "worker", 40)])
+        self.status(tid, status="done", pipelines=[{"repo": "app", "id": 1, "status": pipeline}])
 
     def sessions(self, tid, rows):
         write(os.path.join(self.p, ".agentic-run", tid, "sessions.jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
@@ -6924,6 +6938,7 @@ class Analysis(Case):
         self.done("D-2", 3, version=CANDIDATE)
         self.ticket(**completed("D-3", 3, 40, "$1.00", "S"))
         self.done("D-4", 2, causes=("not-passed",))
+        self.done("D-5", 2, pipeline="failed")
         self.ticket("P-1")
         self.start_line("P-1", 1, 0, "started", "aborted")
         self.ticket("R-1")
@@ -6936,7 +6951,8 @@ class Analysis(Case):
             " not counted, its last run recorded no version of the Factory: D-1",
             " not counted, its last run was not started by the installed Factory: D-2",
             " not counted, no run of the Factory recorded: D-3",
-            " not counted, its last run ended not-passed: D-4"])
+            " not counted, its last run ended not-passed: D-4",
+            " not counted, its gate read no green pipeline: D-5"])
         out = self.report()
         self.assertTrue(out[out.index("Forecast") + 1].startswith(" trigger: the fifth distinct completed ticket on %s," %
                                                                   self.day(3)))
@@ -7324,6 +7340,12 @@ class Records(Case):
             out, err, code = run(ar.append_record, target, {"c": 3})
         self.assertEqual((code, err.count("\n")), (None, 1))
         self.assertIn("No space left on device", err)
+
+    def test_a_line_cut_inside_a_character_and_a_line_without_an_object_are_no_records(self):
+        path = os.path.join(self.p, "sessions.jsonl")
+        with open(path, "wb") as f:
+            f.write(b'{"role": "worker"}\nnull\n' + '{"message": "\u00e4'.encode()[:-1])
+        self.assertEqual(ar.receipts(path), [{"role": "worker"}])
 
     def test_two_genuine_lines_of_one_second_both_count_and_a_replayed_line_counts_once_whatever_else_differs(self):
         path = os.path.join(self.p, ".agentic-run", "starts.jsonl")

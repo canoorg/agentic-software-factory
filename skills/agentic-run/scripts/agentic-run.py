@@ -224,7 +224,7 @@ class Refused(SystemExit):
 
 
 def die(msg, code=1, cause="", named=()):
-    print("ERROR: " + msg, file=sys.stderr)
+    print("ERROR: " + "\n".join(one_line(line) for line in msg.split("\n")), file=sys.stderr)
     raise Refused(code, cause, named, msg)
 
 
@@ -1725,9 +1725,9 @@ class Sessions:
         effective = effective_model(sess, requested)
         if effective and requested and not sess.get("is_error") and not names_model(requested, effective):
             proc.tr_substituted = True
-            sess = dict(sess, is_error=True, result="model substituted: the brief names %s for the %s, %s reported %s as the "
-                        "model of the session; it does not count" % (requested, role, provider, effective))
-        use = sess.get("usage", {})
+            sess = dict(sess, is_error=True, result="%s: the brief names %s for the %s, %s reported %s as the model of "
+                        "the session; it does not count" % (SUBSTITUTED, requested, role, provider, effective))
+        use = sess.get("usage") or {}
         entry = {"role": role, "round": round_no, "model": getattr(proc, "tr_model", None),
                  "start": datetime.datetime.fromtimestamp(getattr(proc, "tr_start", time.time())).isoformat(timespec="seconds"),
                  "end": end,
@@ -1737,7 +1737,7 @@ class Sessions:
                  "effective": effective or NOT_REPORTED, "provider": provider,
                  "error": bool(sess.get("is_error")), "session": sess.get("session_id"),
                  "message": " ".join(str(sess.get("result", "")).split())[:300] if sess.get("is_error") else "",
-                 "tokens": {k: use.get(k, 0) for k in TOKEN_KEYS}}
+                 "tokens": {k: use.get(k) for k in TOKEN_KEYS}}
         entry.update(more or {})
         if role == "review" and getattr(proc, "tr_file", None):
             entry.update(review_findings(proc, self.cfg))
@@ -1860,35 +1860,51 @@ def align_with_main(wt, main):
     return int(git(wt, "rev-list", "--count", "HEAD.." + main))
 
 
-def take_back(tid, wt_repos, before, round_no):
-    """What a worker session that does not count left in the worktrees, its commits and its files, tracked or not, is taken
-    back to the commit each worktree had before it (`before`). Where the ticket branch moved and the repo has `push_url`,
-    so the session may have pushed it, a commit on top restores that tree and the next push needs no force; elsewhere the
-    branch moves back and what the session left is kept under refs/agentic-run/dropped/<ID>/r<round>-<repo>. One line per
-    repo that changed."""
-    lines = []
+SUBSTITUTED = "model substituted"
+
+
+def take_back_owed(tid, run, wt_repos):
+    """take_back for a worker session of an earlier start that does not count, when that start ended before it was done."""
+    workers = [r for r in session_rows(run) if r.get("role") == "worker"]
+    before = (load_json(os.path.join(run, "status.json")) or {}).get("before_worker")
+    if not before or not workers or not str(workers[-1].get("message")).startswith(SUBSTITUTED):
+        return []
+    return take_back(tid, run, wt_repos, before)
+
+
+def take_back(tid, run, wt_repos, before):
+    """What a worker session that does not count left, its result and, in the worktrees, its commits and its files, tracked or
+    not, is taken back to the commit each worktree had before it (`before`). All of it is kept in this clone alone, under
+    refs/agentic-run/dropped/<ID>/<repo>-<commit>. Where the ticket branch moved and the repo has `push_url`, so the session
+    may have pushed it, a commit on top restores the tree and the next push needs no force; elsewhere the branch moves back.
+    One line per repo that changed."""
+    for name in ("result.json", "state.md"):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(os.path.join(run, name))
+    lines, branch = [], ticket_branch(tid)
     for name, cfg, wt in wt_repos:
-        branch, head = git(wt, "rev-parse", "--abbrev-ref", "HEAD"), git(wt, "rev-parse", "HEAD")
+        if git(wt, "rev-parse", "--abbrev-ref", "HEAD") != branch:
+            die("What the worker session left in %s is not taken back: %s is not on %s; check that branch out there, then start "
+                "again" % (name, wt, branch), 4, "worktree", [name])
+        head = git(wt, "rev-parse", "HEAD")
         with borrowed(wt) as clean:
             at, env = at_checkout(clean, wt)
             left = snapshot(at, env, wt, head, "%s: what a worker session that does not count left" % tid)
             if left == before[name]:
                 continue
-            if head != before[name] and cfg.get("push_url"):
-                target, failed = commit_in(at, wt, git(wt, "rev-parse", before[name] + "^{tree}"), left,
+            ref = "refs/agentic-run/dropped/%s/%s-%s" % (tid, name, left[:12])
+            failed = adopt(at, wt, left) or clean_git(at, "update-ref", ref, left)[0]
+            target, how = before[name], "is back on %s" % before[name][:12]
+            if head != before[name] and cfg.get("push_url") and not failed:
+                target, failed = commit_in(at, wt, git(wt, "rev-parse", before[name] + "^{tree}"), head,
                                            "%s: take back what a worker session that does not count left" % tid)
-                line = "%s: %s is taken back by %s, which restores the tree of %s" % (name, left[:12], target[:12],
-                                                                                  before[name][:12])
-            else:
-                ref, target = "refs/agentic-run/dropped/%s/r%d-%s" % (tid, round_no, name), before[name]
-                failed = adopt(at, wt, left) or clean_git(at, "update-ref", ref, left)[0]
-                line = "%s: what the session left is kept as %s (%s), the ticket branch is back on %s" % (
-                    name, left[:12], ref, target[:12])
+                how = "gets %s, which restores the tree of %s" % (target[:12], before[name][:12])
             failed = failed or clean_git(at, "update-ref", "refs/heads/" + branch, target, head)[0] or fill(clean, wt) or \
                 clean_git(at, "--work-tree=" + wt, "clean", "-fdq", env=env)[0]
         if failed:
             die("What the worker session left in %s is not taken back: %s" % (name, failed), 4, "worktree", [name])
-        lines.append(line)
+        lines.append("%s: what the session left is kept as %s, the ticket branch %s" % (name, ref, how))
+    amend_status(run, before_worker=None)
     return lines
 
 
@@ -2553,6 +2569,8 @@ def start_ticket(a, ctx):
     wt_of, restart = {name: worktree(project, t["id"], name, path, branch, main) for name, _, path in repos}, []
     cfgs = [cfg for _, cfg, _ in repos]
     wt_repos = [(name, cfg, wt_of[name]) for name, cfg, _ in repos]
+    for line in take_back_owed(t["id"], run, wt_repos):
+        print(line, flush=True)
     wanted = len(acceptance_items(t))
     standing = ()
     if status_of(state, t["id"]) == "checked":
@@ -2610,13 +2628,11 @@ def start_ticket(a, ctx):
         extra = ["--session-id", sid] if round_no == 1 else ["--resume", sid] if c.get("resume") else []
         note_event(run, "worker", round_no, "session:worker")
         before = {name: git(path, "rev-parse", "HEAD") for name, _, path in wt_repos}
+        amend_status(run, before_worker=before)
         proc = sessions.start(prompt, AGENTS[0], worker, extra, worker_effort)
         aborted = sessions.finish(proc, "worker", round_no, {"cause": cause} if round_no > 1 else None)
         if getattr(proc, "tr_substituted", False):
-            for name in ("result.json", "state.md"):
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(os.path.join(run, name))
-            taken = take_back(t["id"], wt_repos, before, round_no)
+            taken = take_back(t["id"], run, wt_repos, before)
             for line in taken:
                 print(line, flush=True)
             aborted = "; ".join([aborted] + taken)
@@ -4935,16 +4951,18 @@ def from_ticket_session():
 
 
 def read_jsonl(path):
-    """The lines of a .jsonl record as dicts; None without the file. A line a crash cut short is no record."""
+    """The lines of a .jsonl record as dicts; None without the file. A line a crash cut short, also in
+    the middle of a character, is no record, nor is a line that holds no object."""
     if not os.path.isfile(path):
         return None
     rows = []
-    with open(path, encoding="utf-8") as f:
+    with open(path, "rb") as f:
         for line in f:
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except ValueError:
                 continue
+            rows += [row] if isinstance(row, dict) else []
     return rows
 
 
@@ -5241,18 +5259,21 @@ SAMPLES = 3
 INCOMPLETE = "incomplete sample (a session without its times or tokens)"
 
 
-def counted_runs(scope, state, starts):
+def counted_runs(c, project, scope, state, starts):
     """(counted, skipped): [(id, cli digest)] of the completed tickets of the scope, in the order they completed, whose last run
-    the installed Factory started with its version recorded and which passed; (id, why) of every other completed ticket."""
+    the installed Factory started with its version recorded, which passed and whose gate read a green pipeline of every repo;
+    (id, why) of every other completed ticket."""
     last = {r.get("ticket"): r for r in starts if r.get("outcome") == "started"}
     counted, skipped = [], []
-    for _, tid in sorted((state[t["id"]][2], t["id"]) for t in scope if status_of(state, t["id"]) == DONE):
-        run = last.get(tid)
+    tickets = {t["id"]: t for t in scope if status_of(state, t["id"]) == DONE}
+    for _, tid in sorted((state[tid][2], tid) for tid in tickets):
+        run, st = last.get(tid), load_json(os.path.join(project, ".agentic-run", tid, "status.json")) or {}
         version = (run or {}).get("version")
         why = ("no run of the Factory recorded" if run is None else
                "its last run recorded no version of the Factory" if not isinstance(version, dict) else
                "its last run was not started by the installed Factory" if version.get("installed") is not True else
-               "its last run ended %s" % run.get("cause") if run.get("cause") != "passed" else "")
+               "its last run ended %s" % run.get("cause") if run.get("cause") != "passed" else
+               "its gate read no green pipeline" if any(gate_problem(c, st, repo) for repo in repo_names(tickets[tid])) else "")
         if why:
             skipped.append((tid, why))
         else:
@@ -5338,7 +5359,7 @@ def analysis(c, project, scope, state):
     role, model and effort, and per cell an estimate where its samples support one. The completed tickets that do not count
     are named by their reason. The provider of a session is `claude` where its line names none, as the script writes it."""
     starts = sorted(receipts(os.path.join(project, ".agentic-run", "starts.jsonl")) or [], key=lambda r: str(r.get("time")))
-    counted_list, skipped = counted_runs(scope, state, starts)
+    counted_list, skipped = counted_runs(c, project, scope, state, starts)
     version_of = dict(counted_list)
     if len(counted_list) < FORECAST_AFTER:
         head = " not triggered: %d of %d distinct counted completed tickets" % (len(counted_list), FORECAST_AFTER)
@@ -5535,6 +5556,17 @@ def landing(c, t, st, repo, judged):
         ["%s: reverted by %s" % (repo, back.get("url") or "!%s" % back.get("iid"))] if back else [])
 
 
+def gate_problem(c, st, repo):
+    """Why the pipeline of a repo the gate read last is no success, "" where it is one or the contract has the repo without a
+    pipeline."""
+    if c["repos"].get(repo, {}).get("pipeline", True) is False:
+        return ""
+    read = [p for p in st.get("pipelines", []) if p.get("repo") == repo]
+    if not read:
+        return "%s: no pipeline read by the gate" % repo
+    return "" if read[-1].get("status") == "success" else "%s: pipeline %s %s" % (repo, read[-1].get("id"), read[-1].get("status"))
+
+
 def repo_evidence(c, t, st, repo, judged):
     """(text, why it is no success) of the part of a row that belongs to a repo: the reviewed commit, how it landed, and the
     pipeline of the default branch the gate read last, with the IDs of its named jobs; a repo whose gate did not read a
@@ -5545,13 +5577,14 @@ def repo_evidence(c, t, st, repo, judged):
     if cfg.get("pipeline", True) is False:
         pipeline = "no pipeline (contract)"
     elif not gated:
-        pipeline, why = "pipeline not read yet", why + ["%s: no pipeline read by the gate" % repo]
+        pipeline = "pipeline not read yet"
     else:
         last = gated[-1]
         jobs = ", ".join("%s %s %s" % (j.get("name"), j.get("id"), j.get("status")) for j in last.get("jobs", [])) or (
             "jobs not recorded" if "jobs" not in last and required_jobs(c, t, repo) else "")
         pipeline = "pipeline %s %s%s" % (last.get("id"), last.get("status"), " (%s)" % jobs if jobs else "")
-        why += [] if last.get("status") == "success" else ["%s: pipeline %s %s" % (repo, last.get("id"), last.get("status"))]
+    problem = gate_problem(c, st, repo)
+    why += [problem] if problem else []
     return "reviewed %s, %s, %s" % (judged[:12], landed, pipeline), why
 
 
@@ -5959,13 +5992,13 @@ def run_until(proc, minutes):
 
 def qa_budget(sessions, control, actions, started, ended):
     """What the script observed of the session: the browser calls its guard counted (at most the ceiling), the elapsed time,
-    and model, effort, tokens and cost of the session record. A cost nobody reported is "unknown", never zero."""
+    and model, effort, tokens and cost of the session record. What nobody reported is "unknown", never zero."""
     entry = read_jsonl(os.path.join(control, "sessions.jsonl"))[-1]
     calls = len(read_jsonl(os.path.join(control, "actions.jsonl")) or [])
     cost = entry["usd"] if entry["usd"] is not None and not sessions.total.get("unreported_cost") else QA_UNKNOWN_COST
     return {"actions": min(calls, actions), "minutes": round((ended - started) / 60, 1), "usd": cost,
             "model": ",".join(entry["resolved"]) or entry["model"], "effort": entry["effort"],
-            "tokens": entry["tokens"] if cost != QA_UNKNOWN_COST else QA_UNKNOWN_COST}
+            "tokens": QA_UNKNOWN_COST if cost == QA_UNKNOWN_COST or None in entry["tokens"].values() else entry["tokens"]}
 
 
 def earlier_findings(project):
@@ -6166,11 +6199,15 @@ def waiting_lines(project, ts, state):
 
 
 def verdict_line(project):
-    """The newest verdict file of any run folder: its ticket and round, the criteria passed and the findings by severity."""
-    paths = [p for name in VERDICTS for p in glob.glob(os.path.join(project, ".agentic-run", "*", name))]
-    if not paths:
+    """The newest verdict file of any run folder: its ticket and round, the criteria passed and the findings by severity. A run
+    sets its verdicts aside meanwhile, so a file may be gone once it was found."""
+    written = {}
+    for path in (p for name in VERDICTS for p in glob.glob(os.path.join(project, ".agentic-run", "*", name))):
+        with contextlib.suppress(FileNotFoundError):
+            written[path] = os.path.getmtime(path)
+    if not written:
         return "none recorded"
-    run = os.path.dirname(max(paths, key=os.path.getmtime))
+    run = os.path.dirname(max(written, key=written.get))
     acc, rev = (parsed(read_verdict(os.path.join(run, name))) or {} for name in VERDICTS)
     parts = ["%s round %s" % (os.path.basename(run), rev.get("round", acc.get("round", "–")))]
     criteria = [k for k in acc.get("criteria", []) if isinstance(k, dict)] if isinstance(acc.get("criteria"), list) else []
@@ -6180,7 +6217,7 @@ def verdict_line(project):
     if rev:
         parts.append("review " + (counted(collections.Counter(str(f.get("severity")) for f in findings)) or "clean"))
     return " · ".join(parts + [datetime.datetime.fromtimestamp(
-        max(os.path.getmtime(p) for p in paths if os.path.dirname(p) == run)).strftime("%Y-%m-%d %H:%M")])
+        max(at for p, at in written.items() if os.path.dirname(p) == run)).strftime("%Y-%m-%d %H:%M")])
 
 
 def cost_text(project, ts, state):
