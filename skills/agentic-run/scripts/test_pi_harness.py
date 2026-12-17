@@ -45,8 +45,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_error(404)
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        items = body.get("input", [])
         log({"method": "POST", "path": self.path, "authorization": self.headers.get("Authorization"), "model": body.get("model"),
-             "headers": sorted(name.lower() for name in self.headers)})
+             "headers": sorted(name.lower() for name in self.headers), "keys": sorted(body),
+             "items": sorted({item.get("type", "message") for item in items}),
+             "encrypted": len([item for item in items if item.get("encrypted_content")])})
         step = next_step()
         if step.get("hang"):
             time.sleep(3600)
@@ -55,20 +58,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         def send(event):
             self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+        n = time.time_ns()
         if "tool" in step:
-            item = {"type": "function_call", "id": "fc_1", "call_id": "call_%d" % time.time_ns(), "name": step["tool"],
+            thought = {"type": "reasoning", "id": "rs_%d" % n, "summary": [{"type": "summary_text", "text": "Next step."}],
+                       "encrypted_content": "opaque-%d" % n}
+            item = {"type": "function_call", "id": "fc_%d" % n, "call_id": "call_%d" % n, "name": step["tool"],
                     "arguments": json.dumps(step["arguments"])}
-            added = dict(item, arguments="")
+            outputs = [(dict(thought, summary=[]), thought), (dict(item, arguments=""), item)]
         else:
-            item = {"type": "message", "id": "msg_1", "role": "assistant", "phase": "final_answer",
+            item = {"type": "message", "id": "msg_%d" % n, "role": "assistant", "phase": "final_answer",
                     "content": [{"type": "output_text", "text": step["text"]}]}
-            added = dict(item, content=[])
+            outputs = [(dict(item, content=[]), item)]
         send({"type": "response.created", "response": {"id": "resp_1"}})
-        send({"type": "response.output_item.added", "output_index": 0, "item": added})
-        send({"type": "response.output_item.done", "output_index": 0, "item": item})
-        send({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "model": ANSWERED,
-              "usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150,
-                        "input_tokens_details": {"cached_tokens": 20}}}})
+        for index, (added, done) in enumerate(outputs):
+            send({"type": "response.output_item.added", "output_index": index, "item": added})
+            send({"type": "response.output_item.done", "output_index": index, "item": done})
+        completed = {"id": "resp_1", "status": "completed", "model": ANSWERED,
+                     "usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150,
+                               "input_tokens_details": {"cached_tokens": 20}}}
+        send({"type": "response.completed"} if step.get("bare") else {"type": "response.completed", "response": completed})
 http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 """
 ROLE_MARK = "ROLE-TEXT-OF-THE-REVIEWER"
@@ -91,7 +99,8 @@ if a[:2] == ["volume", "inspect"] and state == "no-volume":
 if a[0] == "run" and "test" in a and state == "no-auth":
     sys.exit(1)
 if a[0] == "logs":
-    print(json.dumps({"model": os.environ.get("FAKE_ANSWERED", "gpt-6.3-astra-2026-12-01"), "output_tokens": 60}))
+    for _ in range(1 if mode == "unlogged" else 2):
+        print(json.dumps({"model": os.environ.get("FAKE_ANSWERED", "gpt-6.3-astra-2026-12-01"), "output_tokens": 30}))
     sys.exit(0)
 if a[0] != "run" or "--mode" not in a:
     sys.exit(0)
@@ -155,7 +164,10 @@ class PiReview(test_agentic_run.Start):
 
     def test_a_pi_session_answered_by_or_asked_of_another_model_broken_off_failed_or_with_a_huge_verdict_merges_nothing(self):
         for pi, answered, words in (
-                ("clean", "gpt-6-luna-2026-11-01", "pi reported gpt-6-luna-2026-11-01"),
+                ("clean", "gpt-6-luna-2026-11-01", "the provider answered as gpt-6-luna-2026-11-01, not as gpt-6.3-astra"),
+                ("clean", "gpt-6.3-astra-mini", "the provider answered as gpt-6.3-astra-mini, not as gpt-6.3-astra"),
+                ("clean", "gpt-6.3-astra-2026-12-01-mini", "the provider answered as gpt-6.3-astra-2026-12-01-mini"),
+                ("unlogged", "gpt-6.3-astra-2026-12-01", "Pi took 2 answers, the provider container logged the model of 1"),
                 ("substituted", "gpt-6.3-astra-2026-12-01", "Pi asked gpt-6-luna, not gpt-6.3-astra"),
                 ("breaks", "gpt-6.3-astra-2026-12-01", "exit 137"),
                 ("fails", "gpt-6.3-astra-2026-12-01", "the agent container ended with code 1"),
@@ -167,6 +179,12 @@ class PiReview(test_agentic_run.Start):
                 self.assertFalse(self.merged())
 
     def test_a_path_with_a_comma_is_refused_before_any_container_starts(self):
+        self.contract(repos={"app": {"path": ".", "checklist": "core", "pipeline": False}}, rules="docs/a,src=b.md")
+        commit_all(self.p, "rules with a comma")
+        out, err, code = self.start_pi()
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("docs/a,src=b.md, and docker reads its comma as a new option", err)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")), "no worker ran")
         calls = []
         with mock.patch.object(pi_harness, "docker", lambda *args: calls.append(args)), \
                 mock.patch.object(pi_harness, "docker_checked", lambda *args: calls.append(args)):
@@ -339,6 +357,12 @@ class PiContainer(unittest.TestCase):
         self.assertEqual(json.loads(at.out)["is_error"], False)
         self.assertEqual(json.loads(at.out)["modelUsage"], {"gpt-6.3-astra-2026-12-01": {"outputTokens": 14 * 30}},
                          "the model the provider named, read by the provider container")
+        posted = [r for r in at.requests if r["method"] == "POST"]
+        self.assertEqual(set().union(*(r["items"] for r in posted)), {"message", "reasoning", "function_call", "function_call_output"},
+                         "Pi's tool calls and reasoning pass the allow-list of the provider container")
+        self.assertEqual(posted[-1]["encrypted"], 13, "every reasoning item goes back with its encrypted content")
+        self.assertEqual(set().union(*(r["keys"] for r in posted)),
+                         {"model", "input", "stream", "store", "prompt_cache_key", "reasoning", "include", "tools"})
 
     def test_no_push_leaves_the_container(self):
         at = self.boundary
@@ -399,13 +423,13 @@ class PiContainer(unittest.TestCase):
         self.assertEqual(len(read(requests).splitlines()), 1, "only the request of the agent reached the provider")
         self.assertIn("403", answers[1], "the session network reaches the listener, which refuses a request without the key")
 
-    def test_the_holder_of_the_sign_in_passes_only_a_plain_request_of_the_session_model(self):
+    def test_the_holder_of_the_sign_in_passes_only_a_plain_request_of_the_session_model_and_survives_a_hostile_one(self):
         at = self.layout("narrow")
         for stale in glob.glob(os.path.join(self.fake, "*.json*")) + glob.glob(os.path.join(self.fake, "taken")):
             os.remove(stale)
-        write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}, {"text": "passed"}]))
+        write(os.path.join(self.fake, "plan.json"), json.dumps([{"hang": True}, {"text": "passed"}, {"text": "bare", "bare": True}]))
         name = self.prefix + "-narrow"
-        with mock.patch.object(pi_harness, "REQUESTS", 2), mock.patch.object(pi_harness, "BODY_BYTES", 64 * 1024):
+        with mock.patch.object(pi_harness, "REQUESTS", 4), mock.patch.object(pi_harness, "BODY_BYTES", 64 * 1024):
             session = pi_harness.Session(name, at.run, "review.json", [at.wt], at.wt, "gpt-6.3-astra", "", "role", "go")
         requests = os.path.join(self.fake, "requests.jsonl")
         deadline = time.time() + 120
@@ -414,24 +438,39 @@ class PiContainer(unittest.TestCase):
             time.sleep(0.5)
         key = read(os.path.join(at.run, name + "-keys", "key")).strip()
         plain = {"model": "gpt-6-luna", "store": False, "stream": True, "input": [{"role": "user", "content": "hi"}]}
+        said = lambda content: dict(plain, input=[{"role": "user", "content": content}])
         hostile = {"hosted tool": dict(plain, tools=[{"type": "web_search"}]),
+                   "tools as an object": dict(plain, tools={"type": "web_search"}),
+                   "hosted tool choice": dict(plain, tool_choice={"type": "web_search_preview"}),
                    "hosted tool in the input": dict(plain, input=[{"type": "additional_tools", "tools": [{"type": "mcp"}]}]),
-                   "image by address": dict(plain, input=[{"type": "input_image", "image_url": "https://example.com/x.png"}]),
-                   "file by address": dict(plain, input=[{"type": "input_file", "file_url": "https://example.com/x.pdf"}]),
+                   "item reference": dict(plain, input=[{"type": "item_reference", "id": "msg_1"}]),
+                   "prompt by ID": dict(plain, prompt={"id": "pmpt_1"}),
+                   "include of a hosted tool": dict(plain, include=["web_search_call.action.sources"]),
+                   "image by address": said([{"type": "input_image", "image_url": "https://example.com/x.png"}]),
+                   "image as a list": said([{"type": "input_image", "image_url": ["data:,", "https://example.com/x.png"]}]),
+                   "file by address": said([{"type": "input_file", "file_url": "https://example.com/x.pdf"}]),
+                   "priority tier": dict(plain, service_tier="priority"),
                    "stored run": dict(plain, store=True), "background run": dict(plain, background=True),
                    "earlier response": dict(plain, previous_response_id="resp_1"),
-                   "too large": dict(plain, padding="x" * (64 * 1024))}
+                   "too large": dict(plain, padding="x" * (64 * 1024)),
+                   "no JSON": "{", "nested past the stack": {"nested": 5000}}
+        sent = [plain] + list(hostile.values()) + [plain, plain]
         probe = docker("run", "--rm", "--network", name + "-net", "--entrypoint", "node", pi_harness.image(), "--input-type=module",
-                       "-e", BODY_PROBE, pi_harness.PROVIDER_ALIAS, key, json.dumps([plain] + list(hostile.values()) + [plain]))
+                       "-e", BODY_PROBE, pi_harness.PROVIDER_ALIAS, key, json.dumps(sent))
+        docker("kill", name + "-provider")
         docker("kill", name)
         session.communicate()
         statuses = probe.stdout.split()
         self.assertEqual(statuses[0], "200", probe.stdout + probe.stderr)
-        self.assertEqual(dict(zip(hostile, statuses[1:-1])), {**{label: "403" for label in hostile}, "too large": "413"})
-        self.assertEqual(statuses[-1], "429", "the third request to pass in a session with a ceiling of two")
+        self.assertEqual(dict(zip(hostile, statuses[1:-2])), {**{label: "403" for label in hostile}, "too large": "413",
+                                                              "no JSON": "400", "nested past the stack": "502"})
+        self.assertEqual(statuses[-2:], ["200", "429"], "a request after the hostile ones passes, the one past the ceiling not")
         posted = [json.loads(line) for line in read(requests).splitlines()]
-        self.assertEqual([r["model"] for r in posted], ["gpt-6.3-astra", "gpt-6.3-astra"], "the session model, not the asked one")
+        self.assertEqual([r["model"] for r in posted], ["gpt-6.3-astra"] * 3, "the session model, not the asked one")
         self.assertNotIn("x-sent-by-the-agent", posted[1]["headers"])
+        self.assertEqual([a.get("model") for a in session.answered], ["gpt-6.3-astra-2026-12-01", None],
+                         "an answer without its model is logged as such, and the log is read after the container broke")
+        self.assertEqual(self.left(), [])
 
     def test_a_session_past_its_time_limit_ends_without_a_result_and_leaves_nothing(self):
         with mock.patch.object(pi_harness, "SECONDS", 20):
@@ -469,8 +508,11 @@ for (const host of process.argv.slice(1)) {
 """
 BODY_PROBE = """
 const [host, key, bodies] = process.argv.slice(1);
+const nested = (depth) => JSON.stringify({store: false, stream: true, input: [], tools: [{type: "function", name: "f",
+  parameters: {}}]}).replace("{}}", "{\\"a\\":" + "[".repeat(depth) + "]".repeat(depth) + "}}");
 for (const body of JSON.parse(bodies)) {
-  const answer = await fetch("http://" + host + ":8080/v1/responses", {method: "POST", body: JSON.stringify(body),
+  const raw = typeof body === "string" ? body : body.nested ? nested(body.nested) : JSON.stringify(body);
+  const answer = await fetch("http://" + host + ":8080/v1/responses", {method: "POST", body: raw,
     headers: {authorization: "Bearer session." + key, "content-type": "application/json", "x-sent-by-the-agent": "1"},
     signal: AbortSignal.timeout(20000)}).catch((error) => ({status: "unreachable"}));
   console.log(answer.status);

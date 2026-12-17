@@ -1,1 +1,4 @@
-{"providers": {"openai": {"baseUrl": "http://pi-provider:8080/v1"}}}
+{"providers": {"openai": {"baseUrl": "http://pi-provider:8080/v1", "compat": {
+  "supportsMidConvoEffort": false, "supportsMaxOutputTokens": false, "supportsExplicitPromptCacheMode": false,
+  "supportsLongCacheRetention": false, "supportsAdditionalTools": false, "supportsToolSearch": false,
+  "supportsOpenAIGrammarTools": false}}}}

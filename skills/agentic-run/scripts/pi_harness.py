@@ -10,6 +10,7 @@ import atexit
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -98,8 +99,9 @@ def write_readable(path, text):
 class Session(subprocess.Popen):
     """The attached agent container of one session. Its end takes the provider container, the networks and then the copy of
     the run folder with it, moves the verdict the session wrote into the run folder if it is a plain file under the cap,
-    and turns the events into the result Claude Code prints. A stop of the runner ends it as well; after a crash the time
-    limit of each container does."""
+    and turns the events into the result Claude Code prints. The provider container outlives its process, so its log of
+    the models is read even after it broke. A stop of the runner ends the session as well; after a crash of the runner the
+    time limit of each container ends it, and the next session of the name removes what is left."""
 
     def __init__(self, name, run, verdict, reads, cwd, model, effort, role_text, prompt):
         commas = [path for path in [run, cwd, *reads] if "," in path]
@@ -120,7 +122,7 @@ class Session(subprocess.Popen):
         write_readable(os.path.join(self.keys, "auth.json"), placeholder(key))
         docker_checked("network", "create", "--internal", self.network)
         docker_checked("network", "create", self.egress)
-        docker_checked("create", "--rm", "--name", self.provider, "--network", self.egress, *LOCKED, *PROVIDER_LIMITS,
+        docker_checked("create", "--name", self.provider, "--network", self.egress, *LOCKED, *PROVIDER_LIMITS,
                        "--user", IMAGE_USER, *tmpfs(IMAGE_USER), "--mount", "type=volume,src=%s,dst=/signin" % SIGNIN,
                        *bind(os.path.join(self.keys, "key"), "/session-key", "readonly"), "--entrypoint", "node", image(),
                        "/opt/pi/provider_proxy.mjs", UPSTREAM, PROVIDER_ALIAS, str(SECONDS + DOCKER_SECONDS), model, str(REQUESTS),
@@ -141,7 +143,6 @@ class Session(subprocess.Popen):
     def communicate(self, input=None, timeout=None):
         out, err = super().communicate(input, timeout)
         self.events = out
-        answered = [event(line) for line in docker("logs", self.provider).stdout.splitlines()]
         problem = "the agent container ended with code %d" % self.returncode if self.returncode else ""
         written = os.path.join(self.copy, self.verdict)
         if os.path.isfile(written) and not os.path.islink(written):
@@ -151,10 +152,12 @@ class Session(subprocess.Popen):
             else:
                 os.replace(written, os.path.join(self.run, self.verdict))
         self.end()
-        return result(out, self.model, answered, problem), err
+        return result(out, self.model, self.answered, problem), err
 
     def end(self):
+        """Reads the log of the provider container, then removes the session's containers, networks and folders."""
         atexit.unregister(self.end)
+        self.answered = [event(line) for line in docker("logs", self.provider).stdout.splitlines()]
         self.remove()
         for folder in (self.copy, self.keys):
             shutil.rmtree(folder, ignore_errors=True)
@@ -172,13 +175,19 @@ def event(line):
         return {}
 
 
+def names_session_model(model, named):
+    """True when the provider named the session model in its answer: its ID, or its ID with a date and nothing else."""
+    return isinstance(named, str) and re.fullmatch(re.escape(model) + r"(-\d{4}-\d{2}-\d{2})?", named) is not None
+
+
 def result(out, model, answered, problem):
     """The result object Claude Code prints, from Pi's events: is_error, num_turns, session_id, usage and modelUsage. The
     models are those the provider named in its answers, as the provider container read them on the way back (`answered`:
     model and output tokens per answer), never what the agent container says. Pi's price is its own sum, which no provider
-    reported, so total_cost_usd is null. A reply Pi asked of another model than `model` is an error, as is a `problem` the
-    session saw from outside (the exit code of its container, a verdict over the cap). A session without its end event has
-    no result: the text says so and parses as no JSON."""
+    reported, so total_cost_usd is null. It is an error when Pi asked another model than `model`, when an answer named
+    another one, when the provider container logged fewer models than Pi took answers, and on a `problem` the session saw
+    from outside (the exit code of its container, a verdict over the cap). A session without its end event has no result:
+    the text says so and parses as no JSON."""
     events = [event(line) for line in out.splitlines()]
     settled = [e for e in events if e.get("type") == "agent_settled"]
     if not settled:
@@ -193,14 +202,19 @@ def result(out, model, answered, problem):
     for answer in answered:
         if isinstance(answer.get("model"), str):
             models.setdefault(answer["model"], {"outputTokens": 0})["outputTokens"] += answer.get("output_tokens") or 0
-    asked = sorted({m.get("model") for m in replies} - {model})
+    asked = sorted({str(m.get("model")) for m in replies} - {model})
+    named = sorted({str(a.get("model")) for a in answered if not names_session_model(model, a.get("model"))})
+    taken = len([m for m in replies if m.get("stopReason") in ("stop", "toolUse")])
+    problems = [said for said in (
+        problem, asked and "Pi asked %s, not %s" % (", ".join(asked), model),
+        named and "the provider answered as %s, not as %s" % (", ".join(named), model),
+        len(answered) < taken and "Pi took %d answers, the provider container logged the model of %d" % (taken, len(answered)))
+        if said]
     text = "".join(c.get("text", "") for c in last.get("content", []) if isinstance(c, dict))
-    said = (problem or "Pi asked %s, not %s" % (", ".join(map(str, asked)), model) if problem or asked
-            else last.get("errorMessage") or text or "stopped: %s" % last.get("stopReason"))
     return json.dumps({
-        "is_error": bool(problem or asked or settled[-1].get("aborted") or last.get("stopReason") in (None, "error", "aborted", "length")),
+        "is_error": bool(problems or settled[-1].get("aborted") or last.get("stopReason") in (None, "error", "aborted", "length")),
         "num_turns": len(replies), "session_id": next((e.get("id") for e in events if e.get("type") == "session"), None),
         "usage": {"input_tokens": total("input"), "cache_creation_input_tokens": total("cacheWrite"),
                   "cache_read_input_tokens": total("cacheRead"), "output_tokens": total("output")},
         "total_cost_usd": None, "modelUsage": models,
-        "result": said})
+        "result": "; ".join(problems) or last.get("errorMessage") or text or "stopped: %s" % last.get("stopReason")})

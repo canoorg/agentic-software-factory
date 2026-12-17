@@ -1330,8 +1330,13 @@ def checker_reads(project, c, t, worktrees):
     """What a checker in a container reads: the worktrees and the git folders they stand on, the ticket, the project rules and
     the checklists."""
     commons = [git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir") for wt in worktrees]
+    return list(dict.fromkeys(worktrees + commons + checker_files(project, c, t)))
+
+
+def checker_files(project, c, t):
+    """What every checker reads beside the worktrees: the ticket, the project rules and the checklists."""
     rules = [os.path.join(project, c["rules"])] if c.get("rules") else []
-    return list(dict.fromkeys(worktrees + commons + [t["path"]] + rules + [os.path.join(SKILL, "checklists")]))
+    return [t["path"]] + rules + [os.path.join(SKILL, "checklists")]
 
 
 def ticket_repos(t, c, project):
@@ -1844,11 +1849,15 @@ def limit_wait(text, now=None):
     return int((reset - now).total_seconds()) + 120
 
 
+def worktree_path(project, tid, name):
+    return os.path.join(project, ".agentic-run", "wt", tid, name)
+
+
 def worktree(project, tid, name, path, branch, main):
     """Create or reuse the worktree of one repo for a run; returns its path. The primary checkout stays on main. Only
     git writes the files that make a worktree of a repo, into that repo: that one step runs there, without hooks and
     without a checkout; the branch and the checkout are made through a view, where no setting of the repo runs."""
-    wt = os.path.join(project, ".agentic-run", "wt", tid, name)
+    wt = worktree_path(project, tid, name)
     if os.path.isdir(os.path.join(wt, ".git")) or os.path.isfile(os.path.join(wt, ".git")):
         return wt
     os.makedirs(os.path.dirname(wt), exist_ok=True)
@@ -2525,6 +2534,12 @@ def run_refusals(project, c, t, model):
         efforts, refusal = (pi_harness.EFFORTS, PI_EFFORT_REFUSAL) if on_pi else (CLAUDE_EFFORTS, CLAUDE_EFFORT_REFUSAL)
         if effort and effort not in efforts:
             yield "Brief of %s, %s: %s" % (t["id"], chosen, refusal % effort), "brief", []
+        mounted = ([run] + [worktree_path(project, t["id"], name) for name, _, _ in repos] + [path for _, _, path in repos]
+                   + checker_files(project, c, t)) if on_pi else []
+        commas = [path for path in mounted if "," in path]
+        if commas:
+            yield ("Model '%s': the Pi session mounts %s, and docker reads its comma as a new option" % (chosen, commas[0]),
+                   "harness-not-ready", [])
     if repos[0][1].get("checklist") in ("backend", "infra") and not t.get("check", "").strip():
         yield ("Ticket %s has no 'check' in its header; mandatory for checklist %s" % (t["id"], repos[0][1]["checklist"]),
                "no-check", [t["id"]])
