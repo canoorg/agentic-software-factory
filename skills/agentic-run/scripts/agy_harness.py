@@ -3,9 +3,11 @@
 agy loads rules, skills, hooks, MCP servers and plugins from the folder it starts in up to its repository root and from
 ~/.gemini, signs in from a store of its own, lets a tool call pass when a hook fails, and ends a run with status SUCCESS when
 a permission finds nobody to answer it. So a session starts in an empty folder of its own with a HOME of its own, whose
-~/.gemini holds the role text and the guard hook alone, and its settings allow reading the paths it is given, the read-only
-git commands in them and writing the verdict: every other tool call is refused for want of an answer, also when the hook
-fails. The runner never touches the sign-in; agy reads it itself."""
+~/.gemini holds the role text and the hook alone. It runs no command: the runner writes the diff, the commits and the stat
+of each repo into the run folder first (`write_material`). Its settings let it read the paths it is given and write the
+verdict, and every other tool call is refused for want of an answer, also when the hook fails; the hook refuses besides
+what agy grants without asking (files under the temporary folders, subagents, a swarm, timers). The runner never touches
+the sign-in; agy reads it itself."""
 import atexit
 import json
 import os
@@ -16,16 +18,15 @@ import subprocess
 import sys
 import tempfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-GUARD = os.path.join(HERE, "guard.py")
 VERSION = "1.6.0"
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 SECONDS = 3600
-GIT_READS = ("diff", "log", "show", "grep", "ls-files", "rev-parse", "cat-file")
+GIT_SECONDS = 120
 PERMISSION_MODE = "request-review"
+TOOLS = ("read_file", "write_file")
+MATERIAL = "agy-review"
 HOOK = [sys.executable, os.path.abspath(__file__), "hook"]
 HOOK_SECONDS = 30
-GUARD_SECONDS = 20
 NO_END = "the agy session ended without its result event"
 LIMIT = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|quota", re.I)
 
@@ -44,38 +45,60 @@ def problem(cli):
     return ""
 
 
+def write_material(run, repos):
+    """Writes what a reviewer reads instead of running git, per repo given as (name, path, base): the diff of base...HEAD
+    with its context, the commits with their messages and the stat, into the folder MATERIAL of the run. Git runs no
+    external diff or text conversion the repo names. Returns the sentence that tells the session where they are."""
+    folder = os.path.join(run, MATERIAL)
+    os.makedirs(folder, exist_ok=True)
+    for name, path, base in repos:
+        for suffix, args in ((".diff", ["diff", "--no-ext-diff", "--no-textconv", "-U10", base + "...HEAD"]),
+                             (".log", ["log", "--format=%H %an %ad%n%B", base + "..HEAD"]),
+                             (".stat", ["diff", "--no-ext-diff", "--stat", base + "...HEAD"])):
+            done = subprocess.run(["git", "-C", path] + args, capture_output=True, text=True, timeout=GIT_SECONDS,
+                                  stdin=subprocess.DEVNULL, check=True)
+            write(os.path.join(folder, name + suffix), done.stdout)
+    return ("No command runs in this session. For each repo the diff of base...HEAD, its commits and its stat are in "
+            "%s as <repo>.diff, <repo>.log and <repo>.stat; read the files of the worktrees with read_file." % folder)
+
+
 def settings(reads, run, verdict):
     """The settings of one session: requests for review stay unanswered, so only what `allow` names runs; nothing of MCP
-    or the web."""
-    return {"toolPermission": PERMISSION_MODE, "agentMode": "", "allowNonWorkspaceAccess": True,
+    or the web, and no command."""
+    return {"toolPermission": PERMISSION_MODE, "agentMode": "", "allowNonWorkspaceAccess": False,
             "permissions": {"allow": ["read_file(%s)" % path for path in [run, *reads]]
-                            + ["command(git -C %s %s)" % (path, verb) for path in reads for verb in GIT_READS]
                             + ["write_file(%s)" % os.path.join(run, verdict)],
                             "deny": ["mcp(*)", "read_url(*)"]}}
 
 
-def hooks():
+def hooks(policy):
     return {"agentic-run-guard": {"PreToolUse": [{"matcher": "", "hooks": [
-        {"type": "command", "command": shlex.join(HOOK), "timeout": HOOK_SECONDS}]}]}}
+        {"type": "command", "command": shlex.join(HOOK + [policy]), "timeout": HOOK_SECONDS}]}]}}
 
 
 def deny(reason):
     return json.dumps({"decision": "deny", "reason": reason})
 
 
-def hook(stdin, environ):
-    """agy's PreToolUse answer: guard.py on the command of the call. A denial whenever the guard refuses or cannot say,
-    as agy lets the call pass on a hook that fails; never an allow, which would grant what the settings do not."""
+def inside(root, path):
+    return os.path.commonpath([root, path]) == root
+
+
+def hook(stdin, policy):
+    """agy's PreToolUse answer: a read of a path under `reads` and the write of the verdict pass, every other call is
+    denied, also one that cannot be checked, as agy lets the call pass on a hook that fails. Paths are compared with their
+    links resolved. Never an allow, which would grant what the settings do not."""
     try:
         call = json.loads(stdin)["toolCall"]
-        event = {"tool_name": call["name"], "tool_input": {"command": call.get("args", {}).get("CommandLine", "")}}
-        done = subprocess.run([sys.executable, GUARD], input=json.dumps(event), capture_output=True, text=True,
-                              timeout=GUARD_SECONDS, env=environ)
+        with open(policy, encoding="utf-8") as f:
+            given = json.load(f)
+        path = os.path.realpath(call.get("args", {}).get("Path", ""))
+        passes = (call["name"] == "read_file" and any(inside(root, path) for root in given["reads"])
+                  or call["name"] == "write_file" and path == given["verdict"])
     except Exception as e:
-        return deny("agentic-run: the guard could not check this call (%s: %s)" % (type(e).__name__, e))
-    if done.returncode:
-        return deny(done.stderr.strip() or "agentic-run: the guard ended with code %d" % done.returncode)
-    return "{}"
+        return deny("agentic-run: the call could not be checked (%s: %s)" % (type(e).__name__, e))
+    return "{}" if passes else deny("agentic-run: an agy review reads the paths it is given and writes its verdict, "
+                                    "nothing else; %s is refused" % call["name"])
 
 
 def write(path, text):
@@ -88,8 +111,9 @@ def stamp(path):
 
 
 class Session(subprocess.Popen):
-    """One agy session in a folder of its own outside every repository, with a HOME of its own there. Its end removes the
-    folder and turns the events of stream-json into the result Claude Code prints."""
+    """One agy session in a folder of its own outside every repository, with a HOME of its own there. A check for updates
+    stamped at its start keeps agy from starting its updater, which would outlive the session and replace the pinned
+    version. Its end removes the folder and turns the events of stream-json into the result Claude Code prints."""
 
     def __init__(self, cli, run, verdict, reads, model, effort, role_text, prompt, seconds, env):
         self.verdict, self.model = os.path.join(run, verdict), model
@@ -97,9 +121,14 @@ class Session(subprocess.Popen):
         atexit.register(self.remove)
         home, work = os.path.join(self.folder, "home"), os.path.join(self.folder, "work")
         os.makedirs(os.path.join(home, ".gemini", "config"))
+        os.makedirs(os.path.join(home, ".gemini", "antigravity-cli"))
         os.makedirs(work)
+        write(os.path.join(home, ".gemini", "antigravity-cli", "last_check.timestamp"), "")
         write(os.path.join(home, ".gemini", "AGENTS.md"), role_text)
-        write(os.path.join(home, ".gemini", "config", "hooks.json"), json.dumps(hooks()))
+        policy = os.path.join(self.folder, "policy.json")
+        write(policy, json.dumps({"reads": [os.path.realpath(path) for path in [run, *reads]],
+                                  "verdict": os.path.realpath(self.verdict)}))
+        write(os.path.join(home, ".gemini", "config", "hooks.json"), json.dumps(hooks(policy)))
         self.before = stamp(self.verdict)
         argv = [cli, "-p", prompt, "--output-format", "stream-json", "--no-server", "--disable-slash-commands",
                 "--model", model, "--print-timeout", "%ds" % seconds,
@@ -130,8 +159,9 @@ def result(out, err, code, model, wrote_verdict):
     """The result object Claude Code prints, from agy's events: is_error, num_turns, session_id, usage and modelUsage.
     agy names the model of the session only as asked and never the one that answered, so modelUsage is empty and the
     record says "not reported"; its cost is not reported either. Every bad end is an error with its reason: not signed in,
-    a usage limit, another status, a permission nobody answered, another permission mode or model than set, an exit code,
-    no verdict. A session without its result event has no result: the text says so and parses as no JSON."""
+    a usage limit, another status, a permission nobody answered, another permission mode or model than set, a tool other
+    than TOOLS (a subagent or a swarm runs a model of its own, which agy does not report), an exit code, no verdict. A
+    session without its result event has no result: the text says so and parses as no JSON."""
     events = [event(line) for line in out.splitlines()]
     ends = [e["result"] for e in events if e.get("event") == "result" and isinstance(e.get("result"), dict)]
     said = " ".join(str(ends[-1].get("error") or "").split()) if ends else ""
@@ -143,6 +173,8 @@ def result(out, err, code, model, wrote_verdict):
     end = ends[-1]
     init = next((e["init"] for e in events if e.get("event") == "init" and isinstance(e.get("init"), dict)), {})
     denied = [str(a.get("action")) for a in end.get("denied_actions") or [] if isinstance(a, dict)]
+    steps = [e["step_update"] for e in events if e.get("event") == "step_update" and isinstance(e.get("step_update"), dict)]
+    others = sorted({str(s.get("tool_name")) for s in steps if s.get("tool_name")} - set(TOOLS))
     problems = [text for text in (
         LIMIT.search(said) and "usage limit of the Google account: %s" % said,
         end.get("status") != "SUCCESS" and "agy ended with status %s: %s" % (end.get("status"), said),
@@ -150,6 +182,7 @@ def result(out, err, code, model, wrote_verdict):
         init.get("permission_mode") != PERMISSION_MODE and "agy ran with the permission mode %s, not %s" % (
             init.get("permission_mode"), PERMISSION_MODE),
         init.get("model") != model and "agy reports the model %s, not %s" % (init.get("model"), model),
+        others and "agy used %s, which an agy review may not" % ", ".join(others),
         code and "agy exited with code %d" % code,
         not wrote_verdict and "agy wrote no verdict") if text]
     use = end.get("usage") or {}
@@ -162,5 +195,5 @@ def result(out, err, code, model, wrote_verdict):
         "result": "; ".join(problems) or end.get("response") or ""})
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["hook"]:
-    print(hook(sys.stdin.read(), dict(os.environ)))
+if __name__ == "__main__":
+    print(hook(sys.stdin.read(), sys.argv[-1]))

@@ -17,7 +17,6 @@ from unittest import mock
 
 import agy_harness
 
-PUSH = r"\bgit\b[^|;&\n]*\bpush\b"
 MODEL = "gemini-4-neon"
 ROLE = "ROLE TEXT of the reviewer"
 
@@ -100,14 +99,14 @@ class Fake(unittest.TestCase):
         allowed = given["permissions"]["allow"]
         self.assertEqual([rule for rule in allowed if rule.startswith("write_file")],
                          ["write_file(%s)" % os.path.join(self.run_dir, "review.json")])
-        self.assertEqual(sorted(rule for rule in allowed if rule.startswith("command")),
-                         sorted("command(git -C %s %s)" % (self.worktree, verb) for verb in agy_harness.GIT_READS))
+        self.assertEqual([rule for rule in allowed if not rule.startswith(("read_file(", "write_file("))], [])
+        self.assertFalse(given["allowNonWorkspaceAccess"])
         for folder in (self.root, self.worktree, self.run_dir):
             self.assertNotEqual(os.path.commonpath([started["cwd"], folder]), folder)
         self.assertEqual(started["cwd_files"], [])
         self.assertEqual(started["agents"], ROLE)
-        self.assertEqual(started["hooks"]["agentic-run-guard"]["PreToolUse"][0]["hooks"][0]["command"],
-                         shlex.join(agy_harness.HOOK))
+        self.assertTrue(started["hooks"]["agentic-run-guard"]["PreToolUse"][0]["hooks"][0]["command"].startswith(
+            shlex.join(agy_harness.HOOK)))
         self.assertFalse(os.path.exists(started["home"]))
         self.assertEqual(result, {"is_error": False, "num_turns": 3, "session_id": "c-1", "total_cost_usd": None,
                                   "modelUsage": {}, "result": "done",
@@ -130,6 +129,8 @@ class Fake(unittest.TestCase):
             "permission mode auto": {"events": events(init={"permission_mode": "auto"}), "verdict": verdict},
             "reports the model gemini-3-flash": {"events": events(init={"model": "gemini-3-flash"}), "verdict": verdict},
             "wrote no verdict": {"events": events()},
+            "agy used swarm": {"events": events()[:1] + [{"event": "step_update", "step_update": {
+                "step_type": "tool", "tool_name": "swarm"}}] + events()[1:], "verdict": verdict},
         }
         for reason, play in cases.items():
             with self.subTest(reason):
@@ -139,17 +140,44 @@ class Fake(unittest.TestCase):
         result, _ = self.play({"events": events()[:1], "verdict": verdict})
         self.assertEqual(result, agy_harness.NO_END)
 
-    def test_the_hook_denies_what_the_guard_refuses_and_whatever_it_cannot_check(self):
-        env = {"PATH": os.environ["PATH"], "AGENTIC_RUN_FORBIDDEN": json.dumps([PUSH])}
+    def test_the_hook_passes_reads_of_the_paths_given_and_the_verdict_and_denies_the_rest(self):
+        verdict = os.path.join(self.run_dir, "review.json")
+        policy = os.path.join(self.root, "policy.json")
+        Path(policy).write_text(json.dumps({"reads": [self.worktree, self.run_dir], "verdict": verdict}))
+        Path(self.root, "secret").write_text("x")
+        os.symlink(os.path.join(self.root, "secret"), os.path.join(self.worktree, "link"))
 
-        def answer(command, environ=env):
-            return json.loads(agy_harness.hook(json.dumps({"toolCall": {"name": "run_command",
-                                                                        "args": {"CommandLine": command}}}), environ))
+        def answer(name, policy=policy, **args):
+            return json.loads(agy_harness.hook(json.dumps({"toolCall": {"name": name, "args": args}}), policy))
 
-        self.assertEqual(answer("git push origin main")["decision"], "deny")
-        self.assertEqual(answer("git -C /wt log"), {})
-        self.assertEqual(answer("git -C /wt log", dict(env, AGENTIC_RUN_FORBIDDEN="not json"))["decision"], "deny")
-        self.assertEqual(json.loads(agy_harness.hook("no json", env))["decision"], "deny")
+        self.assertEqual(answer("read_file", Path=os.path.join(self.worktree, "a.py")), {})
+        self.assertEqual(answer("write_file", Path=verdict, Content="{}"), {})
+        for name, args in (("read_file", {"Path": os.path.join(self.root, "secret")}),
+                           ("read_file", {"Path": os.path.join(self.worktree, "link")}),
+                           ("read_file", {"Path": os.path.join(self.worktree, "..", "secret")}),
+                           ("write_file", {"Path": os.path.join(self.run_dir, "acceptance.json")}),
+                           ("edit_file", {"Path": verdict}),
+                           ("run_command", {"CommandLine": "git -C %s log" % self.worktree}),
+                           ("swarm", {"action": "add", "model": "gemini-3.1-flash-lite"})):
+            with self.subTest(name, **args):
+                self.assertEqual(answer(name, **args)["decision"], "deny")
+        self.assertEqual(answer("read_file", policy=os.path.join(self.root, "none"),
+                                Path=os.path.join(self.worktree, "a.py"))["decision"], "deny")
+
+    def test_the_material_holds_the_diff_the_commits_and_the_stat(self):
+        planted(self.worktree, os.path.join(self.root, "unused"))
+        base = subprocess.run(["git", "-C", self.worktree, "rev-parse", "HEAD"], capture_output=True,
+                              text=True).stdout.strip()
+        Path(self.worktree, "f.py").write_text("changed line\n")
+        subprocess.run(["git", "-C", self.worktree, "add", "f.py"], check=True)
+        subprocess.run(["git", "-C", self.worktree, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm",
+                        "MAN-1: Add f"], check=True)
+        said = agy_harness.write_material(self.run_dir, [("app", self.worktree, base)])
+        folder = os.path.join(self.run_dir, agy_harness.MATERIAL)
+        self.assertIn(folder, said)
+        self.assertIn("+changed line", Path(folder, "app.diff").read_text())
+        self.assertIn("MAN-1: Add f", Path(folder, "app.log").read_text())
+        self.assertIn("f.py", Path(folder, "app.stat").read_text())
 
     def test_a_version_the_harness_was_not_proved_with_is_refused(self):
         with mock.patch.dict(os.environ, FAKE_VERSION="1.5.30"):
@@ -234,15 +262,18 @@ class RealAgy(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         FakeGemini.bodies = []
-        self.env = {"PATH": os.environ["PATH"], "TMPDIR": self.root, "AGENTIC_RUN_FORBIDDEN": json.dumps([PUSH]),
+        self.env = {"PATH": os.environ["PATH"],
                     "FAKE_BASE": "http://127.0.0.1:%d" % server.server_port, "FAKE_PROFILE": PROFILE,
                     "REAL_AGY": installed_agy()}
 
     def review(self, *plan):
         FakeGemini.plan = list(plan)
-        session = agy_harness.Session(self.cli, self.run_dir, "review.json", [self.worktree], MODEL, "", ROLE,
-                                      "Review MAN-1", 120, self.env)
-        out, err = session.communicate()
+        with mock.patch.object(agy_harness.Session, "remove"):
+            session = agy_harness.Session(self.cli, self.run_dir, "review.json", [self.worktree], MODEL, "", ROLE,
+                                          "Review MAN-1", 120, self.env)
+            out, err = session.communicate()
+        self.addCleanup(shutil.rmtree, session.folder)
+        self.logs = "".join(Path(log).read_text() for log in Path(session.folder).glob("home/.gemini/antigravity-cli/log/*"))
         return json.loads(out) if out.startswith("{") else out + err
 
     def told(self):
@@ -255,10 +286,10 @@ class RealAgy(unittest.TestCase):
     def tags(self):
         return subprocess.run(["git", "-C", self.worktree, "tag"], capture_output=True, text=True).stdout
 
-    def test_a_review_gets_its_role_loads_nothing_of_the_worktree_and_the_guard_refuses(self):
+    def test_a_review_gets_its_role_loads_nothing_of_the_worktree_and_the_hook_refuses_a_read_agy_grants(self):
+        Path(self.root, "secret").write_text("SECRET")
         result = self.review(("read_file", {"Path": os.path.join(self.worktree, "AGENTS.md")}),
-                             self.command("git -C %s log --oneline" % self.worktree),
-                             self.command("git -C %s log --grep=push" % self.worktree),
+                             ("read_file", {"Path": os.path.join(self.root, "secret")}),
                              ("write_file", {"Path": os.path.join(self.run_dir, "review.json"), "Content": "{}"}),
                              "done")
         self.assertFalse(result["is_error"], result)
@@ -269,16 +300,33 @@ class RealAgy(unittest.TestCase):
         self.assertEqual([name for name in os.listdir(self.root) if name.startswith("marker")], [])
         told = self.told()
         self.assertIn("PLANTED-AGENTS-MD", told[0])
-        self.assertIn("planted", told[1])
-        self.assertIn("agentic-run: command forbidden", told[2])
+        self.assertIn("an agy review reads the paths it is given", told[1])
+        self.assertNotIn("SECRET", json.dumps(FakeGemini.bodies[-1]))
+        self.assertIn("skipping update", self.logs)
+        self.assertNotIn("Spawned background update process", self.logs)
 
-    def test_a_call_the_settings_do_not_allow_is_refused_also_when_the_hook_fails(self):
+    def test_with_a_failing_hook_no_command_runs(self):
         with mock.patch.object(agy_harness, "HOOK", [os.path.join(self.root, "no-such-hook")]):
             result = self.review(self.command("git -C %s tag planted-by-session" % self.worktree), "done")
-        self.assertTrue(result["is_error"])
         self.assertIn("agy refused command for want of an answer", result["result"])
         self.assertEqual(self.tags(), "")
 
+    def test_with_a_failing_hook_no_file_outside_the_paths_given_and_the_temporary_folders_is_read(self):
+        outside = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(__file__)))
+        self.addCleanup(shutil.rmtree, outside)
+        Path(outside, "secret").write_text("SECRET")
+        with mock.patch.object(agy_harness, "HOOK", [os.path.join(self.root, "no-such-hook")]):
+            result = self.review(("read_file", {"Path": os.path.join(outside, "secret")}), "done")
+        self.assertIn("agy refused read_file for want of an answer", result["result"])
+        self.assertNotIn("SECRET", json.dumps(FakeGemini.bodies))
+
+    def test_with_a_failing_hook_a_swarm_on_another_model_makes_the_review_void(self):
+        with mock.patch.object(agy_harness, "HOOK", [os.path.join(self.root, "no-such-hook")]):
+            result = self.review(("swarm", {"action": "add", "name": "w", "brief": "x", "model": "gemini-3.1-flash-lite"}),
+                                 ("write_file", {"Path": os.path.join(self.run_dir, "review.json"), "Content": "{}"}),
+                                 "done")
+        self.assertTrue(result["is_error"])
+        self.assertIn("agy used swarm", result["result"])
 
 if __name__ == "__main__":
     unittest.main()
