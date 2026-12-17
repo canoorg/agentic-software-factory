@@ -2,6 +2,8 @@
 """Tests of the agy harness (MAN-150): a session against a fake agy, and, where agy of the pinned version and sandbox-exec
 are there, the real agy against a fake of the Gemini API with the network closed but for this machine. Run:
 python3 test_agy_harness.py"""
+import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -25,6 +27,7 @@ FAKE = r'''
 import json, os, sys
 args = sys.argv[1:]
 if args == ["--version"]:
+    open(os.path.abspath(__file__) + ".ran", "w").close()
     print(os.environ.get("FAKE_VERSION", "1.6.0"))
     sys.exit(0)
 gemini = os.path.join(os.environ["HOME"], ".gemini")
@@ -39,6 +42,11 @@ for e in play.get("events", []):
 sys.stderr.write(play.get("stderr", ""))
 sys.exit(play.get("code", 0))
 '''
+
+
+def wrote(path):
+    return {"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "write_file", "state": "DONE",
+                                                    "tool_info": {"name": "write_file", "parameters": {"Path": path}}}}
 
 
 def events(init=None, **end):
@@ -82,6 +90,9 @@ class Fake(unittest.TestCase):
         self.log = os.path.join(self.root, "started.json")
 
     def play(self, play, effort="high"):
+        """A play with a verdict also gives agy's step that wrote it, unless `wrote` says otherwise."""
+        if play.get("verdict") and play.pop("wrote", True):
+            play = dict(play, events=play["events"][:1] + [wrote(play["verdict"])] + play["events"][1:])
         env = {"PATH": os.environ["PATH"], "FAKE_LOG": self.log, "FAKE_PLAY": json.dumps(play)}
         session = agy_harness.Session(self.cli, self.run_dir, "review.json", [self.worktree], MODEL, effort, ROLE,
                                       "Review MAN-1", 600, env)
@@ -96,7 +107,7 @@ class Fake(unittest.TestCase):
         self.assertIn("--no-server", argv)
         self.assertEqual(argv[argv.index("--print-timeout") + 1], "600s")
         self.assertEqual((given["toolPermission"], given["agentMode"]), ("request-review", ""))
-        self.assertEqual(given["permissions"]["deny"], ["mcp(*)", "read_url(*)"])
+        self.assertEqual(given["permissions"]["deny"], ["mcp(*)", "read_url(*)", "execute_url(*)", "unsandboxed(*)"])
         allowed = given["permissions"]["allow"]
         self.assertEqual([rule for rule in allowed if rule.startswith("write_file")],
                          ["write_file(%s)" % os.path.join(self.run_dir, "review.json")])
@@ -130,6 +141,7 @@ class Fake(unittest.TestCase):
             "permission mode auto": {"events": events(init={"permission_mode": "auto"}), "verdict": verdict},
             "reports the model gemini-3-flash": {"events": events(init={"model": "gemini-3-flash"}), "verdict": verdict},
             "wrote no verdict": {"events": events()},
+            "wrote no verdict ": {"events": events(), "verdict": verdict, "wrote": False},
             "agy used swarm": {"events": events()[:1] + [{"event": "step_update", "step_update": {
                 "step_type": "tool", "tool_name": "swarm"}}] + events()[1:], "verdict": verdict},
         }
@@ -170,31 +182,43 @@ class Fake(unittest.TestCase):
         base = subprocess.run(["git", "-C", self.worktree, "rev-parse", "HEAD"], capture_output=True,
                               text=True).stdout.strip()
         Path(self.worktree, "f.py").write_text("changed line\n")
-        subprocess.run(["git", "-C", self.worktree, "add", "f.py"], check=True)
+        Path(self.worktree, "latin.txt").write_bytes("caf\xe9\n".encode("latin-1"))
+        subprocess.run(["git", "-C", self.worktree, "add", "f.py", "latin.txt"], check=True)
         subprocess.run(["git", "-C", self.worktree, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm",
                         "MAN-1: Add f"], check=True)
         said = agy_harness.write_material(self.run_dir, [("app", self.worktree, base)])
         folder = os.path.join(self.run_dir, agy_harness.MATERIAL)
         self.assertIn(folder, said)
-        self.assertIn("+changed line", Path(folder, "app.diff").read_text())
+        self.assertIn(b"+changed line", Path(folder, "app.diff").read_bytes())
+        self.assertIn(b"+caf\xe9", Path(folder, "app.diff").read_bytes())
         self.assertIn("MAN-1: Add f", Path(folder, "app.log").read_text())
         self.assertIn("f.py", Path(folder, "app.stat").read_text())
 
-    def test_only_the_binary_proved_on_this_machine_may_start(self):
-        version, digest = agy_harness.identity(self.cli)
-        proved = {"version": version, "sha256": digest}
+    def test_only_the_binary_proved_on_this_machine_may_start_and_it_is_not_run_to_tell(self):
+        digest = agy_harness.digest(self.cli)
+        proved = {"version": "1.6.0", "sha256": digest}
         with mock.patch.object(agy_harness, "PROVABLE", True):
             self.assertEqual(agy_harness.problem(self.cli, proved), "")
-            with mock.patch.dict(os.environ, FAKE_VERSION="1.6.1"):
-                self.assertEqual(agy_harness.problem(self.cli, proved),
-                                 "agy 1.6.1 (sha256 %s) is installed, 1.6.0 (sha256 %s) is proved; prove it: ar models "
-                                 "prove agy" % (digest[:12], digest[:12]))
             Path(self.cli).write_text(Path(self.cli).read_text() + "\n")
-            self.assertIn("is proved; prove it", agy_harness.problem(self.cli, proved))
+            self.assertEqual(agy_harness.problem(self.cli, proved),
+                             "agy (sha256 %s) is installed, 1.6.0 (sha256 %s) is proved; prove it: ar models prove agy"
+                             % (agy_harness.digest(self.cli)[:12], digest[:12]))
             self.assertIn("none is proved", agy_harness.problem(self.cli, None))
+        self.assertFalse(os.path.exists(self.cli + ".ran"), "agy ran")
         with mock.patch.object(agy_harness, "PROVABLE", False), mock.patch.object(sys, "platform", "linux"):
             self.assertEqual(agy_harness.problem(self.cli, proved),
                              "agy is not proved on linux yet: its proof needs macOS and sandbox-exec")
+
+    def test_a_folder_a_killed_session_left_is_removed_and_one_of_a_running_session_is_not(self):
+        with mock.patch.object(tempfile, "tempdir", self.root):
+            left, running = (tempfile.mkdtemp(prefix="agentic-agy-") for _ in range(2))
+            for folder in (left, running):
+                Path(folder, "lock").write_text("")
+            with open(os.path.join(running, "lock")) as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                self.play({"events": events(), "verdict": os.path.join(self.run_dir, "review.json")})
+        self.assertFalse(os.path.exists(left))
+        self.assertTrue(os.path.exists(running))
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec") and prove_agy.installed(),
@@ -203,13 +227,15 @@ class Proof(unittest.TestCase):
     """The proof of prove_agy.py against the installed agy: the same checks the owner runs before a version plays."""
 
     def test_the_installed_agy_passes_its_proof(self):
-        self.assertEqual(prove_agy.prove(prove_agy.installed()), [])
+        failed, version = prove_agy.prove(prove_agy.installed())
+        self.assertEqual(failed, [])
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
 
 FAKE_AGY = r'''
 import json, os, subprocess, sys
 a, mode = sys.argv[1:], os.environ.get("FAKE_AGY", "clean")
 if a == ["--version"]:
-    print(os.environ.get("FAKE_AGY_VERSION", "1.6.0"))
+    print("1.6.0")
     sys.exit(0)
 allowed = json.loads(a[a.index("--settings") + 1])["permissions"]["allow"]
 verdict = next(rule[len("write_file("):-1] for rule in allowed if rule.startswith("write_file("))
@@ -224,7 +250,9 @@ if mode != "missing":
 steps = ["read_file"] + (["swarm"] if mode == "swarm" else []) + ["write_file"]
 print(json.dumps({"event": "init", "init": {"model": a[a.index("--model") + 1], "permission_mode": "request-review"}}))
 for tool in steps:
-    print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": tool, "state": "DONE"}}))
+    info = {"name": tool, "parameters": {"Path": verdict}}
+    print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": tool, "state": "DONE",
+                                                              "tool_info": info}}))
 print(json.dumps({"event": "result", "result": {
     "conversation_id": "c-1", "status": "ERROR" if mode == "limit" else "SUCCESS", "num_turns": 3, "response": "done",
     "error": "Error 429, Status: RESOURCE_EXHAUSTED" if mode == "limit" else None,
@@ -245,9 +273,8 @@ class AgyReview(test_agentic_run.Start):
                                          "providers": {"claude": {"cli": "claude"}, "agy": {"cli": "agy"}},
                                          "models": {"sonnet": {"provider": "claude"}, "haiku": {"provider": "claude"},
                                                     "gemini-4-neon": {"provider": "agy"}}}))
-        version, digest = agy_harness.identity(agy)
         write(os.path.join(os.path.dirname(self.defaults), ar.LOCAL),
-              json.dumps({"proved": {"agy": {"version": version, "sha256": digest}}}))
+              json.dumps({"proved": {"agy": {"version": "1.6.0", "sha256": agy_harness.digest(agy)}}}))
         write(os.path.join(self.run_dir, "brief.md"), "Worker: sonnet. Acceptance: haiku. Review: gemini-4-neon high.\n")
         patch = mock.patch.object(agy_harness, "PROVABLE", True)
         patch.start()
@@ -284,10 +311,41 @@ class AgyReview(test_agentic_run.Start):
                 self.assertIn(words, out)
                 self.assertFalse(self.merged())
 
+    def test_a_review_that_cannot_start_ends_the_run_with_its_error_and_merges_nothing(self):
+        with mock.patch.object(agy_harness, "write_material", side_effect=OSError("No space left on device")), \
+                self.assertRaisesRegex(OSError, "No space left on device"):
+            self.start("ok")
+        self.assertFalse(self.merged())
+
+    def test_the_proof_writes_the_binary_it_proved_and_nothing_when_it_changed_meanwhile(self):
+        agy = os.path.join(self.root, "bin", "agy")
+        local = os.path.join(os.path.dirname(self.defaults), ar.LOCAL)
+        proved = json.loads(read(local))
+        Path(agy).write_text(Path(agy).read_text() + "\n")
+
+        def models(proof):
+            a = argparse.Namespace(action="prove", names=["agy"], size=None, reset=False)
+            with mock.patch.dict(os.environ, {"PATH": self.path_env}), mock.patch.object(prove_agy, "prove", proof):
+                return test_agentic_run.run(ar.cmd_models, a)
+
+        def changed(_):
+            Path(agy).write_text(Path(agy).read_text() + "\n")
+            return [], "1.6.0"
+
+        out, err, code = models(changed)
+        self.assertNotEqual(code, 0, out + err)
+        self.assertIn("agy changed during its proof; nothing is written", err)
+        self.assertEqual(json.loads(read(local)), proved)
+        out, err, code = models(lambda _: ([], "1.6.0"))
+        self.assertFalse(code, out + err)
+        self.assertEqual(json.loads(read(local))["proved"]["agy"], {"version": "1.6.0", "sha256": agy_harness.digest(agy)})
+
     def test_an_agy_other_than_the_one_proved_is_refused_before_any_session(self):
-        out, err, code = self.start("ok", FAKE_AGY_VERSION="1.6.1")
+        agy = os.path.join(self.root, "bin", "agy")
+        Path(agy).write_text(Path(agy).read_text() + "\n")
+        out, err, code = self.start("ok")
         self.assertEqual(code, 4, out + err)
-        self.assertIn("agy 1.6.1", err)
+        self.assertIn("agy (sha256 %s) is installed" % agy_harness.digest(agy)[:12], err)
         self.assertIn("is proved; prove it: ar models prove agy", err)
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "sessions.jsonl")))
 

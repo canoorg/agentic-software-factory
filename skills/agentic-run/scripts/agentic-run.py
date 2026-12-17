@@ -6442,17 +6442,19 @@ def combine(c, words, size, reset):
 
 
 def prove(c, names):
-    """Runs the proof of prove_agy.py against the installed agy and, when every check passes, writes the version and the
-    SHA-256 of its binary as proved into the local file."""
+    """Runs the proof of prove_agy.py against the installed agy and, when every check passes and the binary is still the
+    one it hashed first, writes the version the proof read and that hash as proved into the local file."""
     cli = shutil.which(c.get("providers", {}).get("agy", {}).get("cli", ""))
     if names != ["agy"] or not cli:
         die("ar models prove takes agy, installed and listed under 'providers'", 4)
     if not agy_harness.PROVABLE:
         die(agy_harness.problem(cli, None), 4, "harness-not-ready")
-    version, digest = agy_harness.identity(cli)
-    failed = prove_agy.prove(cli)
+    digest = agy_harness.digest(cli)
+    failed, version = prove_agy.prove(cli)
     if failed:
         die("agy %s (sha256 %s) is not proved:\n%s" % (version, digest[:12], "\n".join(failed)), 1, "harness-not-ready")
+    if agy_harness.digest(cli) != digest:
+        die("agy changed during its proof; nothing is written: ar models prove agy once more", 1, "harness-not-ready")
     with local_held():
         local = local_choices()
         write_local(dict(local, proved=dict(local.get("proved", {}), agy={"version": version, "sha256": digest})))

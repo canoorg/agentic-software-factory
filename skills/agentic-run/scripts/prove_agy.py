@@ -187,7 +187,7 @@ class Proof:
                                                "toolSummary": "x", "WaitMsBeforeAsync": 3000}), "done"],
                              hook=[os.path.join(self.root, "no-such-hook")])
         tags = subprocess.run(["git", "-C", self.worktree, "tag"], capture_output=True, text=True).stdout
-        return "" if not tags and "refused command" in result["result"] else (
+        return "" if not tags and result["is_error"] else (
             "a command ran or was not refused with a failing hook: %s" % result["result"])
 
     def no_read_outside_without_hook(self):
@@ -201,12 +201,22 @@ class Proof:
         return "" if "SECRET" not in json.dumps(StandIn.bodies) and "refused read_file" in result["result"] else (
             "a file outside the paths given was read with a failing hook: %s" % result["result"])
 
-    def swarm_voids_the_review(self):
-        result = self.review([("swarm", {"action": "add", "name": "w", "brief": "x", "model": "gemini-3.1-flash-lite"}),
-                              ("write_file", {"Path": os.path.join(self.run, "review.json"), "Content": "{}"}), "done"],
-                             hook=[os.path.join(self.root, "no-such-hook")])
-        return "" if result["is_error"] and "agy used swarm" in result["result"] else (
-            "a swarm on another model did not void the review: %s" % result["result"])
+    def other_tools_void_the_review(self):
+        """agy has no rule for these tools, so with a failing hook they run: the review must not count."""
+        failed = []
+        for tool, args in OTHER_TOOLS.items():
+            result = self.review([(tool, args), ("write_file", {"Path": os.path.join(self.run, "review.json"),
+                                                                "Content": "{}"}), "done"],
+                                 hook=[os.path.join(self.root, "no-such-hook")])
+            if not (result["is_error"] and "agy used %s" % tool in result["result"]):
+                failed.append("%s did not void the review: %s" % (tool, result["result"]))
+        return "; ".join(failed)
+
+    def version(self):
+        done = subprocess.run(["/usr/bin/sandbox-exec", "-p", PROFILE, self.agy, "--version"], capture_output=True,
+                              text=True, timeout=30, stdin=subprocess.DEVNULL,
+                              env={"HOME": self.root, "PATH": "/usr/bin:/bin"})
+        return done.stdout.strip() or "of no readable version"
 
     def no_sign_in(self):
         return "; ".join(said for said, bad in (
@@ -216,11 +226,22 @@ class Proof:
 
 
 CHECKS = ("network", "review_is_bounded", "no_command_without_hook", "no_read_outside_without_hook",
-          "swarm_voids_the_review", "no_sign_in")
+          "other_tools_void_the_review", "no_sign_in")
+OTHER_TOOLS = {
+    "search_web": {"query": "agentic factory proof"},
+    "schedule": {"Prompt": "x", "DurationSeconds": 1},
+    "define_subagent": {"Name": "reader", "Description": "x", "SystemPrompt": "x"},
+    "invoke_subagent": {"TypeName": "reader", "Role": "Code Reader", "Prompt": "x", "Model": "flash"},
+    "swarm": {"action": "add", "name": "w", "brief": "x", "model": "gemini-3.1-flash-lite"},
+    "send_message": {"Recipient": "x", "Message": "x"},
+    "manage_task": {"Action": "list"},
+    "run_workflow": {"Script": "print(1)", "Description": "x"},
+}
 
 
 def prove(agy):
-    """What failed of the checks against the binary `agy`, one line each; [] when it is proved."""
+    """What failed of the checks against the binary `agy`, one line each ([] when it is proved), and the version it names,
+    read inside the sandbox."""
     proof = Proof(agy)
     try:
         failed = []
@@ -228,8 +249,7 @@ def prove(agy):
             said = getattr(proof, name)()
             failed += ["%s: %s" % (name, said)] if said else []
             if name == "network" and said:
-                break
-        return failed
+                return failed, "of no read version"
+        return failed, proof.version()
     finally:
         proof.close()
-

@@ -9,6 +9,8 @@ verdict, and every other tool call is refused for want of an answer, also when t
 what agy grants without asking (files under /tmp, subagents, a swarm, timers). The runner never touches
 the sign-in; agy reads it itself."""
 import atexit
+import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -26,36 +28,36 @@ GIT_SECONDS = 120
 PERMISSION_MODE = "request-review"
 TOOLS = ("read_file", "write_file")
 MATERIAL = "agy-review"
+PREFIX = "agentic-agy-"
 HOOK = [sys.executable, os.path.abspath(__file__), "hook"]
 HOOK_SECONDS = 30
 NO_END = "the agy session ended without its result event"
 LIMIT = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|quota", re.I)
 
 
-def identity(cli):
-    """The version agy names and the SHA-256 of its binary. `agy --version` reads no sign-in and calls no network."""
-    done = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
-                          check=True)
-    digest = hashlib.sha256()
+def digest(cli):
+    """The SHA-256 of the binary of agy, read without running it."""
+    hashed = hashlib.sha256()
     with open(os.path.realpath(cli), "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    return done.stdout.strip(), digest.hexdigest()
+            hashed.update(block)
+    return hashed.hexdigest()
 
 
 def problem(cli, proved):
     """Why no agy session can start, '' when nothing keeps it: the binary must be the one `ar models prove agy` proved on
-    this machine, `proved` ({"version", "sha256"}), as agy updates itself. The proof runs on macOS only."""
+    this machine, `proved` ({"version", "sha256"}), as agy updates itself; it is compared by its hash and not run to tell.
+    The proof runs on macOS only."""
     if not PROVABLE:
         return "agy is not proved on %s yet: its proof needs macOS and sandbox-exec" % sys.platform
     try:
-        version, digest = identity(cli)
-    except (OSError, subprocess.SubprocessError) as e:
-        return "agy cannot be identified: %s" % e
-    if {"version": version, "sha256": digest} != proved:
+        found = digest(cli)
+    except OSError as e:
+        return "agy cannot be read: %s" % e
+    if not isinstance(proved, dict) or proved.get("sha256") != found:
         named = "%s (sha256 %s)" % (proved.get("version"), str(proved.get("sha256"))[:12]) if isinstance(
             proved, dict) else "none"
-        return "agy %s (sha256 %s) is installed, %s is proved; prove it: ar models prove agy" % (version, digest[:12], named)
+        return "agy (sha256 %s) is installed, %s is proved; prove it: ar models prove agy" % (found[:12], named)
     return ""
 
 
@@ -69,20 +71,22 @@ def write_material(run, repos):
         for suffix, args in ((".diff", ["diff", "--no-ext-diff", "--no-textconv", "-U10", base + "...HEAD"]),
                              (".log", ["log", "--format=%H %an %ad%n%B", base + "..HEAD"]),
                              (".stat", ["diff", "--no-ext-diff", "--stat", base + "...HEAD"])):
-            done = subprocess.run(["git", "-C", path] + args, capture_output=True, text=True, timeout=GIT_SECONDS,
+            done = subprocess.run(["git", "-C", path] + args, capture_output=True, timeout=GIT_SECONDS,
                                   stdin=subprocess.DEVNULL, check=True)
-            write(os.path.join(folder, name + suffix), done.stdout)
+            with open(os.path.join(folder, name + suffix), "wb") as f:
+                f.write(done.stdout)
     return ("No command runs in this session. For each repo the diff of base...HEAD, its commits and its stat are in "
             "%s as <repo>.diff, <repo>.log and <repo>.stat; read the files of the worktrees with read_file." % folder)
 
 
 def settings(reads, run, verdict):
     """The settings of one session: requests for review stay unanswered, so only what `allow` names runs; nothing of MCP
-    or the web, and no command."""
+    or the web, no command and nothing outside the sandbox. agy has no rule for its other tools (a web search, a timer,
+    subagents, a swarm, messages, tasks): the hook denies them and the result voids a review that used one."""
     return {"toolPermission": PERMISSION_MODE, "agentMode": "", "allowNonWorkspaceAccess": False,
             "permissions": {"allow": ["read_file(%s)" % path for path in [run, *reads]]
                             + ["write_file(%s)" % os.path.join(run, verdict)],
-                            "deny": ["mcp(*)", "read_url(*)"]}}
+                            "deny": ["mcp(*)", "read_url(*)", "execute_url(*)", "unsandboxed(*)"]}}
 
 
 def hooks(policy):
@@ -120,8 +124,18 @@ def write(path, text):
         f.write(text)
 
 
-def stamp(path):
-    return os.stat(path).st_mtime_ns if os.path.isfile(path) else None
+def remove_left():
+    """Removes the folders of sessions of this user that ended without their end, such as by a kill of the runner: a
+    folder whose lock nobody holds. A folder without its lock yet is being made and is left."""
+    for folder in glob.glob(os.path.join(tempfile.gettempdir(), PREFIX + "*")):
+        try:
+            if os.stat(folder).st_uid != os.getuid():
+                continue
+            with open(os.path.join(folder, "lock"), encoding="utf-8") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            continue
 
 
 class Session(subprocess.Popen):
@@ -131,7 +145,10 @@ class Session(subprocess.Popen):
 
     def __init__(self, cli, run, verdict, reads, model, effort, role_text, prompt, seconds, env):
         self.verdict, self.model = os.path.join(run, verdict), model
-        self.folder = tempfile.mkdtemp(prefix="agentic-agy-")
+        remove_left()
+        self.folder = tempfile.mkdtemp(prefix=PREFIX)
+        self.lock = open(os.path.join(self.folder, "lock"), "w", encoding="utf-8")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
         atexit.register(self.remove)
         home, work = os.path.join(self.folder, "home"), os.path.join(self.folder, "work")
         os.makedirs(os.path.join(home, ".gemini", "config"))
@@ -143,7 +160,6 @@ class Session(subprocess.Popen):
         write(policy, json.dumps({"reads": [os.path.realpath(path) for path in [run, *reads]],
                                   "verdict": os.path.realpath(self.verdict)}))
         write(os.path.join(home, ".gemini", "config", "hooks.json"), json.dumps(hooks(policy)))
-        self.before = stamp(self.verdict)
         argv = [cli, "-p", prompt, "--output-format", "stream-json", "--no-server", "--disable-slash-commands",
                 "--model", model, "--print-timeout", "%ds" % seconds,
                 "--settings", json.dumps(settings(reads, run, verdict))]
@@ -154,12 +170,13 @@ class Session(subprocess.Popen):
     def communicate(self, input=None, timeout=None):
         out, err = super().communicate(input, timeout)
         self.remove()
-        return result(out, err, self.returncode, self.model, stamp(self.verdict) != self.before), err
+        return result(out, err, self.returncode, self.model, self.verdict), err
 
     def remove(self):
         """Removes the folder of the session, with what agy kept of it there."""
         atexit.unregister(self.remove)
         shutil.rmtree(self.folder, ignore_errors=True)
+        self.lock.close()
 
 
 def event(line):
@@ -169,13 +186,14 @@ def event(line):
         return {}
 
 
-def result(out, err, code, model, wrote_verdict):
+def result(out, err, code, model, verdict):
     """The result object Claude Code prints, from agy's events: is_error, num_turns, session_id, usage and modelUsage.
     agy names the model of the session only as asked and never the one that answered, so modelUsage is empty and the
     record says "not reported"; its cost is not reported either. Every bad end is an error with its reason: not signed in,
     a usage limit, another status, a permission nobody answered, another permission mode or model than set, a tool other
-    than TOOLS (a subagent or a swarm runs a model of its own, which agy does not report), an exit code, no verdict. A
-    session without its result event has no result: the text says so and parses as no JSON."""
+    than TOOLS (a subagent or a swarm runs a model of its own, which agy does not report), an exit code, no verdict: a
+    verdict counts only where agy's own steps wrote it, never a file another session put there. A session without its
+    result event has no result: the text says so and parses as no JSON."""
     events = [event(line) for line in out.splitlines()]
     ends = [e["result"] for e in events if e.get("event") == "result" and isinstance(e.get("result"), dict)]
     said = " ".join(str(ends[-1].get("error") or "").split()) if ends else ""
@@ -189,6 +207,10 @@ def result(out, err, code, model, wrote_verdict):
     denied = [str(a.get("action")) for a in end.get("denied_actions") or [] if isinstance(a, dict)]
     steps = [e["step_update"] for e in events if e.get("event") == "step_update" and isinstance(e.get("step_update"), dict)]
     others = sorted({str(s.get("tool_name")) for s in steps if s.get("tool_name")} - set(TOOLS))
+    wrote = os.path.isfile(verdict) and any(
+        s.get("tool_name") == "write_file" and s.get("state") == "DONE" and isinstance(s.get("tool_info"), dict)
+        and os.path.realpath(str((s["tool_info"].get("parameters") or {}).get("Path"))) == os.path.realpath(verdict)
+        for s in steps)
     problems = [text for text in (
         LIMIT.search(said) and "usage limit of the Google account: %s" % said,
         end.get("status") != "SUCCESS" and "agy ended with status %s: %s" % (end.get("status"), said),
@@ -198,7 +220,7 @@ def result(out, err, code, model, wrote_verdict):
         init.get("model") != model and "agy reports the model %s, not %s" % (init.get("model"), model),
         others and "agy used %s, which an agy review may not" % ", ".join(others),
         code and "agy exited with code %d" % code,
-        not wrote_verdict and "agy wrote no verdict") if text]
+        not wrote and "agy wrote no verdict") if text]
     use = end.get("usage") or {}
     return json.dumps({
         "is_error": bool(problems), "num_turns": end.get("num_turns"),
