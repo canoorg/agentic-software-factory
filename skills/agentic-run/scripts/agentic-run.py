@@ -185,7 +185,9 @@ MODEL_VARIABLES = ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MOD
 CLEARED_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN",
                      "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE",
                      "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD")
-SETTING_SOURCES = "user,project"
+SETTING_SOURCES = "user"
+RULE_FILES = ("CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md")
+IMPORT_LINE = re.compile(r"^@(\S+)$", re.M)
 PRICED_TOKENS = {"input": "inputTokens", "cache_write": "cacheCreationInputTokens", "cache_read": "cacheReadInputTokens",
                  "output": "outputTokens"}
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
@@ -1776,29 +1778,37 @@ def result_of(out):
     return dict(results[-1], answered=sorted(answered))
 
 
-PROJECT_SETTINGS = os.path.join(".claude", "settings.json")
-ROUTING_VARIABLE = re.compile(r"ANTHROPIC_|CLAUDE_CODE_")
+def committed_text(folder, sha, path, depth=5):
+    """The text of the file at `path` in the commit, a link followed inside the commit; None where there is none."""
+    entry = subprocess.run(["git", "-C", folder, "ls-tree", sha, "--", path], capture_output=True, text=True,
+                           timeout=30).stdout.split()
+    if len(entry) < 3 or depth == 0:
+        return None
+    text = subprocess.run(["git", "-C", folder, "cat-file", "blob", entry[2]], capture_output=True, text=True,
+                          timeout=30).stdout
+    if entry[0] != "120000":
+        return text
+    return committed_text(folder, sha, os.path.normpath(os.path.join(os.path.dirname(path), text.strip())), depth - 1)
 
 
-def project_settings_problem(cwd, main_sha):
-    """Why `.claude/settings.json` of the worktree keeps a Claude session from starting, '' when nothing does: it is not
-    the one of the main branch as the run found it, or it sets an Anthropic or Claude Code variable, an apiKeyHelper or a
-    hook. The local settings file is never loaded (SETTING_SOURCES)."""
-    path = os.path.join(cwd, PROJECT_SETTINGS)
-    written = None
-    with contextlib.suppress(FileNotFoundError):
-        with open(path, encoding="utf-8") as f:
-            written = f.read()
-    shown = subprocess.run(["git", "-C", cwd, "show", "%s:%s" % (main_sha, PROJECT_SETTINGS)], capture_output=True,
-                           text=True, timeout=30) if main_sha else None
-    if written != (shown.stdout if shown and shown.returncode == 0 else None):
-        return "is not the one of the main branch at %s" % (main_sha or "no commit")[:12]
-    settings = result_of(written or "{}")
-    if not isinstance(settings, dict):
-        return "is no JSON object"
-    env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
-    routing = sorted(k for k in env if ROUTING_VARIABLE.match(k)) + [k for k in ("apiKeyHelper", "hooks") if k in settings]
-    return "sets %s" % ", ".join(routing) if routing else ""
+def project_rules(folders, main):
+    """The rules every session of a ticket gets, as the main branch of the project and of each repo holds them when the
+    run starts: CLAUDE.md, AGENTS.md and .claude/CLAUDE.md at the root, a link followed inside the commit, each text once.
+    A line that is only `@<path>` is replaced by that file of the same commit, once; its own imports are not followed. A
+    CLAUDE.md in a subfolder is not read."""
+    texts = {}
+    for folder in dict.fromkeys(folders):
+        sha = main_commit(folder, main)
+        for path in RULE_FILES if sha else ():
+            text = committed_text(folder, sha, path)
+            if text is None or text in texts:
+                continue
+            texts[text] = "%s, %s" % (os.path.basename(folder), path)
+            for imported in IMPORT_LINE.findall(text):
+                found = committed_text(folder, sha, os.path.normpath(os.path.join(os.path.dirname(path), imported)))
+                if found is not None and found not in texts:
+                    texts[found] = "%s, %s" % (os.path.basename(folder), imported)
+    return "\n\n".join("# Rules of %s, main branch\n\n%s" % (where, text) for text, where in texts.items())
 
 
 def main_commit(cwd, main):
@@ -1824,7 +1834,13 @@ class Sessions:
         self.limits = limits or {}
         self.project, self.c, self.cfg, self.cfgs = project, c, cfgs[0], cfgs
         self.env = session_environment(os.environ)
-        self.main_sha = main_commit(cwd, c.get("main_branch", "main"))
+        main = c.get("main_branch", "main")
+        self.rules = project_rules([project] + [os.path.normpath(os.path.join(project, cfg.get("path", "."))) for cfg in cfgs],
+                                   main)
+        self.mcp = None
+        if self.cfg.get("mcp"):
+            self.mcp = committed_text(project, main_commit(project, main) or "", self.cfg["mcp"]) or die(
+                "The MCP file %s of the contract is not on the main branch %s" % (self.cfg["mcp"], main), 4)
         self.env["AGENTIC_RUN_FORBIDDEN"] = json.dumps(c.get("forbidden", []))
         self.env["AGENTIC_RUN_GITLAB_HOSTS"] = json.dumps(gitlab_hosts())
         self.env.update(AGENTIC_RUN_ID=os.path.basename(run), AGENTIC_RUN_PROJECT=project)
@@ -1833,11 +1849,14 @@ class Sessions:
         routed = routed_settings(self.c, model)
         cmd = [cli, "-p", prompt, "--agent", agent, "--model", model, "--permission-mode",
                self.c.get("permissions", "bypassPermissions"), "--output-format", "stream-json" if routed else "json",
-               "--setting-sources", SETTING_SOURCES, "--settings", json.dumps(dict(session_settings(self.cfgs, self.c), **routed))]
+               "--setting-sources", SETTING_SOURCES, "--strict-mcp-config",
+               "--settings", json.dumps(dict(session_settings(self.cfgs, self.c), **routed))]
         if routed:
             cmd.append("--verbose")
-        if self.cfg.get("mcp"):
-            cmd += ["--mcp-config", os.path.join(self.project, self.cfg["mcp"])]
+        if self.rules:
+            cmd += ["--append-system-prompt", self.rules]
+        if self.mcp:
+            cmd += ["--mcp-config", self.mcp]
         if self.cwd != self.project:
             cmd += ["--add-dir", self.project]
         cmd += list(extra)
@@ -1863,10 +1882,6 @@ class Sessions:
         return SESSION_ROLES[agent]
 
     def start_claude(self, cli, prompt, agent, model, extra, effort):
-        problem = project_settings_problem(self.cwd, self.main_sha)
-        if problem:
-            die("A session does not start: the worktree's .claude/settings.json %s, and Claude Code would load it with the "
-                "owner's sign-in in reach (ADR-054); a ticket that changes it is mode: owner" % problem, 4, "project-settings")
         role = self.role_of(agent)
         cloudsdk = os.path.join(self.run, "cloudsdk-" + role)
         if os.path.exists(cloudsdk):
