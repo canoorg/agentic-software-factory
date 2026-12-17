@@ -3279,6 +3279,17 @@ class MergeRequest(Case):
             other = os.path.join(self.p, ".agentic-run", "A-2")
             self.assertIn("app: merge request", ar.running_promotion(other, {"repos": {"app": self.repo}}, "app", self.repo, "main", {}))
 
+    def test_the_merge_requests_of_a_ticket_merge_in_the_contract_order_each_after_the_one_before_without_a_pause(self):
+        self.contract(repos=self.more_repos("lib", "web"), merge_order=["web", "lib"])
+        self.ticket("A-1", other_repos="[lib, web]")
+        out, err, code = self.start(FAKE_ALL_REPOS="1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([self.gitlab.project_of(c) for c in self.gitlab.calls if c["method"] == "POST"], ["web", "lib", "app"])
+        self.assertEqual([(self.gitlab.project_of(c), c["merged"]) for c in self.gitlab.calls if c["method"] == "PUT"],
+                         [("web", []), ("lib", [("web", 1)]), ("app", [("lib", 1), ("web", 1)])])
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(set(self.run_status()["merges"]), {"app", "lib", "web"})
+
 
 class OwnCommands(Case):
     """What the script runs itself is held against the forbidden list first: exit 4 with the pattern, nothing runs."""
@@ -3503,6 +3514,12 @@ class Records(Case):
             ar.record(self.p, {}, "B-1", "waiting-for-merge")
         self.assertEqual([st and st["merges"] for st in read_meanwhile], [{"lib": {"merged_at": "2026-12-08T09:50:00.000Z"}}] * 2)
         self.assertEqual(sorted(os.listdir(run_dir)), ["status.json"])
+
+    def test_a_line_cut_inside_a_character_and_a_line_without_an_object_are_no_records(self):
+        path = os.path.join(self.p, "sessions.jsonl")
+        with open(path, "wb") as f:
+            f.write(b'{"role": "worker"}\nnull\n' + '{"message": "\u00e4'.encode()[:-1])
+        self.assertEqual(ar.receipts(path), [{"role": "worker"}])
 
 
 class Guard(unittest.TestCase):
