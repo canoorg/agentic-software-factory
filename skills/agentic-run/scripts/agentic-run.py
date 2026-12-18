@@ -192,6 +192,7 @@ CLEARED_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUS
 SETTING_SOURCES = "user"
 RULE_FILES = ("CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md")
 IMPORT_LINE = re.compile(r"^@(\S+)$", re.M)
+USER_IMPORT_DEPTH = 5
 PRICED_TOKENS = {"input": "inputTokens", "cache_write": "cacheCreationInputTokens", "cache_read": "cacheReadInputTokens",
                  "output": "outputTokens"}
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
@@ -1875,23 +1876,40 @@ def committed_text(folder, sha, path, depth=5):
     return committed_text(folder, sha, os.path.normpath(os.path.join(os.path.dirname(path), text.strip())), depth - 1)
 
 
-def project_rules(folders, main):
+def imported_rules(read, path, depth):
+    """The rules file at `path` as `read` gives it, then each file a line that is only `@<path>` imports, to `depth`
+    imports deep: [(path, text)]."""
+    text = read(path)
+    if text is None:
+        return []
+    return [(path, text)] + [found for imported in (IMPORT_LINE.findall(text) if depth else ())
+                             for found in imported_rules(read, os.path.normpath(os.path.join(os.path.dirname(path), imported)),
+                                                         depth - 1)]
+
+
+def file_text(path):
+    """The text of the file at `path`, a link followed; None where there is none."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def project_rules(folders, main, user_rules):
     """The rules every session of a ticket gets, as the main branch of the project and of each repo holds them when the
     run starts: CLAUDE.md, AGENTS.md and .claude/CLAUDE.md at the root, a link followed inside the commit, each text once.
     A line that is only `@<path>` is replaced by that file of the same commit, once; its own imports are not followed. A
-    CLAUDE.md in a subfolder is not read."""
+    CLAUDE.md in a subfolder is not read. A text the session loads already, the user's CLAUDE.md at `user_rules` with what
+    it imports as Claude Code follows it, is left out."""
+    loaded = {text for _, text in imported_rules(file_text, user_rules, USER_IMPORT_DEPTH)}
     texts = {}
     for folder in dict.fromkeys(folders):
         sha = main_commit(folder, main)
         for path in RULE_FILES if sha else ():
-            text = committed_text(folder, sha, path)
-            if text is None or text in texts:
-                continue
-            texts[text] = "%s, %s" % (os.path.basename(folder), path)
-            for imported in IMPORT_LINE.findall(text):
-                found = committed_text(folder, sha, os.path.normpath(os.path.join(os.path.dirname(path), imported)))
-                if found is not None and found not in texts:
-                    texts[found] = "%s, %s" % (os.path.basename(folder), imported)
+            for where, text in imported_rules(lambda found: committed_text(folder, sha, found), path, 1):
+                if text not in loaded and text not in texts:
+                    texts[text] = "%s, %s" % (os.path.basename(folder), where)
     return "\n\n".join("# Rules of %s, main branch\n\n%s" % (where, text) for text, where in texts.items())
 
 
@@ -1980,7 +1998,8 @@ class Sessions:
         self.env = session_environment(os.environ)
         main = c.get("main_branch", "main")
         folders = [os.path.normpath(os.path.join(project, cfg.get("path", "."))) for cfg in cfgs]
-        self.rules = project_rules([project] + folders, main)
+        self.rules = project_rules([project] + folders, main, os.path.join(
+            self.env.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"), "CLAUDE.md"))
         sources = repo_servers(project, cfgs, folders, main) + [(os.path.join(HOME, ".claude", "plugins", "installed_plugins.json"),
                                                                  plugin_servers({p for cfg in cfgs for p in cfg.get("plugins", [])}, project))]
         self.mcp = merged_servers(sources)

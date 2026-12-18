@@ -422,6 +422,57 @@ class Routes(test_agentic_run.Start):
         os.symlink("AGENTS.md", os.path.join(home, ".claude", "PRINCIPLES.md"))
         self.assertEqual(loaded(os.path.join(home, ".claude", "CLAUDE.md")).count("GLOBAL-RULE-MARKER"), 1)
 
+    def held_rules(self, **env):
+        """Per role, what a session of a ticket on three routes holds of the rules: the user's CLAUDE.md as Claude Code loads
+        it, then the file the runner appends."""
+        self.brief("Worker: sonnet. Acceptance: deepseek-flash. Review: coder.")
+        out, err, code = self.start("ok", FAKE_FIRST_REVIEW_CLEAN="1", **env)
+        self.assertEqual(code, 0, out + err)
+        held = {}
+        for launch in self.rows("launches.jsonl"):
+            args, config = launch["args"], launch["env"].get("CLAUDE_CONFIG_DIR") or os.path.join(launch["env"]["HOME"], ".claude")
+            appended = args[args.index("--append-system-prompt-file") + 1] if "--append-system-prompt-file" in args else None
+            held[launch["env"]["AGENTIC_RUN_SESSION"]] = loaded(os.path.join(config, "CLAUDE.md")) + "\n" + (
+                launch["files"][appended]["text"] if appended else "")
+        self.assertEqual(sorted(held), ["acceptance", "review", "worker"])
+        return held
+
+    def installation_rules(self, home, repo_agents=None):
+        """The installation's own CLAUDE.md, AGENTS.md and RTK.md in `home`/.claude and on the main branch of the project,
+        there with `repo_agents` for AGENTS.md where given."""
+        texts = {name: Path(os.path.dirname(GLOBAL_RULES_TEXT), name).read_text() for name in ("CLAUDE.md", "AGENTS.md", "RTK.md")}
+        for name, text in texts.items():
+            write(os.path.join(home, ".claude", name), text)
+            write(os.path.join(self.p, name), repo_agents if name == "AGENTS.md" and repo_agents else text)
+        test_agentic_run.commit_all(self.p, "the rules of the installation")
+        return texts
+
+    def test_a_ticket_on_the_repo_of_the_installation_gets_its_claude_md_agents_md_and_rtk_md_once_on_every_route(self):
+        home = os.path.join(self.root, "home")
+        texts = self.installation_rules(home)
+        for role, held in self.held_rules(HOME=home).items():
+            self.assertEqual([held.count(texts[name].strip()) for name in ("AGENTS.md", "RTK.md")], [1, 1], role)
+            self.assertEqual(held.count(texts["CLAUDE.md"].splitlines()[0]), 1, role)
+
+    def test_rules_the_installation_imports_through_claude_config_dir_and_a_nested_import_arrive_once(self):
+        config = os.path.join(self.root, "config")
+        for folder in (config, self.p):
+            write(os.path.join(folder, "CLAUDE.md"), "@rules/AGENTS.md\n")
+            write(os.path.join(folder, "rules", "AGENTS.md"), "@RTK.md\nNESTED-RULE\n")
+            write(os.path.join(folder, "rules", "RTK.md"), "RTK-RULE\n")
+        write(os.path.join(self.p, "AGENTS.md"), "@RTK.md\nNESTED-RULE\n")
+        write(os.path.join(self.p, "RTK.md"), "RTK-RULE\n")
+        test_agentic_run.commit_all(self.p, "the rules of the installation")
+        for role, held in self.held_rules(HOME=os.path.join(self.root, "home"), CLAUDE_CONFIG_DIR=config).items():
+            self.assertEqual((held.count("NESTED-RULE"), held.count("RTK-RULE")), (1, 1), role)
+
+    def test_a_repo_whose_main_branch_is_ahead_of_the_installation_gets_its_own_rules_beside_those_it_loads(self):
+        home = os.path.join(self.root, "home")
+        texts = self.installation_rules(home, Path(GLOBAL_RULES_TEXT).read_text() + "AHEAD-RULE\n")
+        for role, held in self.held_rules(HOME=home).items():
+            self.assertEqual((held.count(texts["AGENTS.md"].strip()), held.count("AHEAD-RULE"), held.count(texts["RTK.md"].strip())),
+                             (2, 1, 1), role)
+
     def test_every_session_loads_the_users_settings_and_the_rules_and_mcp_servers_of_the_main_branch_only(self):
         """Claude Code 2.1.325 loads settings, hooks, agents, skills and rules of the folder it runs in, also written while
         it runs, unless the source `project` and `local` are off; the rules of the project then come from the runner
