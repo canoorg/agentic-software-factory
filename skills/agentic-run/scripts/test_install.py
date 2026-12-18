@@ -88,7 +88,9 @@ CLAUDE_CODE_FILES = {"settings.json": '{"theme": "dark"}\n', "history.jsonl": '{
                      "agents/my-own.md": "An agent of my own.\n"}
 OWN_RULES = "My own rules.\n"
 OWN_AGENTS = "My own agent rules.\n"
-OLD_CLAUDE_MD = "Loader for Claude Code; the rules are in PRINCIPLES.md.\n\n@RTK.md\n@PRINCIPLES.md\n"
+LINK_NAME = "PRINCIPLES.md"
+OLD_CLAUDE_MD = "Loader for Claude Code; the rules are in %s.\n\n@RTK.md\n@%s\n" % (LINK_NAME, LINK_NAME)
+OLD_GEMINI_LINE = "@[Principles](~/.claude/%s)\n" % LINK_NAME
 LINK_KEPT = "a link to AGENTS.md kept for old documents"
 OWN_IGNORE = "*.log\n!/settings.json\n!/.credentials.json\n"
 
@@ -117,8 +119,8 @@ class AnotherMachine(unittest.TestCase):
         names = repo_files()
         for name in names:
             copy(name, work)
-        os.remove(os.path.join(work, "PRINCIPLES.md"))
-        write(os.path.join(work, "PRINCIPLES.md"), read(os.path.join(REPO, "AGENTS.md" if "AGENTS.md" in names else "PRINCIPLES.md")))
+        os.remove(os.path.join(work, LINK_NAME))
+        write(os.path.join(work, LINK_NAME), read(os.path.join(REPO, "AGENTS.md" if "AGENTS.md" in names else LINK_NAME)))
         if "AGENTS.md" in names:
             os.remove(os.path.join(work, "AGENTS.md"))
         write(os.path.join(work, "CLAUDE.md"), OLD_CLAUDE_MD)
@@ -248,7 +250,14 @@ class AnotherMachine(unittest.TestCase):
             platform.system(), platform.release(), platform.python_version(), git(self.root, "--version"),
             *[re.search(r"[0-9a-f]{40}", line).group(0)[:12] for line in record]), file=sys.stderr)
 
-    def test_an_update_from_the_commit_before_ends_with_the_three_files_and_a_clean_tree_and_keeps_an_own_agents_file_aside(self):
+    @staticmethod
+    def clear(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.remove(path)
+
+    def update_from_before(self, own_agents):
         self.identity()
         git(self.work, "push", "-q", "-f", self.bare, self.before + ":refs/heads/main")
         self.addCleanup(git, self.bare, "update-ref", "refs/heads/main", self.release)
@@ -256,36 +265,104 @@ class AnotherMachine(unittest.TestCase):
         write(os.path.join(setup, "settings.json"), "{}\n")
         self.walk("adopt")
         self.assertEqual(self.head(), self.before)
-        self.assertFalse(os.path.islink(os.path.join(setup, "PRINCIPLES.md")))
-        write(os.path.join(setup, "AGENTS.md"), OWN_AGENTS)
+        self.assertFalse(os.path.islink(os.path.join(setup, LINK_NAME)))
+        own_agents(os.path.join(setup, "AGENTS.md"))
         git(self.work, "push", "-q", "-f", self.bare, self.release + ":refs/heads/main")
         self.walk("review-update")
-        self.walk("update")
+        said = self.walk("update")
+        self.assertIn("rules/own-agents-md.md", said)
+        self.assertIn("every session", said)
         self.assertEqual(self.head(), self.release)
         self.assertEqual(git(setup, "status", "--porcelain"), "")
         self.assert_the_three_files(setup)
-        self.assertEqual(read(os.path.join(setup, "rules", "own-agents-md.md")), OWN_AGENTS)
-        self.walk("update")
+        self.assertEqual(read(os.path.join(setup, "state", "setup-before-update")).strip(), self.before)
+        self.assertNotIn("rules/own-agents-md.md", self.walk("update"))
         self.assertEqual(self.head(), self.release)
+        self.assertEqual(read(os.path.join(setup, "state", "setup-before-update")).strip(), self.before)
+        return setup
 
-    def test_the_global_file_of_each_other_tool_points_to_the_shared_one_and_an_own_file_is_kept_aside_never_overwritten(self):
+    def test_an_update_from_the_commit_before_ends_with_the_three_files_and_a_clean_tree_and_moves_an_own_agents_file_aside(self):
+        setup = self.update_from_before(lambda path: write(path, OWN_AGENTS))
+        self.assertEqual(read(os.path.join(setup, "rules", "own-agents-md.md")), OWN_AGENTS)
+        self.walk("rollback")
+        self.assertEqual(self.head(), self.before)
+
+    def test_an_own_agents_link_that_dangles_is_moved_aside_by_the_update_instead_of_being_replaced_in_silence(self):
+        setup = self.update_from_before(lambda path: os.symlink("/nowhere/own-rules.md", path))
+        self.assertEqual(os.readlink(os.path.join(setup, "rules", "own-agents-md.md")), "/nowhere/own-rules.md")
+
+    def test_an_own_agents_link_that_dangles_is_moved_aside_by_the_adoption(self):
+        self.identity()
+        setup = os.path.join(self.home, ".claude")
+        write(os.path.join(setup, "settings.json"), "{}\n")
+        os.symlink("/nowhere/own-rules.md", os.path.join(setup, "AGENTS.md"))
+        said = self.walk("adopt")
+        self.assertIn("rules/own-agents-md.md", said)
+        self.assertEqual(os.readlink(os.path.join(setup, "rules", "own-agents-md.md")), "/nowhere/own-rules.md")
+        self.assert_the_three_files(setup)
+
+    def test_a_second_update_leaves_the_rollback_point_of_the_first_and_the_rollback_returns_there(self):
+        self.identity()
+        git(self.work, "push", "-q", "-f", self.bare, self.before + ":refs/heads/main")
+        self.addCleanup(git, self.bare, "update-ref", "refs/heads/main", self.release)
+        self.walk("clone")
+        git(self.work, "push", "-q", "-f", self.bare, self.release + ":refs/heads/main")
+        self.walk("update")
+        self.walk("update")
+        self.walk("rollback")
+        self.assertEqual(self.head(), self.before)
+
+    def test_the_global_file_of_codex_is_made_only_where_none_exists_and_any_file_of_the_user_stops_the_block_unchanged(self):
         self.identity()
         self.walk("clone")
-        codex, gemini = (os.path.join(self.home, folder, "AGENTS.md") for folder in (".codex", ".gemini"))
+        codex = os.path.join(self.home, ".codex", "AGENTS.md")
         shared = os.path.join(self.home, ".claude", "AGENTS.md")
-        write(codex, OWN_AGENTS)
-        write(gemini, "@[Principles](~/.claude/PRINCIPLES.md)\n")
-        for _ in range(2):
-            self.walk("codex-link")
-            self.walk("agy-link")
-            self.assertEqual((os.path.realpath(codex), read(codex)), (os.path.realpath(shared), read(shared)))
-            self.assertEqual((os.path.islink(codex), read(gemini)), (True, GEMINI_LINE))
-        self.assertEqual(read(codex + ".kept-aside"), OWN_AGENTS)
-        self.assertEqual(read(gemini + ".kept-aside"), "@[Principles](~/.claude/PRINCIPLES.md)\n")
+        self.walk("codex-link")
+        self.assertEqual(os.readlink(codex), shared)
+        self.walk("codex-link")
+        self.assertEqual(os.readlink(codex), shared)
         os.remove(codex)
-        write(codex, "Another own file.\n")
-        self.assertIn("kept-aside", self.walk("codex-link", code=1))
-        self.assertEqual(read(codex), "Another own file.\n")
+        for make, state in ((lambda: write(codex, OWN_AGENTS), "file"), (lambda: os.symlink("/elsewhere/rules.md", codex), "elsewhere"),
+                            (lambda: os.symlink("/nowhere/at/all", codex), "dangling"), (lambda: os.makedirs(codex), "folder")):
+            with self.subTest(state):
+                self.clear(codex)
+                make()
+                before = os.lstat(codex).st_ino
+                said = self.walk("codex-link", code=1)
+                self.assertIn(codex, said)
+                self.assertIn("by hand", said)
+                self.assertIn("run this block again", said)
+                self.assertEqual(os.lstat(codex).st_ino, before)
+                self.assertEqual(os.path.islink(codex), state in ("elsewhere", "dangling"))
+                if state == "file":
+                    self.assertEqual(read(codex), OWN_AGENTS)
+                self.assertEqual(os.listdir(os.path.dirname(codex)), ["AGENTS.md"])
+
+    def test_the_global_file_of_antigravity_is_written_only_where_none_exists_or_it_holds_the_old_line_and_any_other_stops_the_block_unchanged(self):
+        self.identity()
+        self.walk("clone")
+        gemini = os.path.join(self.home, ".gemini", "AGENTS.md")
+        for text in (None, GEMINI_LINE, OLD_GEMINI_LINE):
+            with self.subTest(text):
+                self.clear(gemini)
+                if text:
+                    write(gemini, text)
+                for _ in range(2):
+                    self.walk("agy-link")
+                    self.assertEqual((read(gemini), os.path.islink(gemini)), (GEMINI_LINE, False))
+        for make, state in ((lambda: write(gemini, OWN_AGENTS), "file"), (lambda: write(gemini, GEMINI_LINE + OWN_AGENTS), "more"),
+                            (lambda: os.symlink("/elsewhere/rules.md", gemini), "elsewhere"),
+                            (lambda: os.symlink("/nowhere/at/all", gemini), "dangling"), (lambda: os.makedirs(gemini), "folder")):
+            with self.subTest(state):
+                self.clear(gemini)
+                make()
+                before = os.lstat(gemini).st_ino
+                said = self.walk("agy-link", code=1)
+                self.assertIn(gemini, said)
+                self.assertIn("by hand", said)
+                self.assertIn("run this block again", said)
+                self.assertEqual(os.lstat(gemini).st_ino, before)
+                self.assertEqual(os.listdir(os.path.dirname(gemini)), ["AGENTS.md"])
 
     def test_a_start_meets_the_lock_of_another_process_and_runs_once_that_process_was_killed(self):
         self.identity()
@@ -320,9 +397,9 @@ class AnotherMachine(unittest.TestCase):
     def assert_the_three_files(self, setup):
         self.assertTrue(os.path.isfile(os.path.join(setup, "AGENTS.md")) and not os.path.islink(os.path.join(setup, "AGENTS.md")))
         self.assertEqual(read(os.path.join(setup, "AGENTS.md")), read(os.path.join(REPO, "AGENTS.md")))
-        self.assertEqual(os.readlink(os.path.join(setup, "PRINCIPLES.md")), "AGENTS.md")
+        self.assertEqual(os.readlink(os.path.join(setup, LINK_NAME)), "AGENTS.md")
         self.assertEqual(read(os.path.join(setup, "CLAUDE.md")), read(os.path.join(REPO, "CLAUDE.md")))
-        self.assertEqual(git(setup, "ls-files", "-s", "PRINCIPLES.md").split()[0], "120000")
+        self.assertEqual(git(setup, "ls-files", "-s", LINK_NAME).split()[0], "120000")
 
     def assert_nothing_of_this_machine(self):
         owner = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True).stdout.strip()
@@ -351,8 +428,11 @@ class AnotherMachine(unittest.TestCase):
 class GlobalFiles(unittest.TestCase):
     """The shape of the global files of the repo and the one source every file names."""
 
-    ALLOWED = {".gitignore": None, "skills/agentic-run/scripts/test_install.py": None,
-               "skills/agentic-run/scripts/test_role_sessions.py": None}
+    ALLOWED_LINES = {".gitignore": r"^!/PRINCIPLES\.md$",
+                     "skills/agentic-run/scripts/test_install.py": r'^LINK_NAME = "PRINCIPLES\.md"$',
+                     "skills/agentic-run/scripts/test_role_sessions.py":
+                         r'^        os\.symlink\("AGENTS\.md", os\.path\.join\(home, "\.claude", "PRINCIPLES\.md"\)\)$',
+                     "skills/agentic-install/SKILL.md": r"^old='@\[Principles\]\(~/\.claude/PRINCIPLES\.md\)'$"}
 
     def test_agents_md_holds_the_rules_with_no_import_and_no_vendor_as_the_one_who_decides(self):
         text = read(os.path.join(REPO, "AGENTS.md"))
@@ -365,18 +445,23 @@ class GlobalFiles(unittest.TestCase):
     def test_claude_md_imports_the_shared_file_and_the_hook_and_principles_md_is_a_tracked_link(self):
         self.assertEqual([line for line in read(os.path.join(REPO, "CLAUDE.md")).splitlines() if line.startswith("@")],
                          ["@AGENTS.md", "@RTK.md"])
-        self.assertEqual(os.readlink(os.path.join(REPO, "PRINCIPLES.md")), "AGENTS.md")
-        self.assertEqual(git(REPO, "ls-files", "-s", "PRINCIPLES.md").split()[0], "120000")
+        self.assertEqual(os.readlink(os.path.join(REPO, LINK_NAME)), "AGENTS.md")
+        self.assertEqual(git(REPO, "ls-files", "-s", LINK_NAME).split()[0], "120000")
 
-    def test_no_file_names_principles_md_as_the_source_but_the_ignore_list_and_sentences_that_say_it_is_a_link(self):
+    def test_no_file_names_principles_md_as_the_source_but_the_listed_lines_and_the_sentences_that_say_it_is_a_link(self):
         found = []
         for name in repo_files():
-            if os.path.islink(os.path.join(REPO, name)) or name in self.ALLOWED:
+            if os.path.islink(os.path.join(REPO, name)):
                 continue
             for number, line in enumerate(read(os.path.join(REPO, name)).splitlines(), 1):
-                if "PRINCIPLES.md" in line and LINK_KEPT not in line:
+                if re.search(r"principles\.md", line, re.I) and not self.excused(name, line):
                     found.append("%s:%d" % (name, number))
         self.assertEqual(found, [])
+
+    def excused(self, name, line):
+        if name == "README.md":
+            return all(LINK_KEPT in sentence for sentence in re.split(r"(?<=\.) ", line) if re.search(r"principles\.md", sentence, re.I))
+        return name in self.ALLOWED_LINES and re.search(self.ALLOWED_LINES[name], line) is not None
 
 
 if __name__ == "__main__":

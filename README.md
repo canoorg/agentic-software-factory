@@ -248,12 +248,4 @@ Unload: `systemctl --user disable --now agentic-software-factory.rotate-gitlab-t
 
 ## Other tools
 
-Interactive chats of other tools share `~/.claude/AGENTS.md`, each by a file of its own that points to it; ticket sessions do not need them. A file of the tool that already holds rules of its own is never overwritten: it is moved aside first, to `AGENTS.md.kept-aside` in the folder of the tool. The steps are `codex-link` and `agy-link` of `skills/agentic-install/SKILL.md`, step 3.
-
-- Codex: `~/.codex/AGENTS.md` is a symbolic link to `~/.claude/AGENTS.md`. Codex knows no import, so a link, not a copy.
-- Antigravity: `~/.gemini/AGENTS.md` holds the one line `@[Principles](~/.claude/AGENTS.md)`.
-
-```
-mkdir -p ~/.codex && ln -s ~/.claude/AGENTS.md ~/.codex/AGENTS.md
-mkdir -p ~/.gemini && printf '%s\n' '@[Principles](~/.claude/AGENTS.md)' > ~/.gemini/AGENTS.md
-```
+Interactive chats of other tools share `~/.claude/AGENTS.md`, each by a file of its own that points to it; ticket sessions do not need them. The blocks `codex-link` and `agy-link` of `skills/agentic-install/SKILL.md`, step 3, make them: Codex gets `~/.codex/AGENTS.md` as a symbolic link (it knows no import, so a link, not a copy), Antigravity gets `~/.gemini/AGENTS.md` with the one line `@[Principles](~/.claude/AGENTS.md)`. A block makes its file only where none exists or it already is what the block would make (for Antigravity, the one line the earlier installation wrote is replaced). A file of the tool that holds rules of the user's own is never replaced and not moved aside, since the tool would silently stop getting them: the block changes nothing, names the file and ends with exit 1, and the user merges his rules into `~/.claude/AGENTS.md` by hand or moves the file away himself and runs the block again.

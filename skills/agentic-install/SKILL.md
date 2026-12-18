@@ -70,7 +70,7 @@ git clone -q "$URL" ~/.claude
 - **`~/.claude` exists without `.git`**, the usual case: Claude Code made the folder at its first start. The block below takes the history in without touching a working file of Claude Code's. Three files of the owner's it sets aside instead of letting them stand in the way, and loses neither:
   - his own `.gitignore`: the repo's whitelist must always be in force, or `.credentials.json`, `settings.json` and the transcripts would be one `git add -A` from a commit. His lines go to `.git/info/exclude`, which git reads after the whitelist, so they can hide more files but never open one the whitelist closes.
   - his own `CLAUDE.md`: it moves to `rules/own-claude-md.md`. Claude Code loads every file of `~/.claude/rules/` in every project, and the whitelist keeps that folder out of the repo, so his rules stay his and no update ever meets a changed `CLAUDE.md`. An `@` import in it now resolves from `rules/`; correct its path there.
-  - his own `AGENTS.md` at the root of `~/.claude`: it moves to `rules/own-agents-md.md` the same way, so the shared rules file of the repo takes its place.
+  - his own `AGENTS.md` at the root of `~/.claude`: it moves to `rules/own-agents-md.md` the same way (a link of his that dangles moves as it is), so the shared rules file of the repo takes its place. Tell him that from then on Claude Code loads it in every session, which it did not before; the block prints one line when it moves the file.
 
   Then it restores every tracked file that is missing and lists what is left:
 
@@ -89,9 +89,10 @@ if [ -e ~/.claude/CLAUDE.md ] && ! git -C ~/.claude diff --quiet -- CLAUDE.md; t
   mkdir -p ~/.claude/rules && cp ~/.claude/CLAUDE.md ~/.claude/rules/own-claude-md.md
   git -C ~/.claude checkout -- CLAUDE.md
 fi
-if [ -e ~/.claude/AGENTS.md ] && ! git -C ~/.claude diff --quiet -- AGENTS.md; then
-  [ ! -e ~/.claude/rules/own-agents-md.md ] || { echo "rules/own-agents-md.md exists; move it away first" >&2; exit 1; }
-  mkdir -p ~/.claude/rules && cp ~/.claude/AGENTS.md ~/.claude/rules/own-agents-md.md
+if { [ -e ~/.claude/AGENTS.md ] || [ -L ~/.claude/AGENTS.md ]; } && ! git -C ~/.claude diff --quiet -- AGENTS.md; then
+  [ ! -e ~/.claude/rules/own-agents-md.md ] && [ ! -L ~/.claude/rules/own-agents-md.md ] || { echo "rules/own-agents-md.md exists; move it away first" >&2; exit 1; }
+  mkdir -p ~/.claude/rules && mv ~/.claude/AGENTS.md ~/.claude/rules/own-agents-md.md
+  echo "Moved your AGENTS.md to ~/.claude/rules/own-agents-md.md; Claude Code now loads it in every session."
   git -C ~/.claude checkout -- AGENTS.md
 fi
 git -C ~/.claude ls-files --deleted | while read -r file; do git -C ~/.claude checkout -- "$file"; done
@@ -107,31 +108,37 @@ Afterwards `<clone>` is no longer needed; say so, delete nothing.
 
 Only when the owner uses the tool. Each file is outside the repo and holds no secret.
 
-Both tools read one shared file, `~/.claude/AGENTS.md`. A file of the tool that already holds rules of its own is never overwritten: each block moves it to `AGENTS.md.kept-aside` beside it first and stops when that name is taken.
+Both tools read one shared file, `~/.claude/AGENTS.md`. A file of the tool that holds rules of the user's own is never replaced, not even moved aside: the tool would silently stop getting those rules. Each block makes its file only when none exists or it already is what the block would make; in every other case it changes nothing, names the file and ends with exit 1. Then the user merges his rules into `~/.claude/AGENTS.md` by hand, or moves the file away himself, and runs the block again.
 
 - Codex: `~/.codex/AGENTS.md` is a symbolic link to `~/.claude/AGENTS.md`; Codex knows no import, so a link, not a copy.
 
 ```sh codex-link
+f=~/.codex/AGENTS.md
 mkdir -p ~/.codex
-if [ "$(readlink ~/.codex/AGENTS.md)" != ~/.claude/AGENTS.md ]; then
-  if [ -e ~/.codex/AGENTS.md ] || [ -L ~/.codex/AGENTS.md ]; then
-    [ ! -e ~/.codex/AGENTS.md.kept-aside ] || { echo "~/.codex/AGENTS.md.kept-aside exists; move it away first" >&2; exit 1; }
-    mv ~/.codex/AGENTS.md ~/.codex/AGENTS.md.kept-aside
-  fi
-  ln -s ~/.claude/AGENTS.md ~/.codex/AGENTS.md
+if [ -L "$f" ] && [ "$(readlink "$f")" = ~/.claude/AGENTS.md ]; then
+  :
+elif [ ! -e "$f" ] && [ ! -L "$f" ]; then
+  ln -s ~/.claude/AGENTS.md "$f"
+else
+  echo "$f already exists and is not the link to ~/.claude/AGENTS.md; left unchanged. Merge its rules into ~/.claude/AGENTS.md by hand, or move the file away yourself, then run this block again." >&2
+  exit 1
 fi
 ```
 
-- Antigravity: `~/.gemini/AGENTS.md` holds the one line `@[Principles](~/.claude/AGENTS.md)`.
+- Antigravity: `~/.gemini/AGENTS.md` holds the one line `@[Principles](~/.claude/AGENTS.md)`. The one file of ours the block replaces is a regular file that holds exactly the line the earlier installation wrote.
 
 ```sh agy-link
+f=~/.gemini/AGENTS.md
+line='@[Principles](~/.claude/AGENTS.md)'
+old='@[Principles](~/.claude/PRINCIPLES.md)'
 mkdir -p ~/.gemini
-if [ "$(cat ~/.gemini/AGENTS.md 2>/dev/null)" != '@[Principles](~/.claude/AGENTS.md)' ]; then
-  if [ -e ~/.gemini/AGENTS.md ] || [ -L ~/.gemini/AGENTS.md ]; then
-    [ ! -e ~/.gemini/AGENTS.md.kept-aside ] || { echo "~/.gemini/AGENTS.md.kept-aside exists; move it away first" >&2; exit 1; }
-    mv ~/.gemini/AGENTS.md ~/.gemini/AGENTS.md.kept-aside
-  fi
-  printf '%s\n' '@[Principles](~/.claude/AGENTS.md)' > ~/.gemini/AGENTS.md
+if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(cat "$f")" = "$line" ]; then
+  :
+elif [ ! -e "$f" ] && [ ! -L "$f" ] || { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(cat "$f")" = "$old" ]; }; then
+  printf '%s\n' "$line" > "$f"
+else
+  echo "$f already exists and is not the one line @[Principles](~/.claude/AGENTS.md); left unchanged. Merge its rules into ~/.claude/AGENTS.md by hand, or move the file away yourself, then run this block again." >&2
+  exit 1
 fi
 ```
 
@@ -237,15 +244,18 @@ git -C ~/.claude diff --stat HEAD...@{u}
 
 Read the whole change with `git -C ~/.claude diff HEAD...@{u}`: it is code that runs with the owner's rights. Then fast-forward, keeping the commit before it for a rollback, and run the proof of step 5 again:
 
-An own `AGENTS.md` of his, untracked in the installation being updated, would stop the fast-forward; the block moves it to `rules/own-agents-md.md` first when the update brings the file, and never overwrites that name:
+An own `AGENTS.md` of his (a file or a link, also one that dangles), untracked in the installation being updated, would stop the fast-forward; the block moves it to `rules/own-agents-md.md` first when the update brings the file, says so in one line, and never overwrites that name. Tell him Claude Code loads that file in every session from then on. The rollback point is written only when the update brings commits, so a second update that brings nothing leaves the one of the first:
 
 ```sh update
-if [ -e ~/.claude/AGENTS.md ] && ! git -C ~/.claude ls-files --error-unmatch AGENTS.md >/dev/null 2>&1 && git -C ~/.claude cat-file -e @{u}:AGENTS.md; then
-  [ ! -e ~/.claude/rules/own-agents-md.md ] || { echo "rules/own-agents-md.md exists; move it away first" >&2; exit 1; }
+if { [ -e ~/.claude/AGENTS.md ] || [ -L ~/.claude/AGENTS.md ]; } && ! git -C ~/.claude ls-files --error-unmatch AGENTS.md >/dev/null 2>&1 && git -C ~/.claude cat-file -e @{u}:AGENTS.md; then
+  [ ! -e ~/.claude/rules/own-agents-md.md ] && [ ! -L ~/.claude/rules/own-agents-md.md ] || { echo "rules/own-agents-md.md exists; move it away first" >&2; exit 1; }
   mkdir -p ~/.claude/rules && mv ~/.claude/AGENTS.md ~/.claude/rules/own-agents-md.md
+  echo "Moved your AGENTS.md to ~/.claude/rules/own-agents-md.md; Claude Code now loads it in every session."
 fi
-mkdir -p ~/.claude/state
-git -C ~/.claude rev-parse HEAD > ~/.claude/state/setup-before-update
+if [ -n "$(git -C ~/.claude rev-list HEAD..@{u})" ]; then
+  mkdir -p ~/.claude/state
+  git -C ~/.claude rev-parse HEAD > ~/.claude/state/setup-before-update
+fi
 git -C ~/.claude merge -q --ff-only @{u}
 ```
 

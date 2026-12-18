@@ -1,6 +1,6 @@
 # Principles for decisions
 
-In force since 2026-11-14, released by the owner. This file is `~/.claude/AGENTS.md`, loaded into every session: Claude Code through the global `CLAUDE.md` (`@AGENTS.md`), Codex CLI through `~/.codex/AGENTS.md` and Antigravity through `~/.gemini/AGENTS.md`, each a link to it.
+In force since 2026-11-14, released by the owner. This file is `~/.claude/AGENTS.md`, loaded into every session: Claude Code through the global `CLAUDE.md` (`@AGENTS.md`), Codex CLI through `~/.codex/AGENTS.md` and Antigravity through `~/.gemini/AGENTS.md`, each pointing to it.
 
 How the agent decides when it works on its own in this owner's projects. A project may add rules of its own; where they are stricter, they win.
 
