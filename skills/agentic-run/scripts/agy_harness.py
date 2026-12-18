@@ -9,17 +9,15 @@ verdict, and every other tool call is refused for want of an answer, also when t
 what agy grants without asking (files under /tmp, subagents, a swarm, timers). The runner never touches
 the sign-in; agy reads it itself."""
 import atexit
-import fcntl
-import glob
 import hashlib
 import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
+
+import session_folder
 
 PROVABLE = sys.platform == "darwin"
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
@@ -29,7 +27,6 @@ PERMISSION_MODE = "request-review"
 TOOLS = ("read_file", "write_file")
 MATERIAL = "agy-review"
 PREFIX = "agentic-agy-"
-MAKING = "agentic-making-agy-"
 HOOK = [sys.executable, os.path.abspath(__file__), "hook"]
 HOOK_SECONDS = 30
 NO_END = "the agy session ended without its result event"
@@ -125,35 +122,15 @@ def write(path, text):
         f.write(text)
 
 
-def remove_left():
-    """Removes the folders of sessions of this user that ended without their end, such as by a kill of the runner: a
-    folder whose lock nobody holds. A folder without its lock yet is being made and is left."""
-    for folder in glob.glob(os.path.join(tempfile.gettempdir(), PREFIX + "*")):
-        try:
-            if os.stat(folder).st_uid != os.getuid():
-                continue
-            with open(os.path.join(folder, "lock"), encoding="utf-8") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                shutil.rmtree(folder, ignore_errors=True)
-        except OSError:
-            continue
-
-
 class Session(subprocess.Popen):
-    """One agy session in a folder of its own outside every repository, with a HOME of its own there. The folder is made
-    and locked under a name remove_left does not look for and renamed only then, so no other start takes it for left;
-    a kill before the rename leaves an empty folder with an empty lock file under that name. A check for updates
+    """One agy session in a folder of its own outside every repository (session_folder), with a HOME of its own there.
+    A check for updates
     stamped at its start keeps agy from starting its updater, which would outlive the session and replace the pinned
     version. Its end removes the folder and turns the events of stream-json into the result Claude Code prints."""
 
     def __init__(self, cli, run, verdict, reads, model, effort, role_text, prompt, seconds, env):
         self.verdict, self.model = os.path.join(run, verdict), model
-        remove_left()
-        making = tempfile.mkdtemp(prefix=MAKING)
-        self.lock = open(os.path.join(making, "lock"), "w", encoding="utf-8")
-        fcntl.flock(self.lock, fcntl.LOCK_EX)
-        self.folder = os.path.join(os.path.dirname(making), PREFIX + os.path.basename(making)[len(MAKING):])
-        os.rename(making, self.folder)
+        self.folder, self.lock = session_folder.made(PREFIX)
         atexit.register(self.remove)
         home, work = os.path.join(self.folder, "home"), os.path.join(self.folder, "work")
         os.makedirs(os.path.join(home, ".gemini", "config"))
@@ -180,8 +157,7 @@ class Session(subprocess.Popen):
     def remove(self):
         """Removes the folder of the session, with what agy kept of it there."""
         atexit.unregister(self.remove)
-        shutil.rmtree(self.folder, ignore_errors=True)
-        self.lock.close()
+        session_folder.remove(self.folder, self.lock)
 
 
 def event(line):

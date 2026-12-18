@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import http.server
 import json
 import os
@@ -7,10 +8,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
 
+import session_folder
 import test_agentic_run
 from test_agentic_run import ar, git, read, run, write
 
@@ -707,8 +710,101 @@ class KeyReader(test_agentic_run.Case):
                 self.assertEqual((done.stdout.strip(), done.returncode == 0), (printed, bool(printed)), done.stderr)
 
 
+LOCKS = r'''
+import json, os, sys
+args = sys.argv[1:]
+folder = next(os.path.dirname(x) for x in args if os.path.basename(os.path.dirname(x)).startswith("agentic-session-"))
+lock = os.stat(os.path.join(folder, "lock")) if os.path.exists(os.path.join(folder, "lock")) else None
+held = []
+for fd in range(3, 256):
+    try:
+        found = os.fstat(fd)
+    except OSError:
+        continue
+    held.append(lock is not None and (found.st_dev, found.st_ino) == (lock.st_dev, lock.st_ino))
+with open(os.path.join(os.environ["FAKE_RUN"], "locks.jsonl"), "a") as f:
+    f.write(json.dumps({"folder": folder, "mode": os.stat(folder).st_mode & 0o777,
+                        "holds_lock": any(held) if lock else "no lock"}) + "\n")
+fake = os.path.abspath(__file__) + ".fake"
+os.execv(fake, [fake] + args)
+'''
+
+HOLD = """
+import fcntl, sys
+lock = open(sys.argv[1])
+fcntl.flock(lock, fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
+class SessionFolders(test_agentic_run.Start):
+    """The private folder of a Claude session: one a killed runner left is removed by the next start, one whose session
+    still runs is not, and the session it is made for does not hold its lock."""
+
+    def setUp(self):
+        super().setUp()
+        write(os.path.join(self.p, "AGENTS.md"), "Rules of the project.\n")
+        test_agentic_run.commit_all(self.p, "rules")
+        claude = Path(self.root, "bin", "claude")
+        os.replace(claude, str(claude) + ".fake")
+        Path(write(str(claude), "#!" + sys.executable + LOCKS)).chmod(0o755)
+        self.temp = os.path.join(self.root, "temp")
+        os.makedirs(self.temp)
+        patch = mock.patch.object(tempfile, "tempdir", self.temp)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def left(self, name):
+        folder = os.path.join(self.temp, name)
+        os.makedirs(folder, mode=0o700)
+        write(os.path.join(folder, "lock"), "")
+        write(os.path.join(folder, "mcp.json"), '{"mcpServers": {"x": {"env": {"TOKEN": "literal"}}}}')
+        return folder
+
+    def test_a_folder_a_killed_runner_left_is_gone_after_the_next_start(self):
+        left = self.left("agentic-session-left")
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(left))
+
+    def test_a_folder_whose_session_still_runs_stays_also_when_another_runner_holds_it(self):
+        here, other = self.left("agentic-session-here"), self.left("agentic-session-other")
+        holder = subprocess.Popen([sys.executable, "-c", HOLD, os.path.join(other, "lock")], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.stdin.close)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        with open(os.path.join(here, "lock")) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(os.path.exists(here) and os.path.exists(other))
+
+    def test_a_planted_link_and_a_folder_whose_lock_is_a_link_are_left(self):
+        target = os.path.join(self.root, "target")
+        os.makedirs(target)
+        write(os.path.join(target, "lock"), "")
+        os.symlink(target, os.path.join(self.temp, "agentic-session-link"))
+        linked = self.left("agentic-session-linked-lock")
+        os.remove(os.path.join(linked, "lock"))
+        os.symlink(os.path.join(target, "lock"), os.path.join(linked, "lock"))
+        session_folder.remove_left(ar.PRIVATE)
+        self.assertTrue(os.path.islink(os.path.join(self.temp, "agentic-session-link")))
+        self.assertEqual((os.path.exists(target), os.path.exists(linked)), (True, True))
+
+    def test_the_session_does_not_hold_the_lock_of_its_folder_and_the_folder_is_private(self):
+        out, err, code = self.start("ok")
+        self.assertEqual(code, 0, out + err)
+        rows = [json.loads(line) for line in read(os.path.join(self.run_dir, "locks.jsonl")).splitlines()]
+        self.assertTrue(rows)
+        self.assertEqual({(row["holds_lock"], row["mode"]) for row in rows}, {(False, 0o700)})
+        self.assertEqual([name for name in os.listdir(self.temp) if "session" in name], [])
+
+
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(case(name) for case in (Roles, Substitution, Routes, Switches, KeyReader) for name in vars(case)
+    return unittest.TestSuite(case(name) for case in (Roles, Substitution, Routes, Switches, KeyReader, SessionFolders)
+                              for name in vars(case)
                               if name.startswith("test_"))
 
 

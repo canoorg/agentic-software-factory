@@ -94,6 +94,7 @@ from provider_key import key_problem  # noqa: E402
 import agy_harness  # noqa: E402
 import prove_agy  # noqa: E402
 import pi_harness  # noqa: E402
+import session_folder  # noqa: E402
 
 HOME = os.path.expanduser("~")
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -153,6 +154,7 @@ AREAS = (("pipeline", re.compile(r"(^|/)\.gitlab-ci[^/]*\.ya?ml$|^\.gitlab/|^tem
          ("infra", re.compile(r"\.(tf|tfvars)$|\.tftest\.hcl$|(^|/)\.terraform\.lock\.hcl$")),
          ("db", re.compile(r"(^|/)(db|migrations?)/|\.sql$")))
 AGENTS = ("agentic-worker", "agentic-acceptance", "agentic-reviewer")
+PRIVATE = "agentic-session-"
 QA_AGENT = "agentic-qa"
 QA_MODES = ("off", "batch")
 QA_STORIES = os.path.join("docs", "stories.md")
@@ -2037,15 +2039,15 @@ class Sessions:
         os.makedirs(cloudsdk)
         env = dict(self.env, AGENTIC_RUN_ROLE="worker" if agent == AGENTS[0] else "checker", AGENTIC_RUN_SESSION=role,
                    CLOUDSDK_CONFIG=cloudsdk, ENABLE_CLAUDEAI_MCP_SERVERS="false")
-        private = tempfile.mkdtemp(prefix="agentic-session-")
+        private, lock = session_folder.made(PRIVATE)
         try:
             proc = subprocess.Popen(self.claude_command(cli, prompt, agent, model, extra, effort, private), cwd=self.cwd,
                                     env=env, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, start_new_session=True)
         except BaseException:
-            shutil.rmtree(private, ignore_errors=True)
+            session_folder.remove(private, lock)
             raise
-        proc.tr_private = private
+        proc.tr_private = private, lock
         return proc
 
     def start_pi(self, cli, prompt, agent, model, extra, effort):
@@ -2102,7 +2104,7 @@ class Sessions:
         if not getattr(proc, "tr_out", None):
             self.wait([proc])
         out, err = proc.tr_out
-        shutil.rmtree(getattr(proc, "tr_private", ""), ignore_errors=True)
+        remove_private(proc)
         end = datetime.datetime.fromtimestamp(getattr(proc, "tr_end", time.time())).isoformat(timespec="seconds")
         provider = getattr(proc, "tr_provider", "claude")
         cut = getattr(proc, "tr_cut", False)
@@ -6583,12 +6585,18 @@ def end_sessions(procs):
                 found.pop(proc.pid, None)
 
 
+def remove_private(proc):
+    """Removes the private folder of a Claude session, which holds its rules and MCP servers, and lets its lock go."""
+    if getattr(proc, "tr_private", None):
+        session_folder.remove(*proc.tr_private)
+
+
 def end_running_sessions():
     """Ends every session the script started and did not see end, and gives each session without its line in
     `sessions.jsonl` one that says the script ended it and that what it used is not reported."""
     end_sessions(list(Sessions.running))
     for proc in Sessions.running | Sessions.unrecorded:
-        shutil.rmtree(getattr(proc, "tr_private", ""), ignore_errors=True)
+        remove_private(proc)
     Sessions.running.clear()
     for proc in sorted(Sessions.unrecorded, key=lambda proc: proc.tr_start):
         append_record(os.path.join(proc.tr_run, "sessions.jsonl"), {

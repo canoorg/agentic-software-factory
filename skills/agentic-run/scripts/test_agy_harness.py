@@ -17,6 +17,7 @@ from unittest import mock
 
 import agy_harness
 import prove_agy
+import session_folder
 import test_agentic_run
 from test_agentic_run import ar, git, read, write
 
@@ -32,7 +33,16 @@ if args == ["--version"]:
     sys.exit(0)
 gemini = os.path.join(os.environ["HOME"], ".gemini")
 folder = os.path.dirname(os.environ["HOME"])
-json.dump({"argv": args, "cwd": os.getcwd(), "cwd_files": os.listdir(os.getcwd()), "home": os.environ["HOME"],
+lock = os.stat(os.path.join(folder, "lock"))
+held = []
+for fd in range(3, 256):
+    try:
+        found = os.fstat(fd)
+    except OSError:
+        continue
+    held.append((found.st_dev, found.st_ino) == (lock.st_dev, lock.st_ino))
+json.dump({"holds_lock": any(held), "argv": args, "cwd": os.getcwd(), "cwd_files": os.listdir(os.getcwd()),
+           "home": os.environ["HOME"],
            "folder_mode": os.stat(folder).st_mode & 0o777, "folder_files": sorted(os.listdir(folder)),
            "agents": open(os.path.join(gemini, "AGENTS.md")).read(),
            "hooks": json.load(open(os.path.join(gemini, "config", "hooks.json")))}, open(os.environ["FAKE_LOG"], "w"))
@@ -118,6 +128,7 @@ class Fake(unittest.TestCase):
         for folder in (self.root, self.worktree, self.run_dir):
             self.assertNotEqual(os.path.commonpath([started["cwd"], folder]), folder)
         self.assertEqual(started["cwd_files"], [])
+        self.assertFalse(started["holds_lock"])
         self.assertEqual(started["agents"], ROLE)
         self.assertTrue(started["hooks"]["agentic-run-guard"]["PreToolUse"][0]["hooks"][0]["command"].startswith(
             shlex.join(agy_harness.HOOK)))
@@ -217,10 +228,10 @@ class Fake(unittest.TestCase):
         def flock(f, operation):
             if operation == fcntl.LOCK_EX and not entered:
                 entered.append(True)
-                agy_harness.remove_left()
+                session_folder.remove_left(agy_harness.PREFIX)
             return real(f, operation)
 
-        with mock.patch.object(agy_harness.fcntl, "flock", flock):
+        with mock.patch.object(session_folder.fcntl, "flock", flock):
             _, started = self.play({"events": events(), "verdict": os.path.join(self.run_dir, "review.json")})
         self.assertEqual(entered, [True])
         self.assertEqual((started["folder_mode"], "lock" in started["folder_files"]), (0o700, True))
