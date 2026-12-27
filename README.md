@@ -217,7 +217,7 @@ Antigravity's CLI, `agy`, runs the review role on a Gemini model of the owner's 
 
 ## Update
 
-A machine updates by hand, never by itself: fetch, read what comes, fast-forward, prove. The commands are step 7 of `skills/agentic-install/SKILL.md`, the same on macOS and Linux; a rollback is there too. The update receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `AGENTS.md`, `PRINCIPLES.md` (a link to AGENTS.md kept for old documents), and code that then runs with the user's rights, so read the diff first.
+Before updating or rolling back, follow the rotation precautions under "GitLab token" below. A machine updates by hand, never by itself: fetch, read what comes, fast-forward, prove. The commands are step 7 of `skills/agentic-install/SKILL.md`, the same on macOS and Linux; a rollback is there too. The update receives the whole tracked setup: skills, agents, the workflow script, `agentic-run.defaults.json`, `CLAUDE.md`, `RTK.md`, `AGENTS.md`, `PRINCIPLES.md` (a link to AGENTS.md kept for old documents), and code that then runs with the user's rights, so read the diff first.
 
 A Mac that loaded the former pull job (`agentic-software-factory.pull-setup`) still runs it against a script that is gone. End it: `launchctl bootout gui/$(id -u)/agentic-software-factory.pull-setup` and `rm ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist`.
 
@@ -228,14 +228,23 @@ The token lives in the entry named in `gitlab_token.py` and nowhere else: the Ke
 - macOS: `security add-generic-password -a "$USER" -s GITLAB_TOKEN -w`
 - Linux: `secret-tool store --label=GITLAB_TOKEN service GITLAB_TOKEN`
 
-`rotate_token.py` rotates it through GitLab's self-rotate call (scope `self_rotate`, end date 30 days ahead) and writes the new token to the same entry. Exit 1: not rotated, entry unchanged. Exit 2: rotated but not stored; make a new token. Failures show a notification and go to `~/.claude/state/`. The optional schedule runs it on Sundays at 03:17 and at login. macOS:
+`rotate_token.py` rotates it through GitLab's self-rotate call (scope `self_rotate`, end date 30 days ahead) and writes the new token to the same entry. Exit 1: not rotated, entry unchanged. Exit 2: rotated but not stored; make a new token. Failures show a notification and go to `~/.claude/state/`. Run `python3 ~/.claude/skills/agentic-run/scripts/rotate_token.py --rotate` only for an intentional rotation. Use `--help` or `-h` alone to print usage and exit 0. Missing or invalid arguments print usage and exit 64 before credential access. Older scripts ignore arguments and can rotate even on help.
+
+Before every upgrade, rollback or removal, pause manual starts and all login and scheduled triggers, including the separate Codex schedule. Keep the session open. GitLab revokes the old token before local storage finishes, so interrupting a rotation can lose the replacement.
+
+1. On macOS, set `job="gui/$(id -u)/agentic-software-factory.rotate-gitlab-token"` and run `launchctl disable "$job"` to prevent future loads. A loaded job can still start. Check the actual calendar and other triggers of every loaded rotation job, including Codex. Choose a window clear of pending or scheduled starts and keep the Mac awake and logged in. If you cannot guarantee that window, defer unloading. On Linux, run `systemctl --user disable --now agentic-software-factory.rotate-gitlab-token.timer` to stop only the timer. Apply the same precautions to each installed job using its own label or timer.
+2. On both platforms, wait for any active rotation to finish. Verify that the process has exited and check the outcome before proceeding. On macOS, complete the idle check and `launchctl bootout "$job"` for each loaded job before the next trigger. If time runs short or the Mac sleeps, defer unloading and repeat the checks in a fresh window. On Linux, leave the inactive service stopped.
+3. Upgrade the script first, then replace the schedule from the matching template. For rollback, restore the previous script and matching schedule together while disabled. Restoring files cannot recover a revoked token.
+4. Reconcile the separately installed Codex schedule with the owner before activation. Verify the script path and arguments (only `--rotate` for the updated script). Keep duplicates disabled. With owner approval, reactivate one schedule. On macOS, run `launchctl enable "$job"` before bootstrap. On Linux, reload the units and enable the timer as shown below. Both can rotate immediately.
+
+The optional schedule runs it on Sundays at 03:17 and at login. macOS:
 
 ```
 cp ~/.claude/skills/agentic-run/launchd/agentic-software-factory.rotate-gitlab-token.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist
 ```
 
-Unload: `launchctl bootout gui/$(id -u)/agentic-software-factory.rotate-gitlab-token`, then `rm ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist`. Linux:
+After step 2, remove the unloaded job with `rm ~/Library/LaunchAgents/agentic-software-factory.rotate-gitlab-token.plist`. Linux:
 
 ```
 mkdir -p ~/.config/systemd/user
@@ -244,7 +253,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now agentic-software-factory.rotate-gitlab-token.timer
 ```
 
-Unload: `systemctl --user disable --now agentic-software-factory.rotate-gitlab-token.timer`, then delete the two copied files and run `systemctl --user daemon-reload`. A user timer runs while the user is logged in, as a launchd agent does.
+After step 2, delete the two copied files and run `systemctl --user daemon-reload`. A user timer runs while the user is logged in, as a launchd agent does.
 
 ## Other tools
 

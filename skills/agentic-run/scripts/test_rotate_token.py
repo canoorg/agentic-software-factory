@@ -3,17 +3,26 @@
 
 GitLab is a fake `curl`, the Keychain a fake `security`, the notification a fake `osascript`, all on PATH.
 HOME is a temp directory, so the failure file and the log stay there.
+
+The synthetic GitLab fixtures use the documented POST /personal_access_tokens/self/rotate
+request, expires_at parameter and token response field. The coordinator checked the API on
+2026-12-27. All credential and response values are fictional. The 30-day lifetime is local policy.
+https://docs.gitlab.com/api/personal_access_tokens/#rotate-a-personal-access-token
 """
+import contextlib
 import datetime
-import importlib.util
+import io
 import json
 import os
 import plistlib
+import runpy
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "rotate_token.py")
@@ -100,7 +109,7 @@ class Rotation(unittest.TestCase):
 
     def rotate(self, **env):
         before = datetime.date.today()
-        r = subprocess.run([sys.executable, SCRIPT], env=dict(self.env, **env), capture_output=True, text=True,
+        r = subprocess.run([sys.executable, SCRIPT, "--rotate"], env=dict(self.env, **env), capture_output=True, text=True,
                            timeout=60)
         self.days = {(d + datetime.timedelta(days=30)).isoformat() for d in (before, datetime.date.today())}
         return r
@@ -169,6 +178,8 @@ class Rotation(unittest.TestCase):
 
     def test_a_refused_keychain_write_after_the_rotation_reports_a_lost_token(self):
         r = self.rotate(FAKE_KEYCHAIN_REFUSES="1")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(len(self.calls_of("curl")), 1)
         self.assertEqual(self.keychain_value(), OLD)
         self.assert_reported(r, "token is lost", "owner must make a new one", "the %s refused" % self.store_name)
 
@@ -264,13 +275,82 @@ def read_text(path):
         return f.read()
 
 
+def intercept_rotation(stack):
+    credentials = Mock(KEYCHAIN_SERVICE="GITLAB_TOKEN")
+    credentials.on_macos.return_value = True
+    credentials.read_token.return_value = OLD
+    credentials.write_token.return_value = True
+    stack.enter_context(patch.dict(sys.modules, {"gitlab_token": credentials}))
+    stack.enter_context(patch.object(sys, "path", sys.path.copy()))
+    response = subprocess.CompletedProcess(["curl"], 0, stdout=json.dumps({"token": NEW}))
+    remote = stack.enter_context(patch("subprocess.run", return_value=response))
+    effects = [credentials.read_token, credentials.write_token, remote, credentials.entry_exists]
+    for target in ("subprocess.Popen", "builtins.open", "os.makedirs",
+                   "os.remove", "os.path.exists"):
+        effects.append(stack.enter_context(patch(target, return_value=False)))
+    return effects
+
+
+class Action(unittest.TestCase):
+    def test_explicit_rotation_reads_rotates_and_stores_once(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"HOME": "/fabricated"}, clear=True))
+            stack.enter_context(patch.object(sys, "argv", [SCRIPT, "--rotate"]))
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(output))
+            read, write, remote, *other_effects, exists = intercept_rotation(stack)
+            today = datetime.date(2026, 12, 27)
+            stack.enter_context(patch.object(datetime, "date")).today.return_value = today
+            runpy.run_path(SCRIPT, run_name="__main__")
+            read.assert_called_once_with()
+            remote.assert_called_once_with(
+                ["curl", "-sS", "--fail", "--max-time", "30", "-X", "POST", "-H", "@-",
+                 "--data", "expires_at=2027-01-26", "https://gitlab.com/api/v4/personal_access_tokens/self/rotate"],
+                input="PRIVATE-TOKEN: %s\n" % OLD, capture_output=True, text=True)
+            write.assert_called_once_with(NEW)
+            exists.assert_called_once_with("/fabricated/.claude/state/gitlab-token-rotation-failed.txt")
+            self.assertEqual(sum(effect.call_count for effect in other_effects), 0)
+            self.assertFalse(any(value in output.getvalue() for value in (OLD, NEW)))
+
+    def test_only_the_exact_action_can_reach_rotation(self):
+        cases = (["--help"], ["-h"], [], ["--unknown"], ["--rot"], ["--rotate", OLD],
+                 ["--rotate", "--rotate"], ["--rotate", "--help"])
+        for index, args in enumerate(cases):
+            with self.subTest(case=index), contextlib.ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, {"HOME": "/fabricated"}, clear=True))
+                stack.enter_context(patch.object(sys, "argv", [SCRIPT, *args]))
+                output = io.StringIO()
+                stack.enter_context(contextlib.redirect_stdout(output))
+                stack.enter_context(contextlib.redirect_stderr(output))
+                effects = intercept_rotation(stack)
+                try:
+                    runpy.run_path(SCRIPT, run_name="__main__")
+                    status = 0
+                except SystemExit as error:
+                    status = error.code
+                self.assertEqual(sum(effect.call_count for effect in effects), 0)
+                self.assertEqual(status, 0 if args in (["--help"], ["-h"]) else 64)
+                self.assertIn("--rotate", output.getvalue())
+                self.assertFalse(any(value in output.getvalue() for value in (OLD, NEW, "--unknown")))
+
+
 class Schedule(unittest.TestCase):
+    def test_both_jobs_request_only_rotation(self):
+        [start] = unit(SERVICE)["Service"]["ExecStart"]
+        body = ('mkdir -p "$HOME/.claude/state" && exec /usr/bin/python3 '
+                '"$HOME/.claude/skills/agentic-run/scripts/rotate_token.py" --rotate '
+                '>> "$HOME/.claude/state/gitlab-token-rotation.log" 2>&1')
+        with self.subTest(scheduler="launchd"):
+            self.assertEqual(schedule()["ProgramArguments"], ["/bin/sh", "-c", body])
+        with self.subTest(scheduler="systemd"):
+            self.assertEqual(shlex.split(start), ["/bin/sh", "-c", body.replace("$HOME", "$$HOME")])
+
     def test_one_missed_run_leaves_a_further_run_before_the_token_ends(self):
         interval = 7 if "Weekday" in schedule()["StartCalendarInterval"] else 1
-        spec = importlib.util.spec_from_file_location("rotate_token", SCRIPT)
-        rotate = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rotate)
-        self.assertLess(2 * interval, rotate.LIFETIME_DAYS)
+        with contextlib.ExitStack() as stack:
+            intercept_rotation(stack)
+            rotate = runpy.run_path(SCRIPT)
+        self.assertLess(2 * interval, rotate["LIFETIME_DAYS"])
 
 
 if __name__ == "__main__":

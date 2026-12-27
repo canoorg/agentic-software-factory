@@ -8,7 +8,7 @@
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>mkdir -p "$HOME/.claude/state" &amp;&amp; exec /usr/bin/python3 "$HOME/.claude/skills/agentic-run/scripts/rotate_token.py" &gt;&gt; "$HOME/.claude/state/gitlab-token-rotation.log" 2&gt;&amp;1</string>
+		<string>mkdir -p "$HOME/.claude/state" &amp;&amp; exec /usr/bin/python3 "$HOME/.claude/skills/agentic-run/scripts/rotate_token.py" --rotate &gt;&gt; "$HOME/.claude/state/gitlab-token-rotation.log" 2&gt;&amp;1</string>
 	</array>
 	<key>StartCalendarInterval</key>
 	<dict>

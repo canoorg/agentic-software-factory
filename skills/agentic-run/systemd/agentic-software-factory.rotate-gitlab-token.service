@@ -3,4 +3,4 @@ Description=Rotate the GitLab token of agentic-software-factory and store the ne
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'mkdir -p "$$HOME/.claude/state" && exec /usr/bin/python3 "$$HOME/.claude/skills/agentic-run/scripts/rotate_token.py" >> "$$HOME/.claude/state/gitlab-token-rotation.log" 2>&1'
+ExecStart=/bin/sh -c 'mkdir -p "$$HOME/.claude/state" && exec /usr/bin/python3 "$$HOME/.claude/skills/agentic-run/scripts/rotate_token.py" --rotate >> "$$HOME/.claude/state/gitlab-token-rotation.log" 2>&1'

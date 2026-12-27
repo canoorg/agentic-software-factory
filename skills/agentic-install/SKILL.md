@@ -173,6 +173,15 @@ esac
 - **`rtk` (optional):** `CLAUDE.md` imports `AGENTS.md` and `RTK.md`, the rules of a token-saving CLI proxy. Without `rtk` (`command -v rtk` prints nothing) the text is loaded but changes nothing. Say so. The line stays: a change of the tracked `CLAUDE.md` would stop every update; rules of his own belong in `~/.claude/rules/`.
 - **Token rotation (optional, only on the owner's word):** `rotate_token.py` renews the token through GitLab every Sunday at 03:17 and at each login (README, section "GitLab token"). A launchd job on macOS, a systemd user timer on Linux, the same command at the same times. A file placed for launchd or systemd runs from the next login on, so placing is switching on: the block does both in one step, and nothing is placed without the owner's yes.
 
+Run `python3 ~/.claude/skills/agentic-run/scripts/rotate_token.py --rotate` only for an intentional rotation. Use `--help` or `-h` alone to print usage and exit 0. Missing or invalid arguments print usage and exit 64 before credential access. Exit 2 means GitLab rotated the token and the local store has no usable replacement. Create a new token before resuming the schedule. Older scripts ignore arguments and can rotate even on help.
+
+Before every upgrade, rollback or removal, pause manual starts and all login and scheduled triggers, including the separate Codex schedule. Keep the session open. GitLab revokes the old token before local storage finishes, so interrupting a rotation can lose the replacement.
+
+1. On macOS, set `job="gui/$(id -u)/agentic-software-factory.rotate-gitlab-token"` and run `launchctl disable "$job"` to prevent future loads. A loaded job can still start. Check the actual calendar and other triggers of every loaded rotation job, including Codex. Choose a window clear of pending or scheduled starts and keep the Mac awake and logged in. If you cannot guarantee that window, defer unloading. On Linux, run `systemctl --user disable --now agentic-software-factory.rotate-gitlab-token.timer` to stop only the timer. Apply the same precautions to each installed job using its own label or timer.
+2. On both platforms, wait for any active rotation to finish. Verify that the process has exited and check the outcome before proceeding. On macOS, complete the idle check and `launchctl bootout "$job"` for each loaded job before the next trigger. If time runs short or the Mac sleeps, defer unloading and repeat the checks in a fresh window. On Linux, leave the inactive service stopped.
+3. Upgrade the script first, then replace the schedule from the matching template. For rollback, restore the previous script and matching schedule together while disabled. Restoring files cannot recover a revoked token.
+4. Reconcile the separately installed Codex schedule with the owner before activation. Verify the script path and arguments (only `--rotate` for the updated script). Keep duplicates disabled. With owner approval, reactivate one schedule. On macOS, run `launchctl enable "$job"` before bootstrap. On Linux, reload the units and enable the timer as shown in the schedule block. Both can rotate immediately.
+
 ```sh schedule
 case "$(uname -s)" in
 Darwin) mkdir -p ~/Library/LaunchAgents
@@ -234,7 +243,7 @@ The version of an installation is the commit of `~/.claude`; quote it with the h
 printf 'setup %s on %s %s, %s, %s\n' "$(git -C ~/.claude rev-parse HEAD)" "$(uname -s)" "$(uname -r)" "$(python3 --version)" "$(git --version)"
 ```
 
-Nothing updates the installation by itself. An update is: fetch, read what comes, fast-forward, prove. A Mac that loaded the former pull job still runs it against a script that is gone: `launchctl bootout "gui/$(id -u)/agentic-software-factory.pull-setup"` and `rm ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist` end it. Fetch and list what comes:
+Before updating or rolling back, follow the token rotation precautions in step 4 above. Nothing updates the installation by itself. An update is: fetch, read what comes, fast-forward, prove. A Mac that loaded the former pull job still runs it against a script that is gone: `launchctl bootout "gui/$(id -u)/agentic-software-factory.pull-setup"` and `rm ~/Library/LaunchAgents/agentic-software-factory.pull-setup.plist` end it. Fetch and list what comes:
 
 ```sh review-update
 git -C ~/.claude fetch -q

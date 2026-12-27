@@ -3,8 +3,9 @@
 
 Run by the launchd job `agentic-software-factory.rotate-gitlab-token` (../launchd/). The new token ends LIFETIME_DAYS from today;
 GitLab revokes the old one at once. A failure is reported to the owner by a desktop notification and the file
-~/.claude/state/gitlab-token-rotation-failed.txt, which the next successful run removes. Exit 0 rotated,
+~/.claude/state/gitlab-token-rotation-failed.txt, which the next successful run removes. For --rotate, exit 0 rotated,
 1 not rotated (the entry in the Keychain or the Secret Service is unchanged), 2 rotated but not stored (the token is lost).
+Help exits 0. Missing or invalid arguments exit 64 before credential access.
 """
 import datetime
 import json
@@ -70,6 +71,14 @@ def store(new):
 
 
 def main():
+    if sys.argv[1:] != ["--rotate"]:
+        usage = "Usage: rotate_token.py --rotate | -h | --help"
+        if sys.argv[1:] in (["-h"], ["--help"]):
+            print(usage)
+            return
+        print(usage, file=sys.stderr)
+        sys.exit(os.EX_USAGE)
+
     try:
         token = read_token()
     except subprocess.TimeoutExpired:
