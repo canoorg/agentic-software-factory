@@ -21,6 +21,7 @@ from test_agentic_run import FAKE_CLAUDE
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 INSTALLER = "skills/agentic-install/SKILL.md"
+LINK_NAME = "PRINCIPLES.md"
 
 
 def git(repo, *args):
@@ -88,7 +89,6 @@ CLAUDE_CODE_FILES = {"settings.json": '{"theme": "dark"}\n', "history.jsonl": '{
                      "agents/my-own.md": "An agent of my own.\n"}
 OWN_RULES = "My own rules.\n"
 OWN_AGENTS = "My own agent rules.\n"
-LINK_NAME = "PRINCIPLES.md"
 OLD_CLAUDE_MD = "Loader for Claude Code; the rules are in %s.\n\n@RTK.md\n@%s\n" % (LINK_NAME, LINK_NAME)
 OLD_GEMINI_LINE = "@[Principles](~/.claude/%s)\n" % LINK_NAME
 LINK_KEPT = "a link to AGENTS.md kept for old documents"
@@ -433,6 +433,7 @@ class GlobalFiles(unittest.TestCase):
     """The shape of the global files of the repo and the one source every file names."""
 
     ALLOWED_LINES = {".gitignore": r"^!/PRINCIPLES\.md$",
+                     "skills/agentic-run/scripts/stage_factory.py": r'^LINK_NAME = "PRINCIPLES\.md"$',
                      "skills/agentic-run/scripts/test_install.py": r'^LINK_NAME = "PRINCIPLES\.md"$',
                      "skills/agentic-run/scripts/test_role_sessions.py":
                          r'^        os\.symlink\("AGENTS\.md", os\.path\.join\(home, "\.claude", "PRINCIPLES\.md"\)\)$',
