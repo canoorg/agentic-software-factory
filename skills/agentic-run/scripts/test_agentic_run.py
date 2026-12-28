@@ -3573,6 +3573,35 @@ class MasterCommands(Case):
         with mock.patch.dict(os.environ, env, clear=True), for_script_only("argparse", ArgumentParser=GivenArguments):
             return run(ar.main)
 
+    def test_stops_held_delivers_both_signals_after_the_block_finishes(self):
+        caught = []
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+            signal.signal(number, lambda signum, _: caught.append(signum))
+        with ar.stops_held():
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGHUP)
+            self.assertEqual(caught, [])
+            caught.append("finished")
+        self.assertEqual(caught, ["finished", signal.SIGTERM, signal.SIGHUP])
+
+    def test_stops_held_preserves_ignored_hangup_for_children_and_defers_term(self):
+        caught = []
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda signum, _: caught.append(signum))
+        with ar.stops_held():
+            os.kill(os.getpid(), signal.SIGHUP)
+            os.kill(os.getpid(), signal.SIGTERM)
+            probe = "import signal; print(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN)"
+            ignored = subprocess.check_output([sys.executable, "-B", "-c", probe], text=True)
+            self.assertEqual(ignored.strip(), "True")
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertEqual(caught, [])
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        self.assertEqual(caught, [signal.SIGTERM])
+
     def test_a_command_ends_at_a_sigterm_like_at_an_error(self):
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
