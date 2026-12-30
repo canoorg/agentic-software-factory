@@ -1,5 +1,6 @@
 from contextlib import ExitStack, chdir, contextmanager
 import errno
+from io import BytesIO
 import os
 from pathlib import Path
 import resource
@@ -15,6 +16,7 @@ from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
+import stage_factory
 from stage_factory import (Commit, DIRECTORY, LINK_NAME, enter_operator, main, open_fd, publish, require_distribution_path,
                            require_link_metadata, require_private_mode, verify)
 
@@ -76,7 +78,7 @@ def failed_marker_lookup(directory, number):
     original = os.lstat
 
     def lstat(path, **kwargs):
-        if path == ".git" and Path.cwd() == directory:
+        if path == ".git" and os.path.samestat(os.fstat(kwargs["dir_fd"]), directory.stat()):
             raise OSError(number, os.strerror(number), path)
         return original(path, **kwargs)
 
@@ -84,7 +86,371 @@ def failed_marker_lookup(directory, number):
         yield
 
 
+@contextmanager
+def case_alias(parent, alias):
+    if alias.exists():
+        yield
+        return
+    lookup = Path.stat
+
+    def case_lookup(path, **options):
+        if path.is_relative_to(alias):
+            path = parent / path.relative_to(alias)
+        return lookup(path, **options)
+
+    open_directory = os.open
+
+    def case_open(path, *args, **options):
+        spelling = Path(path)
+        if spelling.is_relative_to(alias):
+            path = parent / spelling.relative_to(alias)
+        elif spelling == Path(alias.name) and options.get("dir_fd") is not None:
+            if os.path.samestat(os.fstat(options["dir_fd"]), parent.parent.stat()):
+                path = parent.name
+        return open_directory(path, *args, **options)
+
+    with patch.object(Path, "stat", case_lookup), patch.object(os, "open", case_open):
+        yield
+
+
+ROOT_MOUNT = b"36 25 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+
+
+@contextmanager
+def linux_mounts(data):
+    with patch.object(stage_factory, "MOUNTINFO") as mountinfo:
+        mountinfo.open.side_effect = lambda mode: BytesIO(data)
+        yield mountinfo
+
+
+LINUX_SAMPLE_2026_12_30 = b"""146 135 0:52 /fixture /fixture ro,nosuid,nodev,relatime - fakeowner redacted redacted
+144 135 0:52 /fixture/.factory-admission /alias ro,nosuid,nodev,relatime - fakeowner redacted redacted
+147 135 0:52 /fixture/safe /ordinary ro,nosuid,nodev,relatime - fakeowner redacted redacted
+149 135 0:52 /fixture/272060eeb1eddeb1487e45e20c058cfe4146a9f1 /retained ro,nosuid,nodev,relatime - fakeowner redacted redacted
+148 135 0:52 /fixture/.stage-pending-export /pending ro,nosuid,nodev,relatime - fakeowner redacted redacted
+145 135 0:52 /fixture/source/private /disguised ro,nosuid,nodev,relatime - fakeowner redacted redacted
+"""
+SAMPLE_NAMESPACE = b"135 1 0:51 / / ro - tmpfs redacted ro\n" + LINUX_SAMPLE_2026_12_30
+
+
+DESCRIPTOR_SAMPLE_2026_12_30 = {
+    "/fixture": (177, 50, 10),
+    "/alias": (175, 50, 11),
+    "/ordinary": (178, 50, 12),
+    "/retained": (180, 50, 13),
+    "/pending": (179, 50, 14),
+    "/disguised": (176, 50, 15),
+}
+
+
+class LinuxDescriptorSample:
+    def __init__(self, *, visible_root=True):
+        self.records = b"135 1 0:51 / / ro - tmpfs redacted ro\n"
+        rows = LINUX_SAMPLE_2026_12_30.splitlines(keepends=True)
+        for identifier, row in zip((177, 175, 178, 180, 179, 176), rows, strict=True):
+            self.records += str(identifier).encode() + b" " + row.split(b" ", 1)[1]
+        self.nodes = {**DESCRIPTOR_SAMPLE_2026_12_30, "/": (135, 51, 1), "/fixture/source": (177, 50, 16),
+                      "/fixture/.factory-admission": (177, 50, 11), "/fixture/safe": (177, 50, 12),
+                      "/fixture/272060eeb1eddeb1487e45e20c058cfe4146a9f1": (177, 50, 13),
+                      "/fixture/.stage-pending-export": (177, 50, 14), "/fixture/source/private": (177, 50, 15)}
+        if visible_root:
+            self.records += b"190 135 0:52 / /volume ro - fakeowner redacted ro\n"
+            self.nodes.update({"/volume" + path: (190, minor, inode)
+                               for path, (number, minor, inode) in self.nodes.items() if number == 177})
+            self.nodes["/volume"] = 190, 50, 1
+        self.git_markers = set()
+        self.opened = {}
+        self.next_fd = 20
+
+    def open(self, path, flags, dir_fd=None):
+        name = os.fspath(path)
+        if name not in self.nodes:
+            raise FileNotFoundError(name)
+        self.next_fd += 1
+        self.opened[self.next_fd] = name, self.nodes[name]
+        return self.next_fd
+
+    @staticmethod
+    def metadata(node):
+        _, minor, inode = node
+        return os.stat_result((stat.S_IFDIR | 0o700, inode, os.makedev(0, minor), 1, 0, 0, 0, 0, 0, 0))
+
+    def check(self, operator="/ordinary", source="/fixture/source"):
+        def link(path):
+            return self.opened[int(Path(path).name)][0]
+
+        def fdinfo(path):
+            identifier = self.opened[int(path.name)][1][0]
+            return f"pos:\t0\nflags:\t0100000\nmnt_id:\t{identifier}\n".encode()
+
+        def marker(name, *, dir_fd):
+            if name != ".git":
+                raise AssertionError(name)
+            if self.opened[dir_fd][0] not in self.git_markers:
+                raise FileNotFoundError(name)
+            return self.metadata((135, 51, 101))
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(os, "lstat", marker))
+            stack.enter_context(linux_mounts(self.records))
+            for name, function in (("open", self.open), ("close", self.opened.pop), ("readlink", link),
+                                   ("fstat", lambda fd: self.metadata(self.opened[fd][1])),
+                                   ("stat", lambda path: self.metadata(self.nodes[os.fspath(path)]))):
+                stack.enter_context(patch.object(os, name, function))
+            stack.enter_context(patch.object(Path, "read_bytes", fdinfo))
+            with open_fd(operator, DIRECTORY) as fd:
+                stage_factory.require_linux_directories(Path(operator), fd, Path(source), DIRECTORY)
+
+
+def check_layout(records, operator, source=(146, "0:52", "/fixture/source")):
+    with linux_mounts(records):
+        mounts = stage_factory.read_mounts()
+        stage_factory.require_mount_layout(mounts, operator, source, lambda identifier, path: mounts[identifier].device)
+
+
+@contextmanager
+def bound_directory(target, backing, alias=None, *, device="8:1", storage=None):
+    backing_names = {}
+
+    @contextmanager
+    def open_bound_view(name, flags, parent=None):
+        path = Path(name)
+        views = [(target, 41), (backing, 36)]
+        if alias is not None:
+            views.append((alias, 42))
+        for view, identifier in views:
+            if parent is not None or not path.is_relative_to(view):
+                continue
+            with open_fd((storage or target) / path.relative_to(view), flags) as fd:
+                backing_names[fd] = identifier, device, os.fspath(path)
+                try:
+                    yield fd
+                finally:
+                    del backing_names[fd]
+            return
+        with open_fd(name, flags, parent) as fd:
+            yield fd
+
+    def escaped(path):
+        return os.fsencode(path).replace(b"\\", br"\134").replace(b" ", br"\040")
+
+    def evidence(fd):
+        if fd in backing_names:
+            return backing_names[fd]
+        if sys.platform == "darwin":
+            import fcntl
+            path = os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0])
+        else:
+            path = os.readlink(f"/proc/self/fd/{fd}")
+        return (41, device, path) if Path(path).is_relative_to(target) else (36, "8:1", path)
+
+    record = b"41 36 " + device.encode() + b" " + escaped(backing) + b" " + escaped(target) + b" rw - ext4 /dev/sda1 rw\n"
+    if alias is not None:
+        record += b"42 36 8:1 " + escaped(backing) + b" " + escaped(alias) + b" rw - ext4 /dev/sda1 rw\n"
+    with (linux_mounts(ROOT_MOUNT + record) as mountinfo, patch.object(stage_factory, "descriptor_mount", evidence),
+          patch.object(stage_factory, "open_fd", open_bound_view)):
+        yield mountinfo
+
+
 class ReadOnlyChecks(unittest.TestCase):
+    def test_partial_backing_filesystem_requires_a_verified_parent_view(self):
+        for filesystem in (b"ext4", b"tmpfs", b"overlay"):
+            sample = LinuxDescriptorSample(visible_root=False)
+            sample.records = sample.records.replace(b"fakeowner", filesystem)
+            with self.subTest(filesystem=filesystem), self.assertRaisesRegex(ValueError, "backing ancestry"):
+                sample.check()
+
+    def test_an_alias_with_a_hidden_backing_parent_closes_an_otherwise_visible_sibling(self):
+        sample = LinuxDescriptorSample()
+        sample.check()
+        sample.records += (b"181 135 0:53 /inner /bridge ro - tmpfs redacted ro\n"
+                           b"183 181 0:52 /fixture/safe /bridge/slot ro - fakeowner redacted ro\n")
+        sample.nodes.update({"/bridge": (181, 54, 20), "/bridge/slot": (183, 50, 12)})
+        with self.assertRaisesRegex(ValueError, "backing ancestry"):
+            sample.check()
+
+    def test_measured_stacked_sibling_and_missing_checkout_are_disjoint(self):
+        sample = LinuxDescriptorSample()
+        sample.check()
+        sample.check(source="/fixture/missing")
+        with self.assertRaisesRegex(ValueError, "contain the source"):
+            sample.check(source="/fixture/safe/missing")
+
+    def test_measured_aliases_keep_their_backing_ancestry(self):
+        sample = LinuxDescriptorSample()
+        for operator, diagnostic in (("/alias", "Reserved admission"), ("/retained", "outside revision"),
+                                     ("/pending", "outside revision"), ("/disguised", "outside the source")):
+            with self.subTest(operator=operator), self.assertRaisesRegex(ValueError, diagnostic):
+                sample.check(operator)
+        with self.assertRaisesRegex(ValueError, "contain the source"):
+            sample.check("/fixture/source", "/disguised")
+
+    def test_reciprocal_mount_under_checkout_refuses_both_directions(self):
+        sample = LinuxDescriptorSample()
+        sample.records += b"181 177 0:52 /fixture/safe /fixture/source/slot ro - fakeowner redacted ro\n"
+        sample.nodes["/fixture/source/slot"] = 181, 50, 12
+        sample.nodes["/volume/fixture/source/slot"] = 190, 50, 17
+        with self.assertRaisesRegex(ValueError, "outside the source"):
+            sample.check()
+        with self.assertRaisesRegex(ValueError, "contain the source"):
+            sample.check("/fixture/source", "/ordinary")
+        with self.assertRaisesRegex(ValueError, "contain the source"):
+            sample.check("/fixture/source", "/ordinary/absent")
+        sample.check(source="/fixture/missing")
+
+    def test_git_marker_on_an_alias_of_a_masked_parent_stops_access(self):
+        sample = LinuxDescriptorSample()
+        sample.records += (b"181 135 0:53 /inner /bridge ro - tmpfs redacted ro\n"
+                           b"182 135 0:53 / /project ro - tmpfs redacted ro\n"
+                           b"183 181 0:52 /fixture/safe /bridge/slot ro - fakeowner redacted ro\n")
+        sample.nodes.update({"/bridge": (181, 54, 20), "/project": (182, 54, 21),
+                             "/project/inner": (182, 54, 20), "/project/inner/slot": (182, 54, 22),
+                             "/bridge/slot": (183, 50, 12)})
+        sample.check()
+        for marker in ("/project", "/project/inner/slot"):
+            sample.git_markers = {marker}
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "outside worktrees"):
+                sample.check()
+
+    def test_contradictory_backing_path_or_device_translation_stops_the_sibling(self):
+        for witness in ((177, 50, 99), (178, 50, 12), (177, 49, 12)):
+            sample = LinuxDescriptorSample()
+            sample.nodes["/fixture/safe"] = witness
+            with self.subTest(witness=witness), self.assertRaises(ValueError):
+                sample.check()
+        for record in (b"178 135 0:53 ", b"178 135 0:51 "):
+            sample = LinuxDescriptorSample()
+            sample.records = sample.records.replace(b"178 135 0:52 ", record)
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                sample.check()
+
+    def test_equal_device_numbers_still_require_the_same_backing_directory(self):
+        sample = LinuxDescriptorSample()
+        sample.records = sample.records.replace(b" 0:52 ", b" 0:50 ")
+        sample.nodes["/fixture/safe"] = 177, 50, 99
+        with self.assertRaises(ValueError):
+            sample.check()
+
+    def test_a_covering_mount_contradicts_the_backing_path_witness(self):
+        sample = LinuxDescriptorSample()
+        sample.records += b"181 177 0:53 / /fixture/safe ro - tmpfs redacted ro\n"
+        with self.assertRaises(ValueError):
+            sample.check()
+
+    def test_one_mountinfo_device_cannot_identify_two_backing_devices(self):
+        sample = LinuxDescriptorSample()
+        sample.records += b"181 135 0:52 /elsewhere /checkout ro - fakeowner redacted ro\n"
+        sample.nodes["/checkout"] = 181, 49, 17
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            sample.check(source="/checkout")
+
+    def test_replaced_backing_witness_is_refused_before_return(self):
+        sample = LinuxDescriptorSample()
+        open_directory = sample.open
+        def reopen_replacement(path, flags, dir_fd=None):
+            held_paths = [name for name, node in sample.opened.values()]
+            if os.fspath(path) == "/fixture/safe" and "/fixture/safe" in held_paths:
+                sample.nodes["/fixture/safe"] = 177, 50, 99
+            return open_directory(path, flags, dir_fd)
+
+        with patch.object(sample, "open", reopen_replacement), self.assertRaises(ValueError):
+            sample.check()
+
+    def test_recorded_linux_mounts_refuse_protected_roots_and_allow_sibling(self):
+        for mount, point, diagnostic in ((144, "/alias", "Reserved admission"),
+                                         (149, "/retained", "outside revision"),
+                                         (148, "/pending", "outside revision"),
+                                         (145, "/disguised", "outside the source")):
+            for suffix in ("", "/child"):
+                with self.subTest(point=point, suffix=suffix), self.assertRaisesRegex(ValueError, diagnostic):
+                    check_layout(SAMPLE_NAMESPACE, (mount, "0:52", point + suffix))
+        check_layout(SAMPLE_NAMESPACE, (147, "0:52", "/ordinary"))
+        with self.assertRaisesRegex(ValueError, "contain the source"):
+            check_layout(SAMPLE_NAMESPACE, (146, "0:52", "/fixture/source"), (145, "0:52", "/disguised"))
+
+    def test_nested_mount_keeps_covered_ancestry_in_both_directions(self):
+        for parent, point, diagnostic in ((148, "/pending", "outside revision"),
+                                          (145, "/disguised", "outside the source")):
+            nested = point + "/neutral"
+            records = SAMPLE_NAMESPACE + f"150 {parent} 0:53 / {nested} ro - tmpfs redacted ro\n".encode()
+            with self.subTest(point=point), self.assertRaisesRegex(ValueError, diagnostic):
+                check_layout(records, (150, "0:53", nested + "/child"))
+            if parent == 145:
+                with self.assertRaisesRegex(ValueError, "contain the source"):
+                    check_layout(records, (146, "0:52", "/fixture/source"), (150, "0:53", nested))
+
+    def test_mount_id_device_and_canonical_path_must_agree(self):
+        ordinary = (147, "0:52", "/ordinary")
+        for evidence in ((144, "0:52", "/ordinary"), (147, "0:99", "/ordinary"),
+                         (404, "0:52", "/ordinary"), (147, "0:52", "/Ordinary")):
+            with self.subTest(evidence=evidence), self.assertRaises(ValueError):
+                check_layout(SAMPLE_NAMESPACE, evidence)
+        for record in (b"147 135 0:52 /other /elsewhere ro - tmpfs redacted ro\n",
+                       b"150 135 0:52 /other /ordinary ro - tmpfs redacted ro\n"):
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                check_layout(SAMPLE_NAMESPACE + record, ordinary)
+        for original, mixed in ((b".stage-pending", b".StAgE-Pending"),
+                                (b"272060eeb1", b"272060EEB1")):
+            with self.assertRaisesRegex(ValueError, "outside revision"):
+                check_layout(SAMPLE_NAMESPACE.replace(original, mixed),
+                             (148, "0:52", "/pending") if original.startswith(b".") else (149, "0:52", "/retained"))
+
+    def test_hidden_git_directory_is_protected_like_the_visible_name(self):
+        records = SAMPLE_NAMESPACE.replace(b"/fixture/safe ", b"/other/.GIT/private ")
+        with self.assertRaisesRegex(ValueError, "outside worktrees"):
+            check_layout(records, (147, "0:52", "/ordinary"))
+
+    def test_descriptor_requires_one_mount_id_and_the_same_canonical_directory(self):
+        with open_fd(COMMAND.parent, DIRECTORY) as fd:
+            info = os.fstat(fd)
+            device = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+            with patch.object(os, "readlink", return_value=str(COMMAND.parent)):
+                for record in (b"", b"mnt_id: missing\n", b"mnt_id: 147\nmnt_id: 147\n"):
+                    with self.subTest(record=record), patch.object(Path, "read_bytes", return_value=record):
+                        with self.assertRaises(ValueError):
+                            stage_factory.descriptor_mount(fd)
+                with patch.object(Path, "read_bytes", return_value=b"pos:\t0\nflags:\t0100000\nmnt_id:\t147\n"):
+                    self.assertEqual((147, device, str(COMMAND.parent)), stage_factory.descriptor_mount(fd))
+            with patch.object(os, "readlink", return_value=str(COMMAND.parent.parent)):
+                with patch.object(Path, "read_bytes", return_value=b"mnt_id: 147\n"), self.assertRaises(ValueError):
+                    stage_factory.descriptor_mount(fd)
+
+    def test_mount_record_cannot_claim_a_descendant_as_its_parent(self):
+        with self.assertRaises(ValueError):
+            check_layout(SAMPLE_NAMESPACE.replace(b"135 1 ", b"135 147 "), (147, "0:52", "/ordinary"))
+
+    def test_linux_mount_roots_expose_hidden_control_components(self):
+        operator = Path(r"/state space/back\slash")
+        point = br" /state\040space/back\134slash rw - ext4 /dev/sda1 rw" + b"\n"
+        for root in (b"/other/.factory-admission", br"/a\040b/.FACTORY-admission/private"):
+            with self.subTest(root=root):
+                data = ROOT_MOUNT + b"41 36 8:1 " + root + point
+                source = (36, "8:1", "/source")
+                with self.assertRaisesRegex(ValueError, "Reserved admission"):
+                    check_layout(data, (41, "8:1", operator / "child"), source)
+                check_layout(data, (36, "8:1", operator.parent / r"back\slash-old"), source)
+
+    def test_linux_requires_unambiguous_mount_ancestry(self):
+        bind = b"41 36 8:1 /ordinary /state rw - ext4 /dev/sda1 rw\n"
+        source = (36, "8:1", "/source")
+        check_layout(ROOT_MOUNT + bind, (41, "8:1", "/state/private"), source)
+        nested = b"45 41 8:1 /safe /state/private rw - ext4 /dev/sda1 rw\n"
+        check_layout(ROOT_MOUNT + bind + nested, (45, "8:1", "/state/private"), source)
+        for data in (b"", bind, ROOT_MOUNT + bind + bind, ROOT_MOUNT + b"broken\n",
+                     ROOT_MOUNT + bind.replace(b"41 36", b"41 99"),
+                     ROOT_MOUNT + bind.replace(b"/state", br"/st\999ate")):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                check_layout(data, (41, "8:1", "/state/private"), source)
+
+    def test_unavailable_linux_mounts_stop_access_but_macos_needs_no_proc(self):
+        with patch.object(stage_factory, "MOUNTINFO") as mountinfo:
+            mountinfo.open.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                with open_fd(COMMAND.parent, DIRECTORY) as fd:
+                    stage_factory.require_linux_directories(COMMAND.parent, fd, Path("/"), DIRECTORY)
+        with patch.object(stage_factory, "MOUNTINFO", None):
+            stage_factory.require_separate_operator(Path("/state"))
+
     def test_indeterminate_marker_at_the_filesystem_root_stops_traversal(self):
         for number in (errno.EACCES, errno.EIO, errno.ENOTDIR):
             with self.subTest(errno=number), chdir(COMMAND.parent), failed_marker_lookup(Path("/"), number):
@@ -114,6 +480,15 @@ class ReadOnlyChecks(unittest.TestCase):
                            (PI, b"040000"), ("agents", b"100644")):
             with self.subTest(path=name), self.assertRaises(ValueError):
                 require_distribution_path(Path(name), mode)
+
+    def test_admission_distribution_requires_both_exact_regular_file_paths(self):
+        scripts = Path("skills/agentic-run/scripts")
+        for name in ("factory_admission.py", "test_factory_admission.py"):
+            require_distribution_path(scripts / name, b"100644")
+            for path, mode in ((scripts / name, b"040000"), (scripts / name.upper(), b"100644"),
+                               (scripts / (name + ".bak"), b"100644"), (scripts.parent / name, b"100644")):
+                with self.subTest(path=path, mode=mode), self.assertRaises(ValueError):
+                    require_distribution_path(path, mode)
 
     def test_only_private_directory_permissions_are_accepted(self):
         require_private_mode(stat.S_IFDIR | 0o700, Path("agents"))
@@ -216,6 +591,31 @@ class FactoryStaging(unittest.TestCase):
         self.assertEqual("AGENTS.md", os.readlink(self.revision / LINK_NAME))
         self.verify()
         self.assertEqual(["auth.json"], os.listdir(self.home))
+
+    def test_only_exact_admission_modules_stage_and_verify_as_files(self):
+        scripts = Path(RUNNER).parent
+        names = [scripts / name for name in ("factory_admission.py", "test_factory_admission.py")]
+        for name in names:
+            (self.source / name).write_bytes(b"fixture module")
+        pin = self.commit()
+        self.stage(pin)
+        self.verify(pin)
+        for name in names:
+            entry = self.source / name
+            self.assertEqual(b"fixture module", (self.operator / pin / name).read_bytes())
+            near = entry.with_suffix(".py.bak")
+            entry.rename(near)
+            self.assertNotEqual(0, self.invoke("stage", self.commit())[0])
+            near.rename(entry)
+            entry.unlink()
+            entry.mkdir()
+            member = entry / "README.md"
+            member.write_text("fixture")
+            self.assertNotEqual(0, self.invoke("stage", self.commit())[0])
+            member.unlink()
+            entry.rmdir()
+            entry.write_bytes(b"fixture module")
+        self.verify(pin)
 
     def test_verifier_rejects_each_change_against_the_original_pin(self):
         self.stage()
@@ -343,6 +743,106 @@ class FactoryStaging(unittest.TestCase):
         for action in ("stage", "verify"):
             code, error = self.invoke(action, operator=private)
             self.assertEqual(0, code, error)
+
+    def run_with_mount(self, action, name, target, backing, alias=None):
+        argv = [str(COMMAND), action, str(self.source), self.pin, str(name)]
+        with chdir(self.home), bound_directory(target, backing, alias), patch.object(sys, "argv", argv):
+            with fixture_deadline(), patch("builtins.print"):
+                main()
+
+    def test_stage_and_verify_refuse_control_bound_under_another_parent(self):
+        self.stage()
+        fresh = self.root / "state"
+        fresh.mkdir(mode=0o700)
+        for action, target in (("stage", fresh), ("verify", self.operator)):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "Reserved admission"):
+                self.run_with_mount(action, target, target, self.root / ".factory-admission")
+        self.assertEqual([], list(fresh.iterdir()))
+        self.verify()
+
+    def test_stage_and_verify_check_backing_directories_before_access(self):
+        self.stage()
+        target = self.root / "MountPoint"
+        target.mkdir(mode=0o700)
+        alternate = target.with_name("mountpoint")
+        self.addCleanup(os.umask, os.umask(0o077))
+        with case_alias(target, alternate):
+            for backing, diagnostic in ((self.revision, "outside revision"),
+                                        (self.operator / ".stage-pending-export", "outside revision"),
+                                        (self.source / "private", "outside the source")):
+                for name in (target, alternate):
+                    for action in ("stage", "verify"):
+                        with self.subTest(backing=backing, name=name, action=action):
+                            with self.assertRaisesRegex(ValueError, diagnostic):
+                                self.run_with_mount(action, name, target, backing)
+            self.assertEqual([], list(target.iterdir()))
+            self.verify()
+            for action in ("stage", "verify"):
+                self.run_with_mount(action, alternate, target, self.root / "safe")
+
+    def test_partial_backing_tree_refuses_stage_and_verify_before_access(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.stage()
+        fresh = self.root / "fresh"
+        fresh.mkdir(mode=0o700)
+        for action, target in (("stage", fresh), ("verify", self.operator)):
+            argv = [str(COMMAND), action, str(self.source), self.pin, str(target)]
+            with (chdir(self.home), bound_directory(target, self.root / "hidden" / "child", device="8:2"),
+                  patch.object(sys, "argv", argv), fixture_deadline(), patch("builtins.print")):
+                with self.assertRaisesRegex(ValueError, "backing ancestry"):
+                    main()
+        self.assertEqual([], list(fresh.iterdir()))
+        self.verify()
+
+    def test_stage_and_verify_check_git_markers_of_other_backing_worktrees(self):
+        self.stage()
+        fresh = self.root / "fresh"
+        fresh.mkdir(mode=0o700)
+        worktree = self.root / "other-project"
+        worktree.mkdir()
+        (worktree / ".git").touch()
+        for action, target in (("stage", fresh), ("verify", self.operator)):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "outside worktrees"):
+                self.run_with_mount(action, target, target, worktree / "ordinary")
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "outside the source"):
+                self.run_with_mount(action, target, target, self.root / "safe", self.source / "slot")
+        self.assertEqual([], list(fresh.iterdir()))
+        self.verify()
+
+    def test_reserved_operator_components_block_stage_and_verify(self):
+        for name in (".factory-admission", ".FACTORY-Admission"):
+            control = self.root / name
+            control.mkdir(mode=0o700, exist_ok=True)
+            nested = control / "private"
+            nested.mkdir(mode=0o700, exist_ok=True)
+            for target in (control, nested):
+                for action in ("stage", "verify"):
+                    with self.subTest(target=target, action=action):
+                        code, error = self.invoke(action, operator=target)
+                        self.assertNotEqual(0, code)
+                        self.assertIn("Reserved admission directory", error)
+            self.assertEqual([nested], list(control.iterdir()))
+            self.assertEqual([], list(nested.iterdir()))
+        sibling = self.root / ".factory-admission-old"
+        sibling.mkdir(mode=0o700)
+        for action in ("stage", "verify"):
+            code, error = self.invoke(action, operator=sibling)
+            self.assertEqual(0, code, error)
+
+    def test_case_alias_of_operator_cannot_contain_checkout(self):
+        parent = self.root / "Factory"
+        parent.mkdir(mode=0o700)
+        checkout = self.source.rename(parent / "checkout")
+        alias = self.root / "factory"
+        sibling = self.root / "Factory-other"
+        sibling.mkdir(mode=0o700)
+        with chdir(self.home), case_alias(parent, alias):
+            with self.assertRaises(ValueError):
+                enter_operator(parent, alias / checkout.name)
+            with self.assertRaises(ValueError):
+                enter_operator(parent, alias)
+            enter_operator(sibling, alias / checkout.name)
+            self.assertTrue(Path.cwd().samefile(sibling))
 
     def test_operator_must_be_private_and_outside_worktrees(self):
         self.operator.chmod(0o755)
