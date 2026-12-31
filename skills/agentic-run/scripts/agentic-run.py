@@ -2,7 +2,7 @@
 """agentic-run: the deterministic part of the ticket workflow.
 
   check  <project>                                   readiness: workflow files, contract, repos, tools, services
-  next   <project> [--milestone M1-M4] [--count 5]   show tickets that can start now
+  next   <project> [--milestone M1-M4 | --spec M8] [--count 5]   show tickets that can start now
   start  <project> <ID> [--model X] [--no-merge]     Ralph loop for one ticket, then merge
   gate   <project> <ID>                              after the push: done when the pipeline of the pushed commit is green
   pipeline <project> <ID> [--trace JOB]              the newest pipeline of the pushed ticket branch per repo, its jobs
@@ -1361,6 +1361,18 @@ def print_next(project, c, milestone=None, count=5, free=False):
 
 def cmd_next(a):
     project = os.path.abspath(a.project)
+    if a.spec is not None:
+        if len(a.spec) != 1 or not re.fullmatch(r"M[0-9]+[a-z]?", a.spec[0]):
+            die("--spec requires one milestone such as M8", 4)
+        name = a.spec[0].lower()
+        path = f"docs/specs/{name}.md"
+        lines = git(project, "--no-replace-objects", "cat-file", "blob", f"HEAD:{path}").splitlines()
+        header = next((line for line in lines[1:] if line.strip()), "")
+        standard = (r"> Status: \*\*released for implementation, frozen\*\* · [0-9]{4}-[0-9]{2}-[0-9]{2}"
+                    rf" · results: \[spec-results\]\(\.\./spec-results/{name}\.md\)")
+        if not lines or not lines[0].startswith("# ") or not re.fullmatch(standard, header):
+            die(f"{path} at HEAD is a draft or lacks a valid release header", 4)
+        a.milestone = a.spec[0]
     print_next(project, load_contract(project), a.milestone, a.count, a.free)
 
 
@@ -7001,7 +7013,9 @@ def main():
     k.set_defaults(fn=cmd_check)
     n = sub.add_parser("next")
     n.add_argument("project")
-    n.add_argument("--milestone")
+    scope = n.add_mutually_exclusive_group()
+    scope.add_argument("--milestone")
+    scope.add_argument("--spec", action="append", help="single released milestone at HEAD, e.g. M8")
     n.add_argument("--count", type=int, default=5)
     n.add_argument("--free", action="store_true", help="only tickets that can start now: free lane, no held lock")
     n.set_defaults(fn=cmd_next)

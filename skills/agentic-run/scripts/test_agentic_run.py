@@ -255,6 +255,56 @@ class Next(Case):
         self.ticket("B-1", milestone="M2", repo="infra", effort="M")
         write(os.path.join(self.p, ".agentic-run", "B-1", "brief.md"), "Model: fable\nPointers.\n")
 
+    def test_repeated_spec_cannot_replace_the_requested_milestone(self):
+        argv = ["ar", "next", self.p, "--spec", "M8", "--spec", "M7", "--free", "--count", "1"]
+        with mock.patch.object(sys, "argv", argv):
+            out, err, code = run(ar.main)
+        self.assertTrue(code)
+        self.assertEqual("", out)
+        self.assertIn("--spec requires one milestone", err)
+
+    def test_spec_selects_only_the_named_letter_suffixed_milestone(self):
+        self.ticket("C-1", milestone="M3")
+        self.ticket("C-2", milestone="M3b")
+        write(os.path.join(self.p, "docs", "specs", "m3b.md"),
+              "# M3b\n\n> Status: **released for implementation, frozen** · 2026-12-15 · "
+              "results: [spec-results](../spec-results/m3b.md)\n")
+        self.git_project()
+        argv = ["ar", "next", self.p, "--spec", "M3b", "--free", "--count", "1"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(ar, "end_at_a_stop"), \
+                mock.patch.object(ar, "end_running_sessions"), mock.patch.object(ar, "capacity", return_value=dict(CAP)):
+            out, err, code = run(ar.main)
+        self.assertIsNone(code, err)
+        self.assertEqual(["C-2"], [line.split("\t")[0] for line in out.splitlines() if "\t" in line], out)
+
+    def test_spec_selects_free_work_only_from_a_committed_release(self):
+        self.ticket("C-1", milestone="M8", deps="[A-2]")
+        self.ticket("C-10", milestone="M8")
+        self.ticket("C-2", milestone="M8")
+        spec = os.path.join(self.p, "docs", "specs", "m8.md")
+        write(spec, "# M8\n\n> Status: **draft**\n")
+        self.git_project()
+        release = ("> Status: **released for implementation, frozen** · 2026-12-15 · "
+                   "results: [spec-results](../spec-results/m8.md)")
+        write(spec, f"# M8\n\n{release}\n")
+        argv = ["ar", "next", self.p, "--spec", "M8", "--free", "--count", "1"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(ar, "end_at_a_stop"), \
+                mock.patch.object(ar, "end_running_sessions"), mock.patch.object(ar, "capacity", return_value=dict(CAP)):
+            out, err, code = run(ar.main)
+            self.assertTrue(code)
+            self.assertEqual("", out)
+            self.assertIn("draft", err)
+            commit_all(self.p)
+            out, err, code = run(ar.main)
+            self.assertIsNone(code, err)
+            self.assertEqual(["C-2"], [line.split("\t")[0] for line in out.splitlines() if "\t" in line], out)
+            write(spec, f"# M8\n\nDraft example:\n\n```markdown\n{release}\n```\n")
+            commit_all(self.p)
+            out, err, code = run(ar.main)
+            self.assertTrue(code)
+            self.assertEqual("", out)
+            self.assertIn("release header", err)
+
     def next(self, **kw):
         return run(ar.print_next, self.p, self.c, **kw)[0].splitlines()
 
